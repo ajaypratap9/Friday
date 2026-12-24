@@ -469,3 +469,76 @@ func TestHTTPPhase8MemoryAndRemindersEndpoints(t *testing.T) {
 		t.Fatalf("expected shifted 13:30 reminder confirmation, got %d %s", shRec.Code, shRec.Body.String())
 	}
 }
+
+func TestHTTPPhase9ArtifactsAndBrowserTakeover(t *testing.T) {
+	srv, _, _ := setupHTTPTest(t)
+
+	// Without an online cloud-worker, browser.layout_check cleanly enters waiting_device (NO_WORKER).
+	layoutReq := authedReq("POST", "/v1/tasks", []byte(`{"operation":"browser.layout_check","target":"cloud-worker","project":"checkout-preview","revision":"rev-9","payload":{"widths_px":[360,390,1440],"publish":false}}`))
+	layoutReq.Header.Set("Idempotency-Key", "p09-http-layout-1")
+	layoutRec := httptest.NewRecorder()
+	srv.ServeHTTP(layoutRec, layoutReq)
+	if layoutRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 accepted, got %d (%s)", layoutRec.Code, layoutRec.Body.String())
+	}
+	var created tasks.CreateTaskResult
+	_ = json.Unmarshal(layoutRec.Body.Bytes(), &created)
+	if created.State != "waiting_device" || created.Reason != "NO_WORKER" {
+		t.Fatalf("expected waiting_device/NO_WORKER, got %+v", created)
+	}
+
+	// List tasks should include created browser task.
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, authedReq("GET", "/v1/tasks?limit=10", nil))
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), created.TaskID) {
+		t.Fatalf("expected task %s in GET /v1/tasks, got %d (%s)", created.TaskID, listRec.Code, listRec.Body.String())
+	}
+
+	// When a cloud-worker connects and claims, waiting_device transitions cleanly to running.
+	claimRec := httptest.NewRecorder()
+	srv.ServeHTTP(claimRec, authedReq("POST", "/v1/steps/claim", []byte(`{"worker":"cloud-worker-1"}`)))
+	if claimRec.Code != http.StatusOK || !strings.Contains(claimRec.Body.String(), created.TaskID) {
+		t.Fatalf("expected cloud-worker-1 to claim waiting task, got %d (%s)", claimRec.Code, claimRec.Body.String())
+	}
+
+	// Artifact create + SHA-256 verification + complete + content download.
+	artCreate := httptest.NewRecorder()
+	srv.ServeHTTP(artCreate, authedReq("POST", "/v1/artifacts", []byte(`{"task_id":"`+created.TaskID+`","media_class":"SHARED","mime_type":"text/plain","size_bytes":11,"audience":"owner","revision":"rev-9","summary_json":"{\"overflow_px\":0}"}`)))
+	if artCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on create artifact, got %d (%s)", artCreate.Code, artCreate.Body.String())
+	}
+	var artRec struct {
+		ArtifactID string `json:"artifact_id"`
+	}
+	_ = json.Unmarshal(artCreate.Body.Bytes(), &artRec)
+
+	// sha256("hello world") = b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
+	completeRec := httptest.NewRecorder()
+	srv.ServeHTTP(completeRec, authedReq("POST", "/v1/artifacts/"+artRec.ArtifactID+"/complete", []byte(`{"sha256":"b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9","content_text":"hello world"}`)))
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on complete artifact, got %d (%s)", completeRec.Code, completeRec.Body.String())
+	}
+
+	contentRec := httptest.NewRecorder()
+	srv.ServeHTTP(contentRec, authedReq("GET", "/v1/artifacts/"+artRec.ArtifactID+"/content", nil))
+	if contentRec.Code != http.StatusOK || contentRec.Body.String() != "hello world" {
+		t.Fatalf("expected downloaded artifact content, got %d (%q)", contentRec.Code, contentRec.Body.String())
+	}
+
+	// Browser takeover pause -> resume -> stop lifecycle.
+	pauseRec := httptest.NewRecorder()
+	srv.ServeHTTP(pauseRec, authedReq("POST", "/v1/tasks/"+created.TaskID+"/takeover/pause", []byte(`{"origin_url":"http://127.0.0.1:4173/login"}`)))
+	if pauseRec.Code != http.StatusOK || !strings.Contains(pauseRec.Body.String(), `"snapshot_suspended":true`) {
+		t.Fatalf("expected paused takeover, got %d (%s)", pauseRec.Code, pauseRec.Body.String())
+	}
+	resumeRec := httptest.NewRecorder()
+	srv.ServeHTTP(resumeRec, authedReq("POST", "/v1/tasks/"+created.TaskID+"/takeover/resume", nil))
+	if resumeRec.Code != http.StatusOK || !strings.Contains(resumeRec.Body.String(), `"generation":2`) {
+		t.Fatalf("expected resumed takeover gen 2, got %d (%s)", resumeRec.Code, resumeRec.Body.String())
+	}
+	stopRec := httptest.NewRecorder()
+	srv.ServeHTTP(stopRec, authedReq("POST", "/v1/tasks/"+created.TaskID+"/takeover/stop", nil))
+	if stopRec.Code != http.StatusOK || !strings.Contains(stopRec.Body.String(), `"state":"stopped"`) {
+		t.Fatalf("expected stopped takeover, got %d (%s)", stopRec.Code, stopRec.Body.String())
+	}
+}

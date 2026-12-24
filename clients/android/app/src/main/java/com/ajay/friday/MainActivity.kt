@@ -91,8 +91,10 @@ import com.ajay.friday.sync.DecisionGuard
 import com.ajay.friday.sync.EventSync
 import com.ajay.friday.sync.HttpCoordinatorTransport
 import com.ajay.friday.sync.MockCoordinatorTransport
+import com.ajay.friday.sync.RemoteArtifactItem
 import com.ajay.friday.sync.RemoteMemoryItem
 import com.ajay.friday.sync.RemoteModelRole
+import com.ajay.friday.sync.RemoteTakeoverState
 import com.ajay.friday.sync.RemoteReminderItem
 import com.ajay.friday.theme.CanvasOffWhite
 import com.ajay.friday.theme.FridayTheme
@@ -238,6 +240,9 @@ fun FridayAdminShell(
     var modelRoles by remember { mutableStateOf<List<RemoteModelRole>>(emptyList()) }
     var memories by remember { mutableStateOf<List<RemoteMemoryItem>>(emptyList()) }
     var reminders by remember { mutableStateOf<List<RemoteReminderItem>>(emptyList()) }
+    var artifacts by remember { mutableStateOf<List<RemoteArtifactItem>>(emptyList()) }
+    var takeoverState by remember { mutableStateOf<RemoteTakeoverState?>(null) }
+    var taskNotice by remember { mutableStateOf("") }
     var memoryQuery by remember { mutableStateOf("") }
     var memoryNotice by remember { mutableStateOf("") }
     var isReplying by remember { mutableStateOf(false) }
@@ -303,6 +308,12 @@ fun FridayAdminShell(
                     memories = res.hits
                 }
                 activeTransport.fetchReminders().onSuccess { reminders = it }
+                activeTransport.fetchTasks().onSuccess { fetched ->
+                    if (fetched.isNotEmpty()) {
+                        db.taskDao().upsertAll(fetched)
+                    }
+                }
+                activeTransport.fetchArtifacts().onSuccess { artifacts = it }
             }
         }
     }
@@ -594,6 +605,51 @@ fun FridayAdminShell(
                                             presentedRevision = card.boundRevision,
                                             approve = approve,
                                         )
+                                    }
+                                },
+                                takeoverState = takeoverState,
+                                artifacts = artifacts,
+                                taskNotice = taskNotice,
+                                onRunLayoutCheck = {
+                                    scope.launch {
+                                        activeTransport.createBrowserLayoutTask().onSuccess { created ->
+                                            db.taskDao().upsertAll(listOf(created))
+                                            taskNotice = "${created.taskId}: ${created.evidenceSummary}"
+                                            activeTransport.fetchArtifacts(created.taskId).onSuccess { artifacts = it }
+                                        }.onFailure { err ->
+                                            taskNotice = err.message ?: "Failed to queue layout check"
+                                        }
+                                    }
+                                },
+                                onPauseTakeover = { id ->
+                                    scope.launch {
+                                        activeTransport.pauseTakeover(id, "http://127.0.0.1:4173/login").onSuccess { st ->
+                                            takeoverState = st
+                                            taskNotice = "Takeover active: snapshots suspended (gen ${st.generation})"
+                                        }.onFailure { err ->
+                                            taskNotice = err.message ?: "Pause failed"
+                                        }
+                                    }
+                                },
+                                onResumeTakeover = { id ->
+                                    scope.launch {
+                                        activeTransport.resumeTakeover(id).onSuccess { st ->
+                                            takeoverState = st
+                                            taskNotice = "Automation resumed (gen ${st.generation})"
+                                        }.onFailure { err ->
+                                            taskNotice = err.message ?: "Resume failed"
+                                        }
+                                    }
+                                },
+                                onStopTakeover = { id ->
+                                    scope.launch {
+                                        activeTransport.stopTakeover(id).onSuccess { st ->
+                                            takeoverState = st
+                                            db.taskDao().updateState(id, "cancelled", "owner_takeover_stop", System.currentTimeMillis())
+                                            taskNotice = "Browser session stopped"
+                                        }.onFailure { err ->
+                                            taskNotice = err.message ?: "Stop failed"
+                                        }
                                     }
                                 },
                             )

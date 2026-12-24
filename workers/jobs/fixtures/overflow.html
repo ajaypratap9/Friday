@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Checkout Preview Fixture</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #f7f8fa;
+        color: #16181d;
+      }
+      .checkout-shell {
+        width: 100%;
+        padding: 0;
+      }
+      /* Intentional fixed 372px card causing 12px horizontal overflow on a 360px viewport */
+      .checkout-card {
+        width: 372px;
+        box-sizing: border-box;
+        background: #ffffff;
+        padding: 16px;
+        border: 1px solid #d9dce3;
+      }
+      .checkout-cta {
+        display: inline-block;
+        padding: 10px 16px;
+        background: #d32f2f;
+        color: #ffffff;
+        border: 0;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="checkout-shell">
+      <section class="checkout-card" id="checkout-card">
+        <h1>Order Summary</h1>
+        <p>Personal cloud preview checkout card.</p>
+        <button class="checkout-cta" type="button">Continue to Review</button>
+      </section>
+    </main>
+  </body>
+</html>

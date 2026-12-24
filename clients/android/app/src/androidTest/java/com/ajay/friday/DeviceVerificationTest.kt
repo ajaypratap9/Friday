@@ -139,6 +139,8 @@ class DeviceVerificationTest {
             assertTrue("Teammate must be forbidden from /v1/devices", transport.fetchDevices().isFailure)
             assertTrue("Teammate must be forbidden from /v1/models/status", transport.fetchModelRoles().isFailure)
             assertTrue("Teammate must be forbidden from /v1/memory", transport.writeMemory("fact", "Test", "SHARED", "x", "phone").isFailure)
+            assertTrue("Teammate must be forbidden from /v1/tasks", transport.createBrowserLayoutTask().isFailure)
+            assertTrue("Teammate must be forbidden from /v1/artifacts", transport.fetchArtifacts().isFailure)
         } else {
             val roles = transport.fetchModelRoles().getOrThrow()
             assertEquals(4, roles.size)
@@ -160,6 +162,18 @@ class DeviceVerificationTest {
             transport.forgetMemory(written.memoryId, written.version).getOrThrow()
             val afterForget = transport.searchMemory("BeUnwrapd phase 8").getOrThrow()
             assertTrue(afterForget.abstained || afterForget.hits.none { it.memoryId == written.memoryId })
+
+            // Phase 9 browser task creation (waiting_device/NO_WORKER) + live takeover pause/resume/stop on OnePlus -> fridayd.
+            val layoutTask = transport.createBrowserLayoutTask().getOrThrow()
+            assertEquals("browser.layout_check", layoutTask.operation)
+            val allTasks = transport.fetchTasks().getOrThrow()
+            assertTrue(allTasks.any { it.taskId == layoutTask.taskId })
+            val paused = transport.pauseTakeover(layoutTask.taskId, "http://127.0.0.1:4173/login").getOrThrow()
+            assertTrue(paused.snapshotSuspended)
+            val resumed = transport.resumeTakeover(layoutTask.taskId).getOrThrow()
+            assertFalse(resumed.snapshotSuspended)
+            val stopped = transport.stopTakeover(layoutTask.taskId).getOrThrow()
+            assertEquals("stopped", stopped.state)
         }
 
         val reply = transport.routeModelMessage(

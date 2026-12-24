@@ -96,6 +96,28 @@ data class RemoteReminderItem(
     val version: Long,
 )
 
+data class RemoteArtifactItem(
+    val artifactId: String,
+    val taskId: String,
+    val mediaClass: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val audience: String,
+    val revision: String,
+    val summaryJson: String,
+    val available: Boolean,
+)
+
+data class RemoteTakeoverState(
+    val taskId: String,
+    val sessionId: String,
+    val state: String,
+    val originUrl: String,
+    val snapshotSuspended: Boolean,
+    val generation: Long,
+    val actionToken: String = "",
+)
+
 /**
  * Typed network interface to the Go coordinator (`reference/api.md`).
  * Credentials stay strictly server-side; the Android client never holds raw AI keys.
@@ -169,4 +191,22 @@ interface CoordinatorTransport {
 
     suspend fun shiftReminder(targetHint: String, newLocalTime: String): Result<String> =
         Result.failure(UnsupportedOperationException("Reminders disabled"))
+
+    suspend fun createBrowserLayoutTask(
+        project: String = "checkout-preview",
+        target: String = "cloud-worker",
+    ): Result<TaskEntity> = Result.failure(UnsupportedOperationException("Browser workspace disabled"))
+
+    suspend fun fetchTasks(): Result<List<TaskEntity>> = Result.success(emptyList())
+
+    suspend fun fetchArtifacts(taskId: String = ""): Result<List<RemoteArtifactItem>> = Result.success(emptyList())
+
+    suspend fun pauseTakeover(taskId: String, originUrl: String = ""): Result<RemoteTakeoverState> =
+        Result.failure(UnsupportedOperationException("Takeover disabled"))
+
+    suspend fun resumeTakeover(taskId: String, originUrl: String = ""): Result<RemoteTakeoverState> =
+        Result.failure(UnsupportedOperationException("Takeover disabled"))
+
+    suspend fun stopTakeover(taskId: String): Result<RemoteTakeoverState> =
+        Result.failure(UnsupportedOperationException("Takeover disabled"))
 }

@@ -7,6 +7,8 @@ clients/linux/target/
 clients/android/.gradle/
 clients/android/local.properties
 clients/android/**/build/
+workers/node_modules/
+workers/artifacts/
 dist/
 /fridayd
 *.db

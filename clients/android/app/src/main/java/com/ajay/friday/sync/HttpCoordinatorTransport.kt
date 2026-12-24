@@ -381,6 +381,132 @@ class HttpCoordinatorTransport(
         }
     }
 
+    override suspend fun createBrowserLayoutTask(project: String, target: String): Result<TaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("operation", "browser.layout_check")
+                put("target", target)
+                put("project", project)
+                put("revision", "r-${System.currentTimeMillis() / 1000}")
+                put(
+                    "payload",
+                    JSONObject().apply {
+                        put("widths_px", JSONArray(listOf(360, 390, 1440)))
+                        put("publish", false)
+                    },
+                )
+            }
+            val (code, text) = request(
+                "POST",
+                "/v1/tasks",
+                payload.toString(),
+                extraHeaders = mapOf("Idempotency-Key" to "layout-${System.nanoTime()}"),
+            )
+            if (code !in 200..299) error("HTTP $code: $text")
+            val obj = JSONObject(text)
+            val state = obj.optString("state", "queued")
+            val reason = obj.optString("reason", "")
+            TaskEntity(
+                taskId = obj.getString("task_id"),
+                operation = "browser.layout_check",
+                selectedDevice = target,
+                executionLocation = "cloud-workspace",
+                state = state,
+                evidenceSummary = reason.ifBlank { "Queued for 360/390/1440px preview check" },
+                lastEvent = reason.ifBlank { state },
+                expectedNextStep = "Isolated fix copy only (publish=false)",
+                costEstimate = "bounded",
+                updatedUtc = System.currentTimeMillis(),
+            )
+        }
+    }
+
+    override suspend fun fetchTasks(): Result<List<TaskEntity>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", "/v1/tasks?limit=25", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val arr = JSONObject(text).optJSONArray("tasks") ?: JSONArray()
+            val out = mutableListOf<TaskEntity>()
+            for (i in 0 until arr.length()) {
+                val t = arr.getJSONObject(i)
+                val reason = t.optString("reason", "")
+                val state = t.optString("state", "queued")
+                val steps = t.optJSONArray("steps")
+                val stepReceipt = if (steps != null && steps.length() > 0) steps.getJSONObject(0).optString("receipt", "") else ""
+                out.add(
+                    TaskEntity(
+                        taskId = t.getString("task_id"),
+                        operation = t.optString("operation", ""),
+                        selectedDevice = t.optString("target", "cloud-worker"),
+                        executionLocation = if (t.optString("target", "").startsWith("cloud-worker")) "cloud-workspace" else "paired-device",
+                        state = state,
+                        evidenceSummary = stepReceipt.ifBlank { reason.ifBlank { t.optString("project", "workspace") } },
+                        lastEvent = reason.ifBlank { state },
+                        expectedNextStep = t.optString("revision", ""),
+                        costEstimate = "bounded",
+                        updatedUtc = t.optLong("updated_utc", System.currentTimeMillis()),
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    override suspend fun fetchArtifacts(taskId: String): Result<List<RemoteArtifactItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val query = if (taskId.isBlank()) "" else "?task_id=${URLEncoder.encode(taskId, "UTF-8")}"
+            val (code, text) = request("GET", "/v1/artifacts$query", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val arr = JSONObject(text).optJSONArray("artifacts") ?: JSONArray()
+            val out = mutableListOf<RemoteArtifactItem>()
+            for (i in 0 until arr.length()) {
+                val a = arr.getJSONObject(i)
+                out.add(
+                    RemoteArtifactItem(
+                        artifactId = a.getString("artifact_id"),
+                        taskId = a.optString("task_id", ""),
+                        mediaClass = a.optString("media_class", "SHARED"),
+                        mimeType = a.optString("mime_type", "application/json"),
+                        sizeBytes = a.optLong("size_bytes", 0L),
+                        audience = a.optString("audience", "owner"),
+                        revision = a.optString("revision", ""),
+                        summaryJson = a.optString("summary_json", "{}"),
+                        available = a.optBoolean("available", false),
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    override suspend fun pauseTakeover(taskId: String, originUrl: String): Result<RemoteTakeoverState> =
+        postTakeoverAction(taskId, "pause", originUrl)
+
+    override suspend fun resumeTakeover(taskId: String, originUrl: String): Result<RemoteTakeoverState> =
+        postTakeoverAction(taskId, "resume", originUrl)
+
+    override suspend fun stopTakeover(taskId: String): Result<RemoteTakeoverState> =
+        postTakeoverAction(taskId, "stop", "")
+
+    private suspend fun postTakeoverAction(taskId: String, action: String, originUrl: String): Result<RemoteTakeoverState> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = if (originUrl.isBlank()) "{}" else JSONObject().apply { put("origin_url", originUrl) }.toString()
+                val (code, text) = request("POST", "/v1/tasks/$taskId/takeover/$action", payload)
+                if (code !in 200..299) error("HTTP $code: $text")
+                val obj = JSONObject(text)
+                RemoteTakeoverState(
+                    taskId = obj.getString("task_id"),
+                    sessionId = obj.optString("session_id", ""),
+                    state = obj.optString("state", action),
+                    originUrl = obj.optString("origin_url", ""),
+                    snapshotSuspended = obj.optBoolean("snapshot_suspended", action != "resume"),
+                    generation = obj.optLong("generation", 1L),
+                    actionToken = obj.optString("action_token", ""),
+                )
+            }
+        }
+
     private fun parseMemoryRecord(rec: JSONObject, why: List<String>): RemoteMemoryItem = RemoteMemoryItem(
         memoryId = rec.getString("memory_id"),
         recordType = rec.optString("record_type", "fact"),
@@ -423,7 +549,13 @@ class HttpCoordinatorTransport(
         )
     }
 
-    private fun request(method: String, path: String, body: String?, includeAuth: Boolean = true): Pair<Int, String> {
+    private fun request(
+        method: String,
+        path: String,
+        body: String?,
+        includeAuth: Boolean = true,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): Pair<Int, String> {
         val conn = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 8_000
@@ -431,6 +563,7 @@ class HttpCoordinatorTransport(
             if (includeAuth && bearerToken.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $bearerToken")
             }
+            extraHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
             setRequestProperty("Content-Type", "application/json")
         }
         try {

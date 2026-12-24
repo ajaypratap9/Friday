@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ajay/friday/internal/artifacts"
 	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/chat"
 	"github.com/ajay/friday/internal/devices"
@@ -106,6 +109,7 @@ type Server struct {
 	tasks        *tasks.Service
 	reminders    *tasks.ReminderService
 	memory       *memory.Service
+	artifacts    *artifacts.Service
 	authSvc      *auth.Service
 	chatSvc      *chat.Service
 	devices      *devices.Service
@@ -143,11 +147,16 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
+	blobDir := filepath.Join(filepath.Dir(st.Path()), "artifacts")
+	if st.Path() == "" || st.Path() == ":memory:" {
+		blobDir = filepath.Join(os.TempDir(), "friday-artifacts")
+	}
 	s := &Server{
 		store:     st,
 		tasks:     tasks.NewService(st),
 		reminders: tasks.NewReminderService(st),
 		memory:    memory.NewService(st),
+		artifacts: artifacts.NewService(st, blobDir),
 		authSvc:   auth.NewService(st),
 		chatSvc: chat.NewService(st),
 		devices: devices.NewService(st),
@@ -224,9 +233,18 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/reminders/shift", s.requireAdmin(s.handleShiftReminder))
 	s.mux.HandleFunc("POST /v1/reminders/process", s.requireAdmin(s.handleProcessReminders))
 
+	s.mux.HandleFunc("GET /v1/tasks", s.requireAdmin(s.handleListTasks))
 	s.mux.HandleFunc("POST /v1/tasks", s.requireAdmin(s.handleCreateTask))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAdmin(s.handleGetTask))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.requireAdmin(s.handleCancelTask))
+	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover", s.requireAdmin(s.handleGetTakeover))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/pause", s.requireAdmin(s.handlePauseTakeover))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/resume", s.requireAdmin(s.handleResumeTakeover))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/stop", s.requireAdmin(s.handleStopTakeover))
+	s.mux.HandleFunc("POST /v1/artifacts", s.requireAdmin(s.handleCreateArtifact))
+	s.mux.HandleFunc("GET /v1/artifacts", s.requireAdmin(s.handleListArtifacts))
+	s.mux.HandleFunc("POST /v1/artifacts/{id}/complete", s.requireAdmin(s.handleCompleteArtifact))
+	s.mux.HandleFunc("GET /v1/artifacts/{id}/content", s.requireAdmin(s.handleGetArtifactContent))
 	s.mux.HandleFunc("GET /v1/events", s.requireAuth(s.handleListEvents))
 	s.mux.HandleFunc("POST /v1/steps/claim", s.requireAdmin(s.handleClaimStep))
 	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/renew", s.requireAdmin(s.handleRenewStep))
@@ -644,13 +662,20 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 	in.RequestKey = idemKey
 
 	// Check paired target device readiness so wake-only/stale devices wait cleanly and revoked targets fail closed.
-	if readiness, err := s.devices.CheckDispatchAvailability(r.Context(), owner, in.Target); err == nil && !readiness.Available {
-		if readiness.Reason == "DEVICE_REVOKED" {
-			writeErr(w, http.StatusForbidden, "DEVICE_REVOKED", "target device is revoked")
-			return
+	if readiness, err := s.devices.CheckDispatchAvailability(r.Context(), owner, in.Target); err == nil {
+		if !readiness.Available {
+			if readiness.Reason == "DEVICE_REVOKED" {
+				writeErr(w, http.StatusForbidden, "DEVICE_REVOKED", "target device is revoked")
+				return
+			}
+			in.InitialState = "waiting_device"
+			in.InitialReason = readiness.Reason
 		}
-		in.InitialState = "waiting_device"
-		in.InitialReason = readiness.Reason
+	} else if strings.HasPrefix(in.Operation, "browser.") && strings.HasPrefix(in.Target, "cloud-worker") {
+		if !s.hasOnlineCloudWorker(r.Context(), owner, in.Target) {
+			in.InitialState = "waiting_device"
+			in.InitialReason = "NO_WORKER"
+		}
 	}
 
 	res, err := s.tasks.CreateTask(r.Context(), in)

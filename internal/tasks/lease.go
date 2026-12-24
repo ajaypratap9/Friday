@@ -39,12 +39,14 @@ var (
 	ErrInvalidReconciliation = errors.New("step is not in uncertain state")
 )
 
-// AllowedOperations defines the typed Phase 2 operation allowlist.
+// AllowedOperations defines the typed Phase 2-9 operation allowlist.
 var AllowedOperations = map[string]bool{
 	"project.preview":       true,
 	"workspace.open_sample": true,
 	"fixture.echo":          true,
 	"task.noop":             true,
+	"browser.layout_check":  true,
+	"browser.session":       true,
 }
 
 // CreateTaskInput defines a validated typed goal submitted by an owner device.
@@ -353,6 +355,48 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (CreateTas
 	}, nil
 }
 
+// ListTasks lists recent owner-scoped tasks ordered by most recently updated.
+func (s *Service) ListTasks(ctx context.Context, owner string, limit int) ([]TaskView, error) {
+	if strings.TrimSpace(owner) == "" {
+		return nil, ErrInvalidRequest
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	rows, err := s.store.Reader().QueryContext(
+		ctx,
+		`SELECT task FROM tasks WHERE owner = ? ORDER BY updated_utc DESC LIMIT ?`,
+		owner, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	out := make([]TaskView, 0, len(ids))
+	for _, id := range ids {
+		view, err := s.GetTask(ctx, owner, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, view)
+	}
+	return out, nil
+}
+
 // GetTask loads an owner-scoped task view including steps and committed events.
 func (s *Service) GetTask(ctx context.Context, owner, taskID string) (TaskView, error) {
 	var view TaskView
@@ -479,12 +523,12 @@ func (s *Service) ClaimNextStep(ctx context.Context, in ClaimInput) (*ClaimedSte
 		SELECT s.owner, s.task, s.step, s.generation, t.operation, t.target, t.project, t.input_revision, t.payload_json
 		FROM steps s
 		JOIN tasks t ON t.owner = s.owner AND t.task = s.task
-		WHERE t.state IN ('queued','running')
+		WHERE (t.state IN ('queued','running') OR (t.state = 'waiting_device' AND t.reason = 'NO_WORKER' AND (t.target = ? OR (t.target = 'cloud-worker' AND ? LIKE 'cloud-worker%'))))
 		  AND t.expires > ?
 		  AND s.receipt IS NULL
 		  AND (s.step_state = 'queued' OR (s.step_state = 'running' AND s.lease_until IS NOT NULL AND s.lease_until <= ?))
 	`
-	args := []any{now, now}
+	args := []any{in.Worker, in.Worker, now, now}
 	if strings.TrimSpace(in.Owner) != "" {
 		query += ` AND s.owner = ?`
 		args = append(args, in.Owner)
@@ -538,7 +582,7 @@ func (s *Service) ClaimNextStep(ctx context.Context, in ClaimInput) (*ClaimedSte
 
 	if _, err := tx.ExecContext(
 		ctx,
-		`UPDATE tasks SET state = 'running', updated_utc = ? WHERE owner = ? AND task = ? AND state = 'queued'`,
+		`UPDATE tasks SET state = 'running', reason = CASE WHEN state = 'waiting_device' THEN '' ELSE reason END, updated_utc = ? WHERE owner = ? AND task = ? AND state IN ('queued','waiting_device')`,
 		now,
 		claimed.Owner,
 		claimed.TaskID,

@@ -31,6 +31,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ajay.friday.data.DecisionCardEntity
 import com.ajay.friday.data.TaskEntity
+import com.ajay.friday.sync.RemoteArtifactItem
+import com.ajay.friday.sync.RemoteTakeoverState
 import com.ajay.friday.theme.AmberBg
 import com.ajay.friday.theme.AmberPending
 import com.ajay.friday.theme.EmeraldGreen
@@ -51,13 +53,159 @@ fun TasksScreen(
     nowMs: Long,
     onCancelTask: (String) -> Unit,
     onDecisionAction: (DecisionCardEntity, Boolean) -> Unit,
+    takeoverState: RemoteTakeoverState? = null,
+    artifacts: List<RemoteArtifactItem> = emptyList(),
+    taskNotice: String = "",
+    onRunLayoutCheck: () -> Unit = {},
+    onPauseTakeover: (String) -> Unit = {},
+    onResumeTakeover: (String) -> Unit = {},
+    onStopTakeover: (String) -> Unit = {},
 ) {
+    val activeBrowserTaskId = takeoverState?.taskId
+        ?: tasks.firstOrNull { it.operation.startsWith("browser.") }?.taskId
+        ?: tasks.firstOrNull()?.taskId
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .semantics { contentDescription = "Tasks and browser workspace list" },
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            Surface(
+                color = PureWhite,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, HairlineBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Cloud Workspace",
+                            color = InkBlack,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        val badgeText = when (takeoverState?.state) {
+                            "takeover_paused" -> "Paused (Safe)"
+                            "resumed" -> "Active • Gen ${takeoverState.generation}"
+                            "stopped" -> "Stopped"
+                            "automated" -> "Automated"
+                            else -> "Isolated"
+                        }
+                        val pausedOrStopped = takeoverState?.state == "takeover_paused" || takeoverState?.state == "stopped"
+                        Surface(
+                            color = if (pausedOrStopped) MarvelSoftRed else EmeraldSoft,
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = badgeText,
+                                color = if (pausedOrStopped) MarvelDarkRed else EmeraldGreen,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+
+                    if (taskNotice.isNotBlank()) {
+                        Text(
+                            text = taskNotice,
+                            color = InkMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+
+                    if (takeoverState != null) {
+                        Text(
+                            text = if (takeoverState.snapshotSuspended) {
+                                "Snapshots suspended • Gen ${takeoverState.generation}"
+                            } else {
+                                "Automation active • Gen ${takeoverState.generation}"
+                            },
+                            color = if (takeoverState.snapshotSuspended) MarvelDarkRed else EmeraldGreen,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+
+                    Button(
+                        onClick = onRunLayoutCheck,
+                        colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "Run 360px checkout layout check" },
+                    ) {
+                        Text("Run 360px Layout Check")
+                    }
+
+                    if (!activeBrowserTaskId.isNullOrBlank()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { onPauseTakeover(activeBrowserTaskId) },
+                                border = BorderStroke(1.dp, HairlineBorder),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Pause browser for manual takeover" },
+                            ) {
+                                Text("Takeover", color = InkBlack)
+                            }
+                            OutlinedButton(
+                                onClick = { onResumeTakeover(activeBrowserTaskId) },
+                                border = BorderStroke(1.dp, EmeraldGreen.copy(alpha = 0.5f)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Resume browser automation" },
+                            ) {
+                                Text("Resume", color = EmeraldGreen)
+                            }
+                            OutlinedButton(
+                                onClick = { onStopTakeover(activeBrowserTaskId) },
+                                border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.5f)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Stop browser session" },
+                            ) {
+                                Text("Stop", color = MarvelDarkRed)
+                            }
+                        }
+                    }
+
+                    if (artifacts.isNotEmpty()) {
+                        val latest = artifacts.first()
+                        Surface(
+                            color = AmberBg,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Preview Artifact ${latest.artifactId} • Publish: Disabled",
+                                color = AmberPending,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (decisions.isNotEmpty()) {
             item {
                 Text("Approvals", color = InkBlack, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)

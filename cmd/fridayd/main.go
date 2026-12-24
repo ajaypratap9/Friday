@@ -36,6 +36,7 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("fridayd", flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:8080", "listen address (loopback default)")
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
+	artifactsDir := fs.String("artifacts-dir", "", "off-database artifact blob directory (defaults near --db)")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "permit non-loopback listen address when TLS is configured")
 	tlsCert := fs.String("tls-cert", "", "path to TLS certificate PEM")
 	tlsKey := fs.String("tls-key", "", "path to TLS private key PEM")
@@ -125,6 +126,9 @@ func run(args []string) error {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	api := httpapi.NewServer(st, authenticator, logger)
+	if *artifactsDir != "" {
+		api.SetArtifactsDir(*artifactsDir)
+	}
 	if *devOwner != "" && token != "" {
 		adminUser := strings.TrimSpace(os.Getenv("FRIDAY_ADMIN_USER"))
 		if adminUser == "" {

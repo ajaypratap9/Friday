@@ -498,4 +498,75 @@ class Phase7AcceptanceTest {
             dbFile.delete()
         }
     }
+
+    @Test
+    fun phase9LayoutCheckAndLiveTakeoverControlsWork() {
+        val (db, dbFile) = openTempRoom("phase9-ui")
+        try {
+            val session = AdminSession(
+                owner = "ajay",
+                username = "ajay",
+                displayName = "Ajay Pratap Singh",
+                role = "admin",
+                accessToken = "p9-test-tok",
+                coordinatorUrl = "http://127.0.0.1:18080",
+                isLiveCoordinator = false,
+            )
+            composeRule.setContent {
+                FridayTheme {
+                    FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
+                }
+            }
+            composeRule.onNodeWithContentDescription("Open sidebar").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Tasks").getUnclippedBoundsInRoot().left >= 0.dp
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithText("Tasks").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Cloud Workspace").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Run 360px checkout layout check").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Publish: Disabled", substring = true).assertIsDisplayed()
+                    composeRule.onNodeWithContentDescription("Pause browser for manual takeover").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Pause browser for manual takeover").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Paused (Safe)").assertIsDisplayed()
+                    composeRule.onNodeWithText("Snapshots suspended", substring = true).assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Resume browser automation").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Automation active", substring = true).assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Stop browser session").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Stopped").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+        } finally {
+            db.close()
+            dbFile.delete()
+        }
+    }
 }

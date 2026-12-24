@@ -1,0 +1,18 @@
+{
+  "name": "friday-web-workers",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Playwright browser controller and cloud workspace job worker for FRIDAY",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.1"
+  }
+}

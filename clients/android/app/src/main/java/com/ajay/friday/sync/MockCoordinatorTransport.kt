@@ -307,11 +307,112 @@ class MockCoordinatorTransport(
         return Result.success("$title $localTime (Asia/Kolkata) par set kar diya.")
     }
 
+    private var takeoverGen = 1L
+    private var takeoverState: RemoteTakeoverState? = null
+    private val sampleArtifacts = mutableListOf<RemoteArtifactItem>()
+
     override suspend fun shiftReminder(targetHint: String, newLocalTime: String): Result<String> {
         val idx = sampleReminders.indexOfFirst { it.title.contains(targetHint, ignoreCase = true) }
         if (idx < 0) return Result.failure(NoSuchElementException("Reminder not found"))
         val cur = sampleReminders[idx]
         sampleReminders[idx] = cur.copy(localTime = "2026-12-25 $newLocalTime", version = cur.version + 1)
         return Result.success("${cur.title} ab $newLocalTime (Asia/Kolkata) hai. Purana reminder cancel karke set kar diya.")
+    }
+
+    override suspend fun createBrowserLayoutTask(project: String, target: String): Result<TaskEntity> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        val seq = ++nextSeq
+        val taskId = "TSK-LAY-$seq"
+        val task = TaskEntity(
+            taskId = taskId,
+            operation = "browser.layout_check",
+            selectedDevice = target,
+            executionLocation = "cloud-workspace",
+            state = "succeeded",
+            evidenceSummary = "360px 12px->0px; 390px 0px; 1440px 0px (published=false)",
+            lastEvent = "Verified isolated preview copy",
+            expectedNextStep = "Awaiting manual publish approval",
+            costEstimate = "bounded",
+            updatedUtc = System.currentTimeMillis(),
+        )
+        sampleTasks.add(0, task)
+        sampleArtifacts.add(
+            0,
+            RemoteArtifactItem(
+                artifactId = "ART-LAY-$seq",
+                taskId = taskId,
+                mediaClass = "SHARED",
+                mimeType = "application/json",
+                sizeBytes = 512L,
+                audience = "owner",
+                revision = "r-$seq",
+                summaryJson = """{"before_360_overflow_px":12,"after_max_overflow_px":0,"published":false}""",
+                available = true,
+            ),
+        )
+        takeoverState = RemoteTakeoverState(
+            taskId = taskId,
+            sessionId = "BR-MOCK-$seq",
+            state = "automated",
+            originUrl = "http://127.0.0.1:4173/overflow.html",
+            snapshotSuspended = false,
+            generation = takeoverGen,
+            actionToken = "act-mock-g$takeoverGen",
+        )
+        return Result.success(task)
+    }
+
+    override suspend fun fetchTasks(): Result<List<TaskEntity>> = Result.success(sampleTasks.toList())
+
+    override suspend fun fetchArtifacts(taskId: String): Result<List<RemoteArtifactItem>> =
+        Result.success(if (taskId.isBlank()) sampleArtifacts.toList() else sampleArtifacts.filter { it.taskId == taskId })
+
+    override suspend fun pauseTakeover(taskId: String, originUrl: String): Result<RemoteTakeoverState> {
+        takeoverGen += 1
+        val st = RemoteTakeoverState(
+            taskId = taskId,
+            sessionId = "BR-MOCK",
+            state = "takeover_paused",
+            originUrl = originUrl.ifBlank { "http://127.0.0.1:4173/login" },
+            snapshotSuspended = true,
+            generation = takeoverGen,
+            actionToken = "",
+        )
+        takeoverState = st
+        return Result.success(st)
+    }
+
+    override suspend fun resumeTakeover(taskId: String, originUrl: String): Result<RemoteTakeoverState> {
+        takeoverGen += 1
+        val st = RemoteTakeoverState(
+            taskId = taskId,
+            sessionId = "BR-MOCK",
+            state = "resumed",
+            originUrl = originUrl.ifBlank { takeoverState?.originUrl.orEmpty() },
+            snapshotSuspended = false,
+            generation = takeoverGen,
+            actionToken = "act-mock-g$takeoverGen",
+        )
+        takeoverState = st
+        return Result.success(st)
+    }
+
+    override suspend fun stopTakeover(taskId: String): Result<RemoteTakeoverState> {
+        takeoverGen += 1
+        val st = RemoteTakeoverState(
+            taskId = taskId,
+            sessionId = "BR-MOCK",
+            state = "stopped",
+            originUrl = "",
+            snapshotSuspended = true,
+            generation = takeoverGen,
+            actionToken = "",
+        )
+        takeoverState = st
+        val idx = sampleTasks.indexOfFirst { it.taskId == taskId }
+        if (idx >= 0) {
+            sampleTasks[idx] = sampleTasks[idx].copy(state = "cancelled", lastEvent = "owner_takeover_stop")
+        }
+        return Result.success(st)
     }
 }
