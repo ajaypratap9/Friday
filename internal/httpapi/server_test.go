@@ -400,3 +400,72 @@ func TestHTTPTeammateRoleRestrictedToReadOnlyChat(t *testing.T) {
 		t.Fatalf("teammate snapshot must not leak admin messages: %d %s", tmSnap.Code, tmSnap.Body.String())
 	}
 }
+
+func TestHTTPPhase8MemoryAndRemindersEndpoints(t *testing.T) {
+	srv, clk, _ := setupHTTPTest(t)
+	srv.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
+		Owner:       "team:ravi",
+		Username:    "ravi",
+		Role:        "teammate",
+		AccessToken: "ravi-tok",
+	})
+
+	// Teammate is strictly forbidden on /v1/memory and /v1/reminders.
+	for _, tc := range []struct {
+		method, path string
+	}{
+		{"GET", "/v1/memory"},
+		{"GET", "/v1/reminders"},
+	} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, authedWithToken(tc.method, tc.path, nil, "ravi-tok"))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for teammate %s %s, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Write a fact, pin it, search via alias, then forget it.
+	wRec := httptest.NewRecorder()
+	srv.ServeHTTP(wRec, authedReq("POST", "/v1/memory", []byte(`{"record_type":"episode","project":"BeUnwrapd","sensitivity":"SHARED","content_text":"BeUnwrapd presentation moved to 14:00 IST","source_ref":"chat:phone","aliases":["Unfoldd"]}`)))
+	if wRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 memory write, got %d %s", wRec.Code, wRec.Body.String())
+	}
+	var wOut struct {
+		Record struct {
+			MemoryID string `json:"memory_id"`
+			Version  int64  `json:"version"`
+		} `json:"record"`
+	}
+	_ = json.Unmarshal(wRec.Body.Bytes(), &wOut)
+
+	sRec := httptest.NewRecorder()
+	srv.ServeHTTP(sRec, authedReq("GET", "/v1/memory?query=Unfoldd", nil))
+	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Body.String(), "BeUnwrapd") {
+		t.Fatalf("expected alias search hit for Unfoldd, got %d %s", sRec.Code, sRec.Body.String())
+	}
+
+	pRec := httptest.NewRecorder()
+	srv.ServeHTTP(pRec, authedReq("PATCH", "/v1/memory/"+wOut.Record.MemoryID, []byte(`{"pinned":true}`)))
+	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Body.String(), `"pinned":true`) {
+		t.Fatalf("expected pin success, got %d %s", pRec.Code, pRec.Body.String())
+	}
+
+	dRec := httptest.NewRecorder()
+	srv.ServeHTTP(dRec, authedReq("DELETE", "/v1/memory/"+wOut.Record.MemoryID+"?expected_version=2", nil))
+	if dRec.Code != http.StatusOK || !strings.Contains(dRec.Body.String(), `"forgotten":true`) {
+		t.Fatalf("expected delete/forget success, got %d %s", dRec.Code, dRec.Body.String())
+	}
+
+	// Reminders create & shift flow
+	cRem := httptest.NewRecorder()
+	srv.ServeHTTP(cRem, authedReq("POST", "/v1/reminders", []byte(`{"title":"Project Exam","local_time":"2026-12-25 13:00","iana_zone":"Asia/Kolkata","lead_minutes":30}`)))
+	if cRem.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create reminder, got %d %s", cRem.Code, cRem.Body.String())
+	}
+	clk.AdvanceMS(1000)
+	shRec := httptest.NewRecorder()
+	srv.ServeHTTP(shRec, authedReq("POST", "/v1/reminders/shift", []byte(`{"target_hint":"Exam","new_local_time":"14:00"}`)))
+	if shRec.Code != http.StatusOK || !strings.Contains(shRec.Body.String(), `"updated":true`) || !strings.Contains(shRec.Body.String(), "13:30") {
+		t.Fatalf("expected shifted 13:30 reminder confirmation, got %d %s", shRec.Code, shRec.Body.String())
+	}
+}

@@ -44,6 +44,43 @@ class MockCoordinatorTransport(
         ),
     )
 
+    val sampleMemories = mutableListOf(
+        RemoteMemoryItem(
+            memoryId = "MEM-MOCK-1",
+            recordType = "preference",
+            project = "FRIDAY",
+            sensitivity = "SHARED",
+            contentText = "Call owner Ajay • Default concise Hinglish replies",
+            sourceRef = "prd:defaults",
+            version = 1L,
+            pinned = true,
+            whyAppeared = listOf("pinned", "owner_memory_index"),
+        ),
+        RemoteMemoryItem(
+            memoryId = "MEM-MOCK-2",
+            recordType = "episode",
+            project = "BeUnwrapd",
+            sensitivity = "SHARED",
+            contentText = "BeUnwrapd mobile 360px preview check queued cleanly",
+            sourceRef = "episode:2026-12-24",
+            version = 1L,
+            pinned = false,
+            whyAppeared = listOf("alias_match:Unfoldd"),
+        ),
+    )
+
+    val sampleReminders = mutableListOf(
+        RemoteReminderItem(
+            scheduleId = "REM-MOCK-1",
+            title = "Presentation",
+            localTime = "2026-12-25 14:00",
+            ianaZone = "Asia/Kolkata",
+            nextOccurrenceId = "OCC-MOCK-1",
+            state = "active",
+            version = 1L,
+        )
+    )
+
     val sampleTasks = mutableListOf(
         TaskEntity(
             taskId = "T17",
@@ -181,5 +218,100 @@ class MockCoordinatorTransport(
                 localOnlyHeld = false,
             )
         )
+    }
+
+    override suspend fun searchMemory(query: String): Result<RemoteMemorySearch> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        val q = query.trim().lowercase()
+        val matches = if (q.isEmpty()) {
+            sampleMemories.toList()
+        } else {
+            sampleMemories.filter {
+                it.contentText.lowercase().contains(q) ||
+                    it.project.lowercase().contains(q) ||
+                    (q.contains("unfoldd") && it.project.equals("BeUnwrapd", ignoreCase = true))
+            }
+        }
+        return Result.success(
+            RemoteMemorySearch(
+                hits = matches,
+                abstained = matches.isEmpty(),
+                replyText = if (matches.isEmpty()) "Clear memory match nahi mila." else matches.first().contentText,
+            )
+        )
+    }
+
+    override suspend fun writeMemory(
+        recordType: String,
+        project: String,
+        sensitivity: String,
+        contentText: String,
+        sourceRef: String,
+        aliases: List<String>,
+    ): Result<RemoteMemoryItem> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        val item = RemoteMemoryItem(
+            memoryId = "MEM-MOCK-${++nextSeq}",
+            recordType = recordType,
+            project = project,
+            sensitivity = sensitivity,
+            contentText = contentText,
+            sourceRef = sourceRef,
+            version = 1L,
+            pinned = false,
+            whyAppeared = listOf("owner:direct"),
+        )
+        sampleMemories.add(0, item)
+        return Result.success(item)
+    }
+
+    override suspend fun pinMemory(memoryId: String, pinned: Boolean): Result<RemoteMemoryItem> {
+        val idx = sampleMemories.indexOfFirst { it.memoryId == memoryId }
+        if (idx < 0) return Result.failure(NoSuchElementException(memoryId))
+        val updated = sampleMemories[idx].copy(pinned = pinned, version = sampleMemories[idx].version + 1)
+        sampleMemories[idx] = updated
+        return Result.success(updated)
+    }
+
+    override suspend fun editMemory(memoryId: String, expectedVersion: Long, contentText: String): Result<RemoteMemoryItem> {
+        val idx = sampleMemories.indexOfFirst { it.memoryId == memoryId }
+        if (idx < 0) return Result.failure(NoSuchElementException(memoryId))
+        val updated = sampleMemories[idx].copy(contentText = contentText, version = sampleMemories[idx].version + 1)
+        sampleMemories[idx] = updated
+        return Result.success(updated)
+    }
+
+    override suspend fun forgetMemory(memoryId: String, expectedVersion: Long): Result<Unit> {
+        sampleMemories.removeAll { it.memoryId == memoryId }
+        return Result.success(Unit)
+    }
+
+    override suspend fun exportMemory(): Result<String> = Result.success(
+        "Exported ${sampleMemories.size} items. Forgotten entries purge during encrypted backup restore verification."
+    )
+
+    override suspend fun fetchReminders(): Result<List<RemoteReminderItem>> = Result.success(sampleReminders.toList())
+
+    override suspend fun createReminder(title: String, localTime: String, leadMinutes: Int): Result<String> {
+        sampleReminders.add(
+            RemoteReminderItem(
+                scheduleId = "REM-MOCK-${++nextSeq}",
+                title = title,
+                localTime = localTime,
+                ianaZone = "Asia/Kolkata",
+                nextOccurrenceId = "OCC-MOCK-$nextSeq",
+                state = "active",
+                version = 1L,
+            )
+        )
+        return Result.success("$title $localTime (Asia/Kolkata) par set kar diya.")
+    }
+
+    override suspend fun shiftReminder(targetHint: String, newLocalTime: String): Result<String> {
+        val idx = sampleReminders.indexOfFirst { it.title.contains(targetHint, ignoreCase = true) }
+        if (idx < 0) return Result.failure(NoSuchElementException("Reminder not found"))
+        val cur = sampleReminders[idx]
+        sampleReminders[idx] = cur.copy(localTime = "2026-12-25 $newLocalTime", version = cur.version + 1)
+        return Result.success("${cur.title} ab $newLocalTime (Asia/Kolkata) hai. Purana reminder cancel karke set kar diya.")
     }
 }

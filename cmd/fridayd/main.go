@@ -46,6 +46,7 @@ func run(args []string) error {
 	runDrill := fs.Bool("drill", false, "run deterministic Phase 2 drill on an isolated temp DB and exit")
 	runDrillPhase3 := fs.Bool("drill-phase3", false, "run deterministic Phase 3 pairing/revocation drill and exit")
 	runDrillPhase4 := fs.Bool("drill-phase4", false, "run deterministic Phase 4 four-role routing drill and exit")
+	runDrillPhase8 := fs.Bool("drill-phase8", false, "run deterministic Phase 8 memory/reminder drill and exit")
 	providersConfigPath := fs.String("providers-config", "config/providers.mock.json", "path to non-secret providers JSON config")
 	envFile := fs.String("env-file", ".env", "optional server-side .env file loaded without overwriting existing env vars")
 	bootstrapOwner := fs.String("bootstrap-owner", "", "enroll first owner via trusted local admin session and exit")
@@ -69,6 +70,9 @@ func run(args []string) error {
 	}
 	if *runDrillPhase4 {
 		return executePhase4Drill(ctx, *providersConfigPath)
+	}
+	if *runDrillPhase8 {
+		return executePhase8Drill(ctx)
 	}
 	if *restoreVerify != "" {
 		return executeRestoreVerify(ctx, *restoreVerify)
@@ -314,6 +318,31 @@ func executePhase4Drill(ctx context.Context, cfgPath string) error {
 		return err
 	}
 	rep, err := models.RunPhase4Drill(ctx, cfg, clock.NewFakeClock(0))
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rep)
+}
+
+func executePhase8Drill(ctx context.Context) error {
+	tmpDir, err := os.MkdirTemp("", "friday-phase8-drill-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	clk := clock.NewFakeClock(0)
+	st, err := store.Open(ctx, filepath.Join(tmpDir, "drill-p8.db"), clk, store.DefaultBudgetPolicy())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.Migrate(ctx); err != nil {
+		return err
+	}
+	rep, err := tasks.RunPhase8Drill(ctx, st, clk, "drill-owner")
 	if err != nil {
 		return err
 	}

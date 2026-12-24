@@ -19,6 +19,7 @@ import (
 	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/chat"
 	"github.com/ajay/friday/internal/devices"
+	"github.com/ajay/friday/internal/memory"
 	"github.com/ajay/friday/internal/models"
 	"github.com/ajay/friday/internal/policy"
 	"github.com/ajay/friday/internal/store"
@@ -103,6 +104,8 @@ type AdminLoginConfig struct {
 type Server struct {
 	store        *store.Store
 	tasks        *tasks.Service
+	reminders    *tasks.ReminderService
+	memory       *memory.Service
 	authSvc      *auth.Service
 	chatSvc      *chat.Service
 	devices      *devices.Service
@@ -141,9 +144,11 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 	s := &Server{
-		store:   st,
-		tasks:   tasks.NewService(st),
-		authSvc: auth.NewService(st),
+		store:     st,
+		tasks:     tasks.NewService(st),
+		reminders: tasks.NewReminderService(st),
+		memory:    memory.NewService(st),
+		authSvc:   auth.NewService(st),
 		chatSvc: chat.NewService(st),
 		devices: devices.NewService(st),
 		auth:    authenticator,
@@ -208,6 +213,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PATCH /v1/messages/{id}", s.requireAuth(s.handleEditMessage))
 	s.mux.HandleFunc("DELETE /v1/messages/{id}", s.requireAuth(s.handleDeleteMessage))
 	s.mux.HandleFunc("GET /v1/snapshot", s.requireAuth(s.handleGetSnapshot))
+
+	s.mux.HandleFunc("GET /v1/memory", s.requireAdmin(s.handleListOrSearchMemory))
+	s.mux.HandleFunc("POST /v1/memory", s.requireAdmin(s.handleWriteMemory))
+	s.mux.HandleFunc("PATCH /v1/memory/{id}", s.requireAdmin(s.handlePatchMemory))
+	s.mux.HandleFunc("DELETE /v1/memory/{id}", s.requireAdmin(s.handleDeleteMemory))
+	s.mux.HandleFunc("GET /v1/memory/export", s.requireAdmin(s.handleExportMemory))
+	s.mux.HandleFunc("GET /v1/reminders", s.requireAdmin(s.handleListReminders))
+	s.mux.HandleFunc("POST /v1/reminders", s.requireAdmin(s.handleCreateReminder))
+	s.mux.HandleFunc("POST /v1/reminders/shift", s.requireAdmin(s.handleShiftReminder))
+	s.mux.HandleFunc("POST /v1/reminders/process", s.requireAdmin(s.handleProcessReminders))
 
 	s.mux.HandleFunc("POST /v1/tasks", s.requireAdmin(s.handleCreateTask))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAdmin(s.handleGetTask))
@@ -772,6 +787,165 @@ func (s *Server) handleReconcileStep(w http.ResponseWriter, r *http.Request, own
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reconciled"})
+}
+
+func (s *Server) handleListOrSearchMemory(w http.ResponseWriter, r *http.Request, owner, device string) {
+	q := r.URL.Query()
+	res, err := s.memory.Search(r.Context(), memory.QueryInput{
+		Owner:             owner,
+		Query:             q.Get("query"),
+		DeviceID:          q.Get("device"),
+		Project:           q.Get("project"),
+		StrictProject:     q.Get("strict_project") == "true",
+		AllowLocalOnly:    device != "" && q.Get("allow_local_only") != "false",
+		IncludeCandidates: q.Get("include_candidates") == "true",
+	})
+	if err != nil {
+		s.writeMemoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleWriteMemory(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var in memory.WriteInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.Owner = owner
+	res, err := s.memory.Write(r.Context(), in)
+	if err != nil {
+		s.writeMemoryErr(w, err)
+		return
+	}
+	status := http.StatusOK
+	if res.Recorded {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handlePatchMemory(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var body struct {
+		ExpectedVersion int64    `json:"expected_version"`
+		ContentText     string   `json:"content_text"`
+		Aliases         []string `json:"aliases"`
+		Pinned          *bool    `json:"pinned"`
+		Approve         *bool    `json:"approve"`
+	}
+	if !decodeBoundedJSON(w, r, &body) {
+		return
+	}
+	id := r.PathValue("id")
+	var rec memory.MemoryRecord
+	var err error
+	switch {
+	case body.Approve != nil:
+		rec, err = s.memory.ReviewCandidate(r.Context(), owner, id, *body.Approve)
+	case body.Pinned != nil:
+		rec, err = s.memory.Pin(r.Context(), owner, id, *body.Pinned)
+	default:
+		rec, err = s.memory.Edit(r.Context(), owner, id, body.ExpectedVersion, body.ContentText, body.Aliases)
+	}
+	if err != nil {
+		s.writeMemoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var expectedVer int64
+	if raw := r.URL.Query().Get("expected_version"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeErr(w, http.StatusBadRequest, "INVALID_VERSION", "expected_version must be non-negative")
+			return
+		}
+		expectedVer = v
+	}
+	id := r.PathValue("id")
+	if err := s.memory.Forget(r.Context(), owner, id, expectedVer, "owner_forget"); err != nil {
+		s.writeMemoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"memory_id": id, "forgotten": true})
+}
+
+func (s *Server) handleExportMemory(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	bundle, err := s.memory.Export(r.Context(), owner)
+	if err != nil {
+		s.writeMemoryErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
+}
+
+func (s *Server) handleListReminders(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	list, err := s.reminders.ListReminders(r.Context(), owner, r.URL.Query().Get("state"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "REMINDER_QUERY_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reminders": list})
+}
+
+func (s *Server) handleCreateReminder(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var in tasks.CreateReminderInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.Owner = owner
+	res, err := s.reminders.CreateReminder(r.Context(), in)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_REMINDER", err.Error())
+		return
+	}
+	status := http.StatusOK
+	if res.Schedule != nil {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleShiftReminder(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var in tasks.ShiftReminderInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.Owner = owner
+	res, err := s.reminders.ShiftReminder(r.Context(), in)
+	if errors.Is(err, tasks.ErrReminderMissing) {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "REMINDER_SHIFT_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleProcessReminders(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	delivered, err := s.reminders.ProcessDueReminders(r.Context(), owner)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "REMINDER_PROCESS_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"delivered": delivered})
+}
+
+func (s *Server) writeMemoryErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, memory.ErrNotFound), errors.Is(err, memory.ErrTombstoned):
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+	case errors.Is(err, memory.ErrVersionConflict):
+		writeErr(w, http.StatusConflict, "STALE_VERSION", err.Error())
+	case errors.Is(err, memory.ErrUntrustedWriteBlocked):
+		writeErr(w, http.StatusForbidden, "UNTRUSTED_WRITE_BLOCKED", err.Error())
+	default:
+		writeErr(w, http.StatusBadRequest, "INVALID_MEMORY", err.Error())
+	}
 }
 
 func (s *Server) writeAuthErr(w http.ResponseWriter, err error) {

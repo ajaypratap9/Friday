@@ -80,6 +80,7 @@ type RestoreReport struct {
 	LeasesInvalidated  int64 `json:"leases_invalidated"`
 	GrantsRevoked      int64 `json:"grants_revoked"`
 	OutboxCancelled    int64 `json:"outbox_cancelled"`
+	TombstonesPurged   int64 `json:"tombstones_purged"`
 }
 
 // Store serializes SQLite writes on a single connection while allowing bounded concurrent reads.
@@ -505,6 +506,43 @@ func RestoreAndVerify(ctx context.Context, backupPath, targetPath string, clk cl
 		return rep, err
 	}
 	rep.GrantsRevoked, _ = r3.RowsAffected()
+
+	// Propagate deletion tombstones to FTS snippets, embeddings, and active memory rows on restore.
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM memory_fts WHERE EXISTS (
+			SELECT 1 FROM memory_tombstones t
+			WHERE t.owner = memory_fts.owner AND t.memory_id = memory_fts.memory_id
+		) OR EXISTS (
+			SELECT 1 FROM memory_versions m
+			WHERE m.owner = memory_fts.owner AND m.memory_id = memory_fts.memory_id AND m.tombstoned_utc IS NOT NULL
+		)`,
+	); err != nil {
+		_ = tx.Rollback()
+		return rep, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM memory_embeddings WHERE EXISTS (
+			SELECT 1 FROM memory_tombstones t
+			WHERE t.owner = memory_embeddings.owner AND t.memory_id = memory_embeddings.memory_id
+		)`,
+	); err != nil {
+		_ = tx.Rollback()
+		return rep, err
+	}
+	r4, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM memory_versions WHERE tombstoned_utc IS NOT NULL OR EXISTS (
+			SELECT 1 FROM memory_tombstones t
+			WHERE t.owner = memory_versions.owner AND t.memory_id = memory_versions.memory_id
+		)`,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return rep, err
+	}
+	rep.TombstonesPurged, _ = r4.RowsAffected()
 
 	if err := tx.Commit(); err != nil {
 		return rep, err

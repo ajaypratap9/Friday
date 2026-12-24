@@ -10,6 +10,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 /**
  * Real HTTP/HTTPS transport to the Go `fridayd` coordinator using standard HttpURLConnection.
@@ -240,6 +241,157 @@ class HttpCoordinatorTransport(
             )
         }
     }
+
+    override suspend fun searchMemory(query: String): Result<RemoteMemorySearch> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+            val (code, text) = request("GET", "/v1/memory?query=$encoded", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val root = JSONObject(text)
+            val arr = root.optJSONArray("hits") ?: JSONArray()
+            val hits = mutableListOf<RemoteMemoryItem>()
+            for (i in 0 until arr.length()) {
+                val h = arr.getJSONObject(i)
+                val rec = h.getJSONObject("record")
+                val whyArr = h.optJSONArray("why_appeared") ?: JSONArray()
+                val why = mutableListOf<String>()
+                for (j in 0 until whyArr.length()) why.add(whyArr.optString(j))
+                hits.add(parseMemoryRecord(rec, why))
+            }
+            RemoteMemorySearch(
+                hits = hits,
+                abstained = root.optBoolean("abstained", false),
+                replyText = root.optString("reply_text", ""),
+            )
+        }
+    }
+
+    override suspend fun writeMemory(
+        recordType: String,
+        project: String,
+        sensitivity: String,
+        contentText: String,
+        sourceRef: String,
+        aliases: List<String>,
+    ): Result<RemoteMemoryItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("record_type", recordType)
+                put("project", project)
+                put("sensitivity", sensitivity)
+                put("content_text", contentText)
+                put("source_ref", sourceRef)
+                put("aliases", JSONArray(aliases))
+            }
+            val (code, text) = request("POST", "/v1/memory", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            val rec = JSONObject(text).getJSONObject("record")
+            parseMemoryRecord(rec, emptyList())
+        }
+    }
+
+    override suspend fun pinMemory(memoryId: String, pinned: Boolean): Result<RemoteMemoryItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply { put("pinned", pinned) }
+            val (code, text) = request("PATCH", "/v1/memory/$memoryId", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            parseMemoryRecord(JSONObject(text), emptyList())
+        }
+    }
+
+    override suspend fun editMemory(
+        memoryId: String,
+        expectedVersion: Long,
+        contentText: String,
+    ): Result<RemoteMemoryItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("expected_version", expectedVersion)
+                put("content_text", contentText)
+            }
+            val (code, text) = request("PATCH", "/v1/memory/$memoryId", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            parseMemoryRecord(JSONObject(text), emptyList())
+        }
+    }
+
+    override suspend fun forgetMemory(memoryId: String, expectedVersion: Long): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("DELETE", "/v1/memory/$memoryId?expected_version=$expectedVersion", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+        }
+    }
+
+    override suspend fun exportMemory(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", "/v1/memory/export", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val obj = JSONObject(text)
+            obj.optString("backup_retention_note", "Export ready (${obj.optJSONArray("active_records")?.length() ?: 0} items)")
+        }
+    }
+
+    override suspend fun fetchReminders(): Result<List<RemoteReminderItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", "/v1/reminders", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val arr = JSONObject(text).optJSONArray("reminders") ?: JSONArray()
+            val out = mutableListOf<RemoteReminderItem>()
+            for (i in 0 until arr.length()) {
+                val r = arr.getJSONObject(i)
+                out.add(
+                    RemoteReminderItem(
+                        scheduleId = r.getString("schedule_id"),
+                        title = r.getString("title"),
+                        localTime = r.getString("local_time"),
+                        ianaZone = r.optString("iana_zone", "Asia/Kolkata"),
+                        nextOccurrenceId = r.optString("next_occurrence_id", ""),
+                        state = r.optString("state", "active"),
+                        version = r.optLong("version", 1L),
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    override suspend fun createReminder(title: String, localTime: String, leadMinutes: Int): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("title", title)
+                put("local_time", localTime)
+                put("iana_zone", "Asia/Kolkata")
+                put("lead_minutes", leadMinutes)
+            }
+            val (code, text) = request("POST", "/v1/reminders", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            JSONObject(text).optString("reply_text", "Reminder saved")
+        }
+    }
+
+    override suspend fun shiftReminder(targetHint: String, newLocalTime: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("target_hint", targetHint)
+                put("new_local_time", newLocalTime)
+            }
+            val (code, text) = request("POST", "/v1/reminders/shift", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            JSONObject(text).optString("reply_text", "Updated")
+        }
+    }
+
+    private fun parseMemoryRecord(rec: JSONObject, why: List<String>): RemoteMemoryItem = RemoteMemoryItem(
+        memoryId = rec.getString("memory_id"),
+        recordType = rec.optString("record_type", "fact"),
+        project = rec.optString("project", ""),
+        sensitivity = rec.optString("sensitivity", "SHARED"),
+        contentText = rec.optString("content_text", ""),
+        sourceRef = rec.optString("source_ref", ""),
+        version = rec.optLong("version", 1L),
+        pinned = rec.optBoolean("pinned", false),
+        whyAppeared = why,
+    )
 
     private fun parseDevice(d: JSONObject): DeviceEntity = DeviceEntity(
         deviceId = d.getString("device_id"),

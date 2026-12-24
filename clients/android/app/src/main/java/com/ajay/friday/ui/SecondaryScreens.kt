@@ -155,65 +155,7 @@ fun CallScreen(
 }
 
 @Composable
-fun MemoryScreen(
-    ownerName: String = "Ajay Pratap Singh",
-    threadCount: Int = 0,
-    deviceCount: Int = 0,
-    privateSession: Boolean = false,
-    onTogglePrivateSession: (Boolean) -> Unit = {},
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("Memory Overview", color = InkBlack, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-
-        Surface(
-            color = PureWhite,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, HairlineBorder),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                MemoryStatRow("Admin Owner", ownerName)
-                MemoryStatRow("Timezone & Locale", "Asia/Kolkata • Hinglish / English")
-                MemoryStatRow("Saved Threads", "$threadCount conversations")
-                MemoryStatRow("Paired Devices", "$deviceCount registered")
-            }
-        }
-
-        Surface(
-            color = PureWhite,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, HairlineBorder),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Private Session", color = InkBlack, style = MaterialTheme.typography.titleSmall)
-                    Text("Do not retain chat context in memory", color = InkMuted, style = MaterialTheme.typography.bodyMedium)
-                }
-                Switch(
-                    checked = privateSession,
-                    onCheckedChange = onTogglePrivateSession,
-                    colors = SwitchDefaults.colors(checkedTrackColor = MarvelRed),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MemoryStatRow(label: String, value: String) {
+fun MemoryStatRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,

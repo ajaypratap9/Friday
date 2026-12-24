@@ -21,7 +21,10 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import com.ajay.friday.data.AdminSession
@@ -437,6 +440,60 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithText("Hii").assertIsDisplayed()
         } finally {
             SessionStore.clearAllForTests(ctx)
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun phase8MemoryEditorShowsFactsWhyAndReminderShift() {
+        val (db, dbFile) = openTempRoom("phase8-ui")
+        try {
+            val session = AdminSession(
+                owner = "ajay",
+                username = "ajay",
+                displayName = "Ajay Pratap Singh",
+                role = "admin",
+                accessToken = "p8-test-tok",
+                coordinatorUrl = "http://127.0.0.1:18080",
+                isLiveCoordinator = false,
+            )
+            composeRule.setContent {
+                FridayTheme {
+                    FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
+                }
+            }
+            composeRule.onNodeWithContentDescription("Open sidebar").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Memory").getUnclippedBoundsInRoot().left >= 0.dp
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithText("Memory").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Memory Overview").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithContentDescription("Memory list")
+                .performScrollToNode(hasText("Call owner Ajay • Default concise Hinglish replies"))
+            composeRule.onNodeWithText("Call owner Ajay • Default concise Hinglish replies").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Memory list")
+                .performScrollToNode(hasText("Presentation"))
+            composeRule.onNodeWithText("Presentation").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Memory list")
+                .performScrollToNode(hasContentDescription("Export memory and backup policy"))
+            composeRule.onNodeWithContentDescription("Export memory and backup policy").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithContentDescription("Memory list")
+                        .performScrollToNode(hasText("Exported 2 items", substring = true))
+                    composeRule.onNodeWithText("Exported 2 items", substring = true).assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+        } finally {
             db.close()
             dbFile.delete()
         }

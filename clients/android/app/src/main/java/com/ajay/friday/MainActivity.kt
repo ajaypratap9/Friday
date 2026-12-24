@@ -91,7 +91,9 @@ import com.ajay.friday.sync.DecisionGuard
 import com.ajay.friday.sync.EventSync
 import com.ajay.friday.sync.HttpCoordinatorTransport
 import com.ajay.friday.sync.MockCoordinatorTransport
+import com.ajay.friday.sync.RemoteMemoryItem
 import com.ajay.friday.sync.RemoteModelRole
+import com.ajay.friday.sync.RemoteReminderItem
 import com.ajay.friday.theme.CanvasOffWhite
 import com.ajay.friday.theme.FridayTheme
 import com.ajay.friday.theme.HairlineBorder
@@ -234,6 +236,10 @@ fun FridayAdminShell(
     var statusNotice by remember { mutableStateOf("") }
     var notificationStatus by remember { mutableStateOf("") }
     var modelRoles by remember { mutableStateOf<List<RemoteModelRole>>(emptyList()) }
+    var memories by remember { mutableStateOf<List<RemoteMemoryItem>>(emptyList()) }
+    var reminders by remember { mutableStateOf<List<RemoteReminderItem>>(emptyList()) }
+    var memoryQuery by remember { mutableStateOf("") }
+    var memoryNotice by remember { mutableStateOf("") }
     var isReplying by remember { mutableStateOf(false) }
     var privateSession by remember { mutableStateOf(false) }
     var attachmentName by remember { mutableStateOf<String?>(null) }
@@ -293,6 +299,10 @@ fun FridayAdminShell(
                     }
                 }
                 activeTransport.fetchModelRoles().onSuccess { modelRoles = it }
+                activeTransport.searchMemory(memoryQuery).onSuccess { res ->
+                    memories = res.hits
+                }
+                activeTransport.fetchReminders().onSuccess { reminders = it }
             }
         }
     }
@@ -363,7 +373,7 @@ fun FridayAdminShell(
                 },
                 onSelectScreen = { target ->
                     activeScreen = target
-                    if (target == FridayScreen.DEVICES) {
+                    if (target == FridayScreen.DEVICES || target == FridayScreen.MEMORY) {
                         refreshCoordinatorState()
                     }
                     scope.launch { drawerState.close() }
@@ -606,7 +616,85 @@ fun FridayAdminShell(
                                 threadCount = threads.size,
                                 deviceCount = devices.size,
                                 privateSession = privateSession,
+                                memories = memories,
+                                reminders = reminders,
+                                memoryNotice = memoryNotice,
                                 onTogglePrivateSession = { privateSession = it },
+                                onSearch = { q ->
+                                    memoryQuery = q
+                                    scope.launch {
+                                        activeTransport.searchMemory(q).onSuccess { res ->
+                                            memories = res.hits
+                                            if (res.abstained && q.isNotBlank()) {
+                                                memoryNotice = res.replyText
+                                            } else if (memoryNotice.startsWith("Clear") || memoryNotice.startsWith("Pakka")) {
+                                                memoryNotice = ""
+                                            }
+                                        }
+                                    }
+                                },
+                                onAddMemory = { proj, body ->
+                                    scope.launch {
+                                        activeTransport.writeMemory(
+                                            recordType = "fact",
+                                            project = proj,
+                                            sensitivity = "SHARED",
+                                            contentText = body,
+                                            sourceRef = "android:editor",
+                                        ).onSuccess {
+                                            memoryNotice = "Saved fact."
+                                            refreshCoordinatorState()
+                                        }.onFailure { err ->
+                                            memoryNotice = err.message ?: "Save failed"
+                                        }
+                                    }
+                                },
+                                onPinMemory = { item ->
+                                    scope.launch {
+                                        activeTransport.pinMemory(item.memoryId, !item.pinned).onSuccess {
+                                            refreshCoordinatorState()
+                                        }
+                                    }
+                                },
+                                onEditMemory = { item, updated ->
+                                    scope.launch {
+                                        activeTransport.editMemory(item.memoryId, item.version, updated).onSuccess {
+                                            memoryNotice = "Updated v${it.version}."
+                                            refreshCoordinatorState()
+                                        }.onFailure { err ->
+                                            memoryNotice = err.message ?: "Edit conflict"
+                                        }
+                                    }
+                                },
+                                onForgetMemory = { item ->
+                                    scope.launch {
+                                        activeTransport.forgetMemory(item.memoryId, item.version).onSuccess {
+                                            memoryNotice = "Forgotten everywhere (tombstoned)."
+                                            refreshCoordinatorState()
+                                        }.onFailure { err ->
+                                            memoryNotice = err.message ?: "Forget failed"
+                                        }
+                                    }
+                                },
+                                onExportMemory = {
+                                    scope.launch {
+                                        activeTransport.exportMemory().onSuccess { note ->
+                                            memoryNotice = note
+                                        }.onFailure { err ->
+                                            memoryNotice = err.message ?: "Export failed"
+                                        }
+                                    }
+                                },
+                                onShiftReminder = { hint, timeStr ->
+                                    scope.launch {
+                                        activeTransport.shiftReminder(hint, timeStr).onSuccess { reply ->
+                                            memoryNotice = reply
+                                            refreshCoordinatorState()
+                                        }.onFailure { err ->
+                                            memoryNotice = err.message ?: "Shift failed"
+                                        }
+                                    }
+                                },
                             )
 
                             FridayScreen.SETTINGS -> SettingsScreen(

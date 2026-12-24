@@ -138,12 +138,28 @@ class DeviceVerificationTest {
         if (BuildConfig.IS_TEAMMATE_APP) {
             assertTrue("Teammate must be forbidden from /v1/devices", transport.fetchDevices().isFailure)
             assertTrue("Teammate must be forbidden from /v1/models/status", transport.fetchModelRoles().isFailure)
+            assertTrue("Teammate must be forbidden from /v1/memory", transport.writeMemory("fact", "Test", "SHARED", "x", "phone").isFailure)
         } else {
             val roles = transport.fetchModelRoles().getOrThrow()
             assertEquals(4, roles.size)
             assertTrue(roles.any { it.role == "chat" && it.model == "gemini-3.5-flash-lite" })
             assertTrue(roles.any { it.role == "plan" && it.model == "gemini-helium" })
             assertTrue(roles.any { it.role == "fallback" && it.model == "openai/gpt-oss-20b" })
+
+            // Phase 8 live memory write, alias search (Unfoldd -> BeUnwrapd), forget & reminder shift on OnePlus -> fridayd.
+            val written = transport.writeMemory(
+                recordType = "episode",
+                project = "BeUnwrapd",
+                sensitivity = "SHARED",
+                contentText = "BeUnwrapd phase 8 device check passed",
+                sourceRef = "android:cph2613",
+                aliases = listOf("Unfoldd"),
+            ).getOrThrow()
+            val searched = transport.searchMemory("Unfoldd").getOrThrow()
+            assertTrue(searched.hits.any { it.memoryId == written.memoryId })
+            transport.forgetMemory(written.memoryId, written.version).getOrThrow()
+            val afterForget = transport.searchMemory("BeUnwrapd phase 8").getOrThrow()
+            assertTrue(afterForget.abstained || afterForget.hits.none { it.memoryId == written.memoryId })
         }
 
         val reply = transport.routeModelMessage(

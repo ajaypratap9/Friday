@@ -68,6 +68,34 @@ data class RemoteModelReply(
     val errorCode: String = "",
 )
 
+data class RemoteMemoryItem(
+    val memoryId: String,
+    val recordType: String,
+    val project: String,
+    val sensitivity: String,
+    val contentText: String,
+    val sourceRef: String,
+    val version: Long,
+    val pinned: Boolean,
+    val whyAppeared: List<String> = emptyList(),
+)
+
+data class RemoteMemorySearch(
+    val hits: List<RemoteMemoryItem>,
+    val abstained: Boolean,
+    val replyText: String = "",
+)
+
+data class RemoteReminderItem(
+    val scheduleId: String,
+    val title: String,
+    val localTime: String,
+    val ianaZone: String,
+    val nextOccurrenceId: String,
+    val state: String,
+    val version: Long,
+)
+
 /**
  * Typed network interface to the Go coordinator (`reference/api.md`).
  * Credentials stay strictly server-side; the Android client never holds raw AI keys.
@@ -109,4 +137,36 @@ interface CoordinatorTransport {
         purpose: String = "simple_qa",
         providerGrant: Boolean = true,
     ): Result<RemoteModelReply> = Result.failure(UnsupportedOperationException("Model routing disabled"))
+
+    suspend fun searchMemory(query: String = ""): Result<RemoteMemorySearch> =
+        Result.success(RemoteMemorySearch(emptyList(), false, ""))
+
+    suspend fun writeMemory(
+        recordType: String,
+        project: String,
+        sensitivity: String,
+        contentText: String,
+        sourceRef: String,
+        aliases: List<String> = emptyList(),
+    ): Result<RemoteMemoryItem> = Result.failure(UnsupportedOperationException("Memory disabled"))
+
+    suspend fun pinMemory(memoryId: String, pinned: Boolean): Result<RemoteMemoryItem> =
+        Result.failure(UnsupportedOperationException("Memory disabled"))
+
+    suspend fun editMemory(memoryId: String, expectedVersion: Long, contentText: String): Result<RemoteMemoryItem> =
+        Result.failure(UnsupportedOperationException("Memory disabled"))
+
+    suspend fun forgetMemory(memoryId: String, expectedVersion: Long): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Memory disabled"))
+
+    suspend fun exportMemory(): Result<String> =
+        Result.failure(UnsupportedOperationException("Memory export disabled"))
+
+    suspend fun fetchReminders(): Result<List<RemoteReminderItem>> = Result.success(emptyList())
+
+    suspend fun createReminder(title: String, localTime: String, leadMinutes: Int = 30): Result<String> =
+        Result.failure(UnsupportedOperationException("Reminders disabled"))
+
+    suspend fun shiftReminder(targetHint: String, newLocalTime: String): Result<String> =
+        Result.failure(UnsupportedOperationException("Reminders disabled"))
 }
