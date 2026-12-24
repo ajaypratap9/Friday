@@ -673,3 +673,45 @@ func TestHTTPPhase11AlertsAndAtomicCallClaim(t *testing.T) {
 		t.Fatalf("expected 410 INVITE_EXPIRED, got %d (%s)", lateAcc.Code, lateAcc.Body.String())
 	}
 }
+
+func TestHTTPPhase12UtilityCapabilitySyncAndStaleRevision(t *testing.T) {
+	srv, _, st := setupHTTPTest(t)
+	ctx := context.Background()
+
+	// Seed paired device and test monotonic coarse capability manifest updates (R03, R14).
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO devices(owner, device, epoch, mode, display_name, platform, last_seen_utc)
+		 VALUES ('test-owner', 'test-dev', 1, 'remote_ready', 'OnePlus CPH2613', 'android', 1766590000000)`,
+	); err != nil {
+		t.Fatalf("seed device: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO device_keys(owner, device, key_id, public_key_pem, capability_revision, capabilities_json, last_seen_utc)
+		 VALUES ('test-owner', 'test-dev', 'k1', 'pub', 1, '["mic:granted"]', 1766590000000)`,
+	); err != nil {
+		t.Fatalf("seed device_key: %v", err)
+	}
+
+	// Rev 2 updates coarse capability flags cleanly.
+	r2 := httptest.NewRecorder()
+	srv.ServeHTTP(r2, authedReq("PUT", "/v1/devices/self/capabilities", []byte(`{"revision":2,"mode":"remote_ready","capabilities":["mic:granted","contacts:picker_only","hotspot:local_only"]}`)))
+	if r2.Code != http.StatusOK || !strings.Contains(r2.Body.String(), `"access_revision":2`) {
+		t.Fatalf("expected 200 on rev 2 capabilities sync, got %d (%s)", r2.Code, r2.Body.String())
+	}
+
+	// Rev 3 records local mic revocation cleanly on coordinator.
+	r3 := httptest.NewRecorder()
+	srv.ServeHTTP(r3, authedReq("PUT", "/v1/devices/self/capabilities", []byte(`{"revision":3,"mode":"remote_ready","capabilities":["mic:revoked","contacts:picker_only","hotspot:local_only"]}`)))
+	if r3.Code != http.StatusOK || !strings.Contains(r3.Body.String(), `mic:revoked`) {
+		t.Fatalf("expected 200 on rev 3 revocation sync, got %d (%s)", r3.Code, r3.Body.String())
+	}
+
+	// Replaying stale rev 2 fails with 409 STALE_REVISION.
+	stale := httptest.NewRecorder()
+	srv.ServeHTTP(stale, authedReq("PUT", "/v1/devices/self/capabilities", []byte(`{"revision":2,"mode":"remote_ready","capabilities":["mic:granted"]}`)))
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("expected 409 STALE_REVISION, got %d (%s)", stale.Code, stale.Body.String())
+	}
+}

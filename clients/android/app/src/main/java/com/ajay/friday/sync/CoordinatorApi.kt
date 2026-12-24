@@ -323,4 +323,10 @@ interface CoordinatorTransport {
         callId: String,
         reason: String = "hangup",
     ): Result<RemoteCallInvite> = Result.failure(UnsupportedOperationException("Calls disabled"))
+
+    suspend fun updateSelfCapabilities(
+        revision: Long,
+        mode: String = "remote_ready",
+        capabilities: List<String>,
+    ): Result<DeviceEntity> = Result.failure(UnsupportedOperationException("Device capabilities disabled"))
 }

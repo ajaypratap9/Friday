@@ -88,6 +88,12 @@ import com.ajay.friday.call.LocalCallAudioController
 import com.ajay.friday.push.OpaqueInviteProcessor
 import com.ajay.friday.push.OpaquePushInvite
 import com.ajay.friday.data.AdminSession
+import com.ajay.friday.devices.CapabilityRegistry
+import com.ajay.friday.devices.ContactActions
+import com.ajay.friday.devices.ContactCandidate
+import com.ajay.friday.devices.ContactResolution
+import com.ajay.friday.devices.MicAnswerCheckResult
+import com.ajay.friday.devices.NetworkActions
 import com.ajay.friday.data.ChatThreadEntity
 import com.ajay.friday.data.DeliveryStage
 import com.ajay.friday.data.FridayDatabase
@@ -259,6 +265,11 @@ fun FridayAdminShell(
     var cameraSelection by remember { mutableStateOf(CameraSelectionState()) }
     val incomingCoordinator = remember { IncomingCallCoordinator() }
     var incomingSnapshot by remember { mutableStateOf(incomingCoordinator.snapshot) }
+    val capabilityRegistry = remember { CapabilityRegistry() }
+    val contactActions = remember { ContactActions() }
+    var capabilityEntries by remember { mutableStateOf(capabilityRegistry.recheckAll(context)) }
+    var utilityStatus by remember { mutableStateOf("") }
+    var disambiguationChoices by remember { mutableStateOf<List<ContactCandidate>>(emptyList()) }
     var memoryNotice by remember { mutableStateOf("") }
     var isReplying by remember { mutableStateOf(false) }
     var privateSession by remember { mutableStateOf(false) }
@@ -689,13 +700,84 @@ fun FridayAdminShell(
                             FridayScreen.DEVICES -> DeviceScreen(
                                 devices = devices,
                                 activeDeviceId = selectedDevice,
-                                onRefreshDevices = { refreshCoordinatorState() },
+                                onRefreshDevices = {
+                                    capabilityEntries = capabilityRegistry.recheckAll(context)
+                                    refreshCoordinatorState()
+                                },
                                 onSelectDevice = { devId ->
                                     selectedDevice = devId
                                     activeScreen = FridayScreen.CHAT
                                 },
                                 onRevokeDevice = { devId ->
                                     statusNotice = "Device $devId revoke requires server confirmation."
+                                },
+                                capabilities = capabilityEntries,
+                                utilityStatus = utilityStatus,
+                                disambiguationChoices = disambiguationChoices,
+                                onRecheckCapabilities = {
+                                    capabilityEntries = capabilityRegistry.recheckAll(context)
+                                    val rev = capabilityRegistry.bumpRevision()
+                                    val caps = capabilityRegistry.coarseCapabilitiesForVps()
+                                    scope.launch {
+                                        activeTransport.updateSelfCapabilities(rev, "remote_ready", caps)
+                                            .onSuccess { synced ->
+                                                utilityStatus = "Synced v${synced.accessRevision} capabilities (${caps.size} features)"
+                                            }
+                                            .onFailure {
+                                                utilityStatus = "Local recheck complete (${caps.size} features tracked)"
+                                            }
+                                    }
+                                },
+                                onCheckMicAnswer = {
+                                    capabilityEntries = capabilityRegistry.recheckAll(context)
+                                    val micGranted = capabilityEntries.firstOrNull { it.key == "mic" }?.granted == true
+                                    utilityStatus = when (val res = NetworkActions.checkMicBeforeAnswer(micGranted, true)) {
+                                        is MicAnswerCheckResult.Ready -> res.note
+                                        is MicAnswerCheckResult.Limited -> res.explanation
+                                    }
+                                },
+                                onDraftAmbiguousContact = {
+                                    val sampleContacts = listOf(
+                                        ContactCandidate("c1", "Rahul Verma (Work)", "+91-98xxx-111", "content://contacts/1"),
+                                        ContactCandidate("c2", "Rahul Verma (Personal)", "+91-98xxx-222", "content://contacts/2"),
+                                    )
+                                    when (val res = contactActions.resolveDraftContact("Rahul", sampleContacts)) {
+                                        is ContactResolution.Resolved -> {
+                                            disambiguationChoices = emptyList()
+                                            utilityStatus = "Draft recipient: ${res.contact.displayName}"
+                                        }
+                                        is ContactResolution.NeedsDisambiguation -> {
+                                            disambiguationChoices = res.candidates
+                                            utilityStatus = res.prompt
+                                        }
+                                        is ContactResolution.NotFound -> {
+                                            disambiguationChoices = emptyList()
+                                            utilityStatus = "No matching contact found."
+                                        }
+                                    }
+                                },
+                                onPickContactCandidate = { picked ->
+                                    disambiguationChoices = emptyList()
+                                    contactActions.purgeTransientCache()
+                                    utilityStatus = "Selected ${picked.displayName} (${picked.contactUri})"
+                                },
+                                onConnectEarbuds = {
+                                    capabilityEntries = capabilityRegistry.recheckAll(context)
+                                    val btGranted = capabilityEntries.firstOrNull { it.key == "bluetooth_audio" }?.granted == true
+                                    val outcome = NetworkActions.requestBluetoothAudioConnect(
+                                        deviceName = "Owner Earbuds",
+                                        bluetoothConnectGranted = btGranted,
+                                        supportsDirectProfileApi = false,
+                                    )
+                                    utilityStatus = outcome.explanation
+                                },
+                                onCheckLocalHotspot = {
+                                    val hs = NetworkActions.evaluateHotspotState(
+                                        localOnlyHotspotActive = true,
+                                        internetTetherActive = false,
+                                        carrierProvisioned = false,
+                                    )
+                                    utilityStatus = hs.explanation
                                 },
                             )
 
@@ -965,14 +1047,17 @@ fun FridayAdminShell(
                                         callAudioSnapshot = callController.hangUp()
                                         cameraSelection = CameraChooser.select(CameraFeedMode.OFF, hwCaps)
                                         scope.launch {
-                                            if (sid.isNotBlank()) {
-                                                activeTransport.endLiveSession(sid)
+                                            try {
+                                                if (sid.isNotBlank()) {
+                                                    activeTransport.endLiveSession(sid)
+                                                }
+                                                tasks.firstOrNull()?.let {
+                                                    activeTransport.cancelTask(it.taskId, "emergency_call_stop")
+                                                    db.taskDao().updateState(it.taskId, "cancelled", "emergency_call_stop", System.currentTimeMillis())
+                                                }
+                                            } finally {
+                                                activeScreen = FridayScreen.CHAT
                                             }
-                                            tasks.firstOrNull()?.let {
-                                                activeTransport.cancelTask(it.taskId, "emergency_call_stop")
-                                                db.taskDao().updateState(it.taskId, "cancelled", "emergency_call_stop", System.currentTimeMillis())
-                                            }
-                                            activeScreen = FridayScreen.CHAT
                                         }
                                     },
                                 )

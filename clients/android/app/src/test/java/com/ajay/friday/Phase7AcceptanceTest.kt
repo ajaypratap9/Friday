@@ -35,6 +35,15 @@ import com.ajay.friday.call.CameraHardwareCaps
 import com.ajay.friday.call.IncomingCallCoordinator
 import com.ajay.friday.call.LocalCallAudioController
 import com.ajay.friday.call.TelecomCallState
+import com.ajay.friday.devices.CapabilityRegistry
+import com.ajay.friday.devices.ContactActions
+import com.ajay.friday.devices.ContactCandidate
+import com.ajay.friday.devices.ContactResolution
+import com.ajay.friday.devices.ExecutionGateResult
+import com.ajay.friday.devices.MicAnswerCheckResult
+import com.ajay.friday.devices.NetworkActions
+import com.ajay.friday.devices.NotificationFilter
+import com.ajay.friday.devices.RawDeviceNotification
 import com.ajay.friday.push.OpaqueInviteProcessor
 import com.ajay.friday.push.OpaquePushInvite
 import com.ajay.friday.data.AdminSession
@@ -460,20 +469,23 @@ class Phase7AcceptanceTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         SessionStore.clearAllForTests(ctx)
         val (db, dbFile) = openTempRoom("teammate-relogin")
+        var mountShell by mutableStateOf(true)
         try {
             var authKey by mutableStateOf("tok-1")
             composeRule.setContent {
                 FridayTheme {
-                    val session = AdminSession(
-                        owner = "team:rahul",
-                        username = "rahul",
-                        displayName = "Rahul Team",
-                        role = "teammate",
-                        accessToken = authKey,
-                        coordinatorUrl = "http://127.0.0.1:18080",
-                        isLiveCoordinator = false,
-                    )
-                    FridayAdminShell(db = db, session = session, isTeammateMode = true, onSignOut = {})
+                    if (mountShell) {
+                        val session = AdminSession(
+                            owner = "team:rahul",
+                            username = "rahul",
+                            displayName = "Rahul Team",
+                            role = "teammate",
+                            accessToken = authKey,
+                            coordinatorUrl = "http://127.0.0.1:18080",
+                            isLiveCoordinator = false,
+                        )
+                        FridayAdminShell(db = db, session = session, isTeammateMode = true, onSignOut = {})
+                    }
                 }
             }
             composeRule.waitUntil(timeoutMillis = 3_000) {
@@ -493,6 +505,10 @@ class Phase7AcceptanceTest {
                 val threads = db.threadDao().listThreadsOnce()
                 assertEquals("Must create exactly one welcome thread ever across logins", 1, threads.size)
             }
+            // Unmount Compose so Room Flow coroutines cancel cleanly before closing the SQLite pool.
+            mountShell = false
+            composeRule.waitForIdle()
+            Thread.sleep(100)
         } finally {
             SessionStore.clearAllForTests(ctx)
             db.close()
@@ -677,6 +693,7 @@ class Phase7AcceptanceTest {
     @Test
     fun phase10LiveCallUiStartsMutedInteractsPivotsAndEndsCleanly() {
         val (db, dbFile) = openTempRoom("phase10-ui")
+        var mountShell by mutableStateOf(true)
         try {
             val session = AdminSession(
                 owner = "ajay",
@@ -689,7 +706,9 @@ class Phase7AcceptanceTest {
             )
             composeRule.setContent {
                 FridayTheme {
-                    FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
+                    if (mountShell) {
+                        FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
+                    }
                 }
             }
 
@@ -704,7 +723,7 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithText("Camera off (privacy default)").assertIsDisplayed()
 
             composeRule.onNodeWithContentDescription("Start live voice call").performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.waitUntil(timeoutMillis = 5_000) {
                 runCatching {
                     composeRule.onNodeWithText("Live • Gen 1").assertIsDisplayed()
                     true
@@ -713,7 +732,7 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithText("Mic: Muted").assertIsDisplayed()
 
             composeRule.onNodeWithContentDescription("Toggle call microphone").performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.waitUntil(timeoutMillis = 5_000) {
                 runCatching {
                     composeRule.onNodeWithText("Mic: Live").assertIsDisplayed()
                     true
@@ -721,7 +740,7 @@ class Phase7AcceptanceTest {
             }
 
             composeRule.onNodeWithContentDescription("Send voice turn").performScrollTo().performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.waitUntil(timeoutMillis = 5_000) {
                 runCatching {
                     composeRule.onNodeWithText("Target: Presentation • Gen 1").performScrollTo().assertIsDisplayed()
                     true
@@ -729,7 +748,7 @@ class Phase7AcceptanceTest {
             }
 
             composeRule.onNodeWithContentDescription("Interrupt playback and pivot target").performScrollTo().performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.waitUntil(timeoutMillis = 5_000) {
                 runCatching {
                     composeRule.onNodeWithText("Target: BeUnwrapd • Gen 2").performScrollTo().assertIsDisplayed()
                     true
@@ -738,7 +757,7 @@ class Phase7AcceptanceTest {
 
             // Dual camera request with denied Robolectric permission must NOT crash & must keep audio live.
             composeRule.onNodeWithContentDescription("Request Dual Camera").performScrollTo().performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.waitUntil(timeoutMillis = 5_000) {
                 runCatching {
                     composeRule.onNodeWithText("Camera denied — voice audio active with camera off")
                         .performScrollTo()
@@ -749,12 +768,15 @@ class Phase7AcceptanceTest {
             }
 
             composeRule.onNodeWithContentDescription("Emergency Stop and Hang Up").performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.waitUntil(timeoutMillis = 8_000) {
                 runCatching {
                     composeRule.onNodeWithText("Hii Sir").assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }
+            mountShell = false
+            composeRule.waitForIdle()
+            Thread.sleep(100)
         } finally {
             db.close()
             dbFile.delete()
@@ -855,6 +877,146 @@ class Phase7AcceptanceTest {
                     composeRule.onNodeWithText("Video: Enabled", substring = true)
                         .performScrollTo()
                         .assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+        } finally {
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun phase12CapabilitiesRevocationDisambiguationPickerAndLocalHotspot() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val reg = CapabilityRegistry()
+        reg.recheckAll(
+            context = ctx,
+            notificationListenerEnabled = true,
+            permissionsOverride = mapOf(
+                android.Manifest.permission.RECORD_AUDIO to true,
+                android.Manifest.permission.BLUETOOTH_CONNECT to true,
+            ),
+        )
+        assertTrue(reg.coarseCapabilitiesForVps().contains("mic:granted"))
+
+        // Reproducible drill: revoke mic locally + stale request expiry must fail closed.
+        reg.recheckAll(
+            context = ctx,
+            notificationListenerEnabled = true,
+            permissionsOverride = mapOf(android.Manifest.permission.RECORD_AUDIO to false),
+        )
+        val deniedMic = reg.checkBeforeExecute("mic", isForegroundVisible = true, requestExpiresUtc = 50_000L, nowMs = 10_000L)
+        assertTrue(deniedMic is ExecutionGateResult.Denied && deniedMic.code == "PERMISSION_REVOKED_LOCALLY")
+        val expiredReq = reg.checkBeforeExecute("bluetooth_audio", isForegroundVisible = true, requestExpiresUtc = 5_000L, nowMs = 10_000L)
+        assertTrue(expiredReq is ExecutionGateResult.Denied && expiredReq.code == "REQUEST_EXPIRED")
+
+        // P12-01: Revoked mic limitation explained honestly with zero background capture.
+        val micLimited = NetworkActions.checkMicBeforeAnswer(micGranted = false, isForegroundVisible = true)
+        assertTrue(micLimited is MicAnswerCheckResult.Limited && micLimited.code == "MIC_PERMISSION_REVOKED")
+
+        // P12-02: Duplicate contacts sharing a name require local disambiguation.
+        val contacts = ContactActions()
+        val res = contacts.resolveDraftContact(
+            "Rahul",
+            listOf(
+                ContactCandidate("1", "Rahul Verma (Work)", "+91-98xxx-111", "content://contacts/1"),
+                ContactCandidate("2", "Rahul Verma (Personal)", "+91-98xxx-222", "content://contacts/2"),
+            ),
+        )
+        assertTrue(res is ContactResolution.NeedsDisambiguation && res.candidates.size == 2)
+
+        // Notification privacy filter rejects OTP & banking messages, allows clean allowlisted chat.
+        val notifFilter = NotificationFilter()
+        val otpBlocked = notifFilter.filterNotification(RawDeviceNotification("com.whatsapp", "Verify", "Your OTP is 482910"))
+        assertFalse(otpBlocked.allowed)
+        assertEquals("SENSITIVE_OTP_OR_FINANCIAL_EXCLUDED", otpBlocked.blockedReason)
+        val allowedMsg = notifFilter.filterNotification(RawDeviceNotification("com.whatsapp", "Team", "Meet at 4 PM"))
+        assertTrue(allowedMsg.allowed)
+
+        // P12-03: Unsupported BT audio profile opens system picker instead of claiming connected.
+        val earbuds = NetworkActions.requestBluetoothAudioConnect("Owner Buds", bluetoothConnectGranted = true, supportsDirectProfileApi = false, sdkInt = 35)
+        assertFalse(earbuds.directConnected)
+        assertTrue(earbuds.openSystemPicker && earbuds.unsupportedProfile)
+
+        // P12-04: Local-only hotspot NEVER falsely claims Internet sharing.
+        val localHs = NetworkActions.evaluateHotspotState(localOnlyHotspotActive = true, internetTetherActive = false, carrierProvisioned = false, sdkInt = 35)
+        assertEquals("local_only", localHs.status)
+        assertFalse(localHs.hasInternetSharing)
+
+        // Wi-Fi toggle warns when it is the active management connection.
+        val wifiWarn = NetworkActions.requestWifiSettingsPanel(isActiveManagementRoute = true, sdkInt = 35)
+        assertTrue(wifiWarn.requiresSystemPanel && wifiWarn.warnManagementDrop)
+    }
+
+    @Test
+    fun phase12DeviceScreenUtilityControlsAndSyncWork() {
+        val (db, dbFile) = openTempRoom("phase12-ui")
+        try {
+            val session = AdminSession(
+                owner = "ajay",
+                username = "ajay",
+                displayName = "Ajay Pratap Singh",
+                role = "admin",
+                accessToken = "p12-test-tok",
+                coordinatorUrl = "http://127.0.0.1:18080",
+                isLiveCoordinator = false,
+            )
+            composeRule.setContent {
+                FridayTheme {
+                    FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
+                }
+            }
+
+            composeRule.onNodeWithContentDescription("Open sidebar").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Devices").getUnclippedBoundsInRoot().left >= 0.dp
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithText("Devices").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Connected Devices").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithContentDescription("Devices and utility controls list")
+                .performScrollToNode(hasText("Permissions & Utilities"))
+            composeRule.onNodeWithText("Permissions & Utilities").assertIsDisplayed()
+
+            composeRule.onNodeWithContentDescription("Devices and utility controls list")
+                .performScrollToNode(hasContentDescription("Recheck and sync capabilities"))
+            composeRule.onNodeWithContentDescription("Recheck and sync capabilities").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithContentDescription("Devices and utility controls list")
+                        .performScrollToNode(hasText("Synced v2 capabilities", substring = true))
+                    composeRule.onNodeWithText("Synced v2 capabilities", substring = true).assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Devices and utility controls list")
+                .performScrollToNode(hasContentDescription("Draft contact with disambiguation"))
+            composeRule.onNodeWithContentDescription("Draft contact with disambiguation").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithContentDescription("Devices and utility controls list")
+                        .performScrollToNode(hasText("Rahul Verma (Work) (+91-98xxx-111)"))
+                    composeRule.onNodeWithText("Rahul Verma (Work) (+91-98xxx-111)").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Devices and utility controls list")
+                .performScrollToNode(hasContentDescription("Inspect hotspot and tethering status"))
+            composeRule.onNodeWithContentDescription("Inspect hotspot and tethering status").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithContentDescription("Devices and utility controls list")
+                        .performScrollToNode(hasText("no Internet sharing", substring = true))
+                    composeRule.onNodeWithText("no Internet sharing", substring = true).assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }

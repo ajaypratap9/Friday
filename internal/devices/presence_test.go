@@ -147,3 +147,36 @@ func TestCapabilityRevisionMonotonicityAndWakeOnlyRestriction(t *testing.T) {
 		t.Fatalf("expected ErrStaleRevision on equal revision, got %v", err)
 	}
 }
+
+func TestPhase12CapabilityRevocationUpdatesManifestAndBlocksStaleRevision(t *testing.T) {
+	ctx := context.Background()
+	_, _, devSvc, _, sess := setupPairedDevice(t, "remote_ready")
+
+	rev2, err := devSvc.UpdateCapabilities(ctx, "ajay", sess.DeviceID, devices.CapabilitiesInput{
+		Revision:     2,
+		Mode:         "remote_ready",
+		Capabilities: []string{"mic:granted", "contacts:granted", "wifi:system_panel"},
+	})
+	if err != nil || rev2.AccessRevision != 2 || len(rev2.Capabilities) != 3 {
+		t.Fatalf("expected rev2 capabilities, got %+v (err=%v)", rev2, err)
+	}
+
+	// Simulate local revocation of mic & contacts on handset -> fresh manifest rev 3 removes granted grants.
+	rev3, err := devSvc.UpdateCapabilities(ctx, "ajay", sess.DeviceID, devices.CapabilitiesInput{
+		Revision:     3,
+		Mode:         "remote_ready",
+		Capabilities: []string{"mic:revoked", "contacts:picker_only", "wifi:system_panel"},
+	})
+	if err != nil || rev3.AccessRevision != 3 || rev3.Capabilities[0] != "mic:revoked" {
+		t.Fatalf("expected rev3 mic:revoked manifest, got %+v (err=%v)", rev3, err)
+	}
+
+	// Stale revision 2 replay MUST be rejected cleanly.
+	if _, err := devSvc.UpdateCapabilities(ctx, "ajay", sess.DeviceID, devices.CapabilitiesInput{
+		Revision:     2,
+		Mode:         "remote_ready",
+		Capabilities: []string{"mic:granted"},
+	}); !errors.Is(err, devices.ErrStaleRevision) {
+		t.Fatalf("expected ErrStaleRevision on old rev 2, got %v", err)
+	}
+}

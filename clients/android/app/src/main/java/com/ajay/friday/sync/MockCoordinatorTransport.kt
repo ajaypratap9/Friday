@@ -606,10 +606,38 @@ class MockCoordinatorTransport(
         return Result.success(updated)
     }
 
+    private var mockCapabilityRevision = 1L
+
     override suspend fun endCallInvite(callId: String, reason: String): Result<RemoteCallInvite> {
         val cur = activeMockCall ?: return Result.failure(NoSuchElementException(callId))
         val updated = cur.copy(state = "ended", mediaTicket = "")
         activeMockCall = updated
         return Result.success(updated)
+    }
+
+    override suspend fun updateSelfCapabilities(
+        revision: Long,
+        mode: String,
+        capabilities: List<String>,
+    ): Result<DeviceEntity> {
+        if (revision <= mockCapabilityRevision) {
+            return Result.failure(IllegalStateException("STALE_REVISION"))
+        }
+        mockCapabilityRevision = revision
+        val dev = DeviceEntity(
+            deviceId = "android-cph2613",
+            displayName = "OnePlus Phone",
+            platform = "android",
+            presenceStatus = "connected",
+            mode = mode,
+            accessRevision = revision,
+            lastConfirmedCapability = capabilities.joinToString(", "),
+            permissionOrigin = "Phone local recheck",
+            remoteReady = mode == "remote_ready",
+            lastSeenAgoLabel = "connected",
+        )
+        sampleDevices.removeAll { it.deviceId == dev.deviceId }
+        sampleDevices.add(0, dev)
+        return Result.success(dev)
     }
 }

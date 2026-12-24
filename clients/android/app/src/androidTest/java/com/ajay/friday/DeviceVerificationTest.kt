@@ -25,6 +25,14 @@ import com.ajay.friday.data.NotificationHelper
 import com.ajay.friday.data.OutboxRepository
 import com.ajay.friday.data.SessionStore
 import com.ajay.friday.data.SystemClock
+import com.ajay.friday.devices.CapabilityRegistry
+import com.ajay.friday.devices.ContactActions
+import com.ajay.friday.devices.ContactCandidate
+import com.ajay.friday.devices.ContactResolution
+import com.ajay.friday.devices.MicAnswerCheckResult
+import com.ajay.friday.devices.NetworkActions
+import com.ajay.friday.devices.NotificationFilter
+import com.ajay.friday.devices.RawDeviceNotification
 import com.ajay.friday.sync.EventSync
 import com.ajay.friday.sync.HttpCoordinatorTransport
 import kotlinx.coroutines.test.runTest
@@ -148,6 +156,10 @@ class DeviceVerificationTest {
             assertTrue("Teammate must be forbidden from /v1/live/sessions", transport.startLiveSession().isFailure)
             assertTrue("Teammate must be forbidden from /v1/alerts/signals", transport.sendAlertSignal("t1", "phone", "low", "x").isFailure)
             assertTrue("Teammate must be forbidden from /v1/calls", transport.createCallInvite("x").isFailure)
+            assertTrue(
+                "Teammate must be forbidden from PUT /v1/devices/self/capabilities",
+                transport.updateSelfCapabilities(2L, "remote_ready", listOf("mic:revoked")).isFailure,
+            )
         } else {
             val roles = transport.fetchModelRoles().getOrThrow()
             assertEquals(4, roles.size)
@@ -247,6 +259,29 @@ class DeviceVerificationTest {
                 transport.acceptCallInvite(invite.callId, "linux-laptop").isFailure,
             )
             transport.endCallInvite(invite.callId, "adb_test_done").getOrThrow()
+
+            // Phase 12 Android capabilities, contact disambiguation, OTP exclusion & hotspot truth check on CPH2613.
+            val reg = CapabilityRegistry()
+            val caps = reg.recheckAll(ctx)
+            assertTrue(caps.isNotEmpty())
+            val micRevokedCheck = NetworkActions.checkMicBeforeAnswer(micGranted = false, isForegroundVisible = true)
+            assertTrue(micRevokedCheck is MicAnswerCheckResult.Limited)
+            val contactsRes = ContactActions().resolveDraftContact(
+                "Rahul",
+                listOf(
+                    ContactCandidate("1", "Rahul Verma (Work)", "+91-98xxx-111", "content://contacts/1"),
+                    ContactCandidate("2", "Rahul Verma (Personal)", "+91-98xxx-222", "content://contacts/2"),
+                ),
+            )
+            assertTrue(contactsRes is ContactResolution.NeedsDisambiguation)
+            val otpBlocked = NotificationFilter().filterNotification(
+                RawDeviceNotification("com.whatsapp", "Bank", "OTP 812904 for INR 5000 debit"),
+            )
+            assertFalse(otpBlocked.allowed)
+            val buds = NetworkActions.requestBluetoothAudioConnect("Owner Buds", bluetoothConnectGranted = true, supportsDirectProfileApi = false)
+            assertTrue(buds.openSystemPicker && buds.unsupportedProfile)
+            val localHs = NetworkActions.evaluateHotspotState(localOnlyHotspotActive = true, internetTetherActive = false, carrierProvisioned = false)
+            assertFalse(localHs.hasInternetSharing)
         }
 
         val reply = transport.routeModelMessage(

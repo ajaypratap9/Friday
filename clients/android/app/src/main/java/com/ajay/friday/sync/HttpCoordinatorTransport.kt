@@ -673,6 +673,23 @@ class HttpCoordinatorTransport(
             }
         }
 
+    override suspend fun updateSelfCapabilities(
+        revision: Long,
+        mode: String,
+        capabilities: List<String>,
+    ): Result<DeviceEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("revision", revision)
+                put("mode", mode)
+                put("capabilities", JSONArray(capabilities))
+            }
+            val (code, text) = request("PUT", "/v1/devices/self/capabilities", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            parseDevice(JSONObject(text))
+        }
+    }
+
     private fun parseCallRecord(obj: JSONObject): RemoteCallInvite {
         val push = obj.optJSONObject("opaque_push")
         val dismissArr = obj.optJSONArray("dismiss_devices")
