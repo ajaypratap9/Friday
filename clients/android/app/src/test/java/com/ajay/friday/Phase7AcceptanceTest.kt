@@ -19,7 +19,11 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
 import com.ajay.friday.data.AdminSession
 import com.ajay.friday.data.DecisionCardEntity
 import com.ajay.friday.data.DeliveryStage
@@ -27,6 +31,7 @@ import com.ajay.friday.data.FakeClock
 import com.ajay.friday.data.FridayDatabase
 import com.ajay.friday.data.MessageEntity
 import com.ajay.friday.data.OutboxRepository
+import com.ajay.friday.data.SessionStore
 import com.ajay.friday.data.TaskEntity
 import com.ajay.friday.sync.CoordinatorTransport
 import com.ajay.friday.sync.DecisionGuard
@@ -374,6 +379,64 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithText("Recent Chats").assertIsDisplayed()
             composeRule.onNodeWithText("Ajay Pratap Singh").assertIsDisplayed()
         } finally {
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun teammateModeHidesAdminScreensAndShowsOneTimeGreeting() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        SessionStore.clearAllForTests(ctx)
+        val (db, dbFile) = openTempRoom("teammate-ui")
+        try {
+            val session = AdminSession(
+                owner = "team:rahul",
+                username = "rahul",
+                displayName = "Rahul Team",
+                role = "teammate",
+                accessToken = "team-unit-tok",
+                coordinatorUrl = "http://127.0.0.1:18080",
+                isLiveCoordinator = false,
+            )
+            composeRule.setContent {
+                FridayTheme {
+                    FridayAdminShell(db = db, session = session, isTeammateMode = true, onSignOut = {})
+                }
+            }
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText(
+                        "I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+                    ).assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onAllNodesWithText("Call").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+
+            composeRule.onNodeWithContentDescription("Open sidebar").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("New Chat").getUnclippedBoundsInRoot().left >= 0.dp
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithText("New Chat").assertIsDisplayed()
+            composeRule.onNodeWithText("Recent Chats").assertIsDisplayed()
+            composeRule.onAllNodesWithText("Tasks").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+            composeRule.onAllNodesWithText("Devices").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+            composeRule.onAllNodesWithText("Memory").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+            composeRule.onAllNodesWithText("Settings").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+
+            composeRule.onNodeWithText("New Chat").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Hii").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithText("Hii").assertIsDisplayed()
+        } finally {
+            SessionStore.clearAllForTests(ctx)
             db.close()
             dbFile.delete()
         }

@@ -79,7 +79,7 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 		"systemInstruction": map[string]any{
 			"parts": []map[string]string{
 				{
-					"text": "You are FRIDAY, Ajay Pratap Singh's personal AI assistant. Reply concisely, clearly, and naturally in Hinglish or English matching the user. Never fabricate tool executions or reveal server secrets.",
+					"text": DefaultSystemPrompt(req.ReadOnly),
 				},
 			},
 		},

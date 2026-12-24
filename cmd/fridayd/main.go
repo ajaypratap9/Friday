@@ -41,6 +41,7 @@ func run(args []string) error {
 	tlsKey := fs.String("tls-key", "", "path to TLS private key PEM")
 	devOwner := fs.String("dev-owner", "", "local dev owner ID (requires --dev-token or FRIDAY_DEV_TOKEN)")
 	devToken := fs.String("dev-token", "", "local dev bearer token (fallback: FRIDAY_DEV_TOKEN)")
+	devTeammateToken := fs.String("dev-teammate-token", "", "optional local dev read-only teammate bearer token")
 	shutdownTimeout := fs.Duration("shutdown-timeout", 10*time.Second, "graceful HTTP shutdown deadline")
 	runDrill := fs.Bool("drill", false, "run deterministic Phase 2 drill on an isolated temp DB and exit")
 	runDrillPhase3 := fs.Bool("drill-phase3", false, "run deterministic Phase 3 pairing/revocation drill and exit")
@@ -134,7 +135,34 @@ func run(args []string) error {
 			DisplayName: adminName,
 			Username:    adminUser,
 			Password:    os.Getenv("FRIDAY_ADMIN_PASS"),
+			Role:        "admin",
 			AccessToken: token,
+		})
+	}
+	teamUser := strings.TrimSpace(os.Getenv("FRIDAY_TEAMMATE_USER"))
+	teamToken := strings.TrimSpace(*devTeammateToken)
+	if teamToken == "" {
+		teamToken = strings.TrimSpace(os.Getenv("FRIDAY_TEAMMATE_TOKEN"))
+	}
+	if teamToken != "" && teamUser == "" {
+		teamUser = "teammate"
+	}
+	if teamUser != "" && teamToken != "" {
+		teamOwner := "team:" + strings.ToLower(teamUser)
+		teamName := strings.TrimSpace(os.Getenv("FRIDAY_TEAMMATE_NAME"))
+		if teamName == "" {
+			teamName = teamUser
+		}
+		if err := st.EnsureOwner(ctx, teamOwner, teamName); err != nil {
+			return fmt.Errorf("ensure teammate owner: %w", err)
+		}
+		api.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
+			Owner:       teamOwner,
+			DisplayName: teamName,
+			Username:    teamUser,
+			Password:    os.Getenv("FRIDAY_TEAMMATE_PASS"),
+			Role:        "teammate",
+			AccessToken: teamToken,
 		})
 	}
 

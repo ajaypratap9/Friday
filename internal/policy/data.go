@@ -131,6 +131,7 @@ type RawModelRequest struct {
 	LiveMediaEnabled  bool          `json:"live_media_enabled"` // disabled until Phase 10
 	PreferredRole     RoleName      `json:"preferred_role,omitempty"`
 	DeadlineMS        int64         `json:"deadline_ms,omitempty"`
+	ReadOnly          bool          `json:"-"` // derived strictly server-side from role
 	Prompt            string        `json:"prompt"`
 	ContextItems      []ContextItem `json:"context_items,omitempty"`
 }
@@ -146,6 +147,7 @@ type NormalizedRequest struct {
 	ProviderGrant     bool          `json:"provider_grant"`
 	LiveSessionActive bool          `json:"live_session_active"`
 	DeadlineMS        int64         `json:"deadline_ms"`
+	ReadOnly          bool          `json:"-"`
 	Prompt            string        `json:"prompt"`
 	RedactedContext   []ContextItem `json:"redacted_context"`
 	DroppedItems      int           `json:"dropped_items"`
@@ -358,6 +360,9 @@ func NormalizeRequest(raw RawModelRequest) (NormalizedRequest, error) {
 	}
 
 	role := selectRole(raw)
+	if raw.ReadOnly {
+		role = RoleChat
+	}
 	if role == RoleLive {
 		if !raw.LiveSessionActive {
 			return zero, fmt.Errorf("%w: live role requires an active consented user session", ErrGrantRequired)
@@ -386,6 +391,7 @@ func NormalizeRequest(raw RawModelRequest) (NormalizedRequest, error) {
 		ProviderGrant:     raw.ProviderGrant,
 		LiveSessionActive: raw.LiveSessionActive,
 		DeadlineMS:        deadline,
+		ReadOnly:          raw.ReadOnly,
 		Prompt:            strings.TrimSpace(raw.Prompt),
 		RedactedContext:   kept,
 		DroppedItems:      dropped,
@@ -418,6 +424,10 @@ func ValidateProposedActions(req NormalizedRequest, proposals []ProposedAction) 
 	}
 
 	for _, p := range proposals {
+		if req.ReadOnly {
+			rejected = append(rejected, fmt.Sprintf("%s:%s(teammate_read_only)", p.Operation, p.Target))
+			continue
+		}
 		if p.GrantChange || p.Deploy || p.HostInstall {
 			rejected = append(rejected, fmt.Sprintf("%s:%s(requires_explicit_owner_decision)", p.Operation, p.Target))
 			continue

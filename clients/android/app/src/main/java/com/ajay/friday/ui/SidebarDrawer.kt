@@ -77,18 +77,23 @@ fun SidebarDrawerContent(
     activeThreadId: String,
     threads: List<ChatThreadEntity>,
     session: AdminSession,
+    isTeammateMode: Boolean = false,
     onNewChat: () -> Unit,
     onSelectScreen: (FridayScreen) -> Unit,
     onSelectThread: (String) -> Unit,
     onSignOut: () -> Unit,
 ) {
-    val navOptions = listOf(
-        DrawerNavOption("New Chat", Icons.Rounded.Add, FridayScreen.CHAT, isNewChat = true),
-        DrawerNavOption("Tasks", Icons.Rounded.TaskAlt, FridayScreen.TASKS),
-        DrawerNavOption("Devices", Icons.Rounded.Devices, FridayScreen.DEVICES),
-        DrawerNavOption("Memory", Icons.Rounded.Memory, FridayScreen.MEMORY),
-        DrawerNavOption("Settings", Icons.Rounded.Settings, FridayScreen.SETTINGS),
-    )
+    val navOptions = if (isTeammateMode) {
+        listOf(DrawerNavOption("New Chat", Icons.Rounded.Add, FridayScreen.CHAT, isNewChat = true))
+    } else {
+        listOf(
+            DrawerNavOption("New Chat", Icons.Rounded.Add, FridayScreen.CHAT, isNewChat = true),
+            DrawerNavOption("Tasks", Icons.Rounded.TaskAlt, FridayScreen.TASKS),
+            DrawerNavOption("Devices", Icons.Rounded.Devices, FridayScreen.DEVICES),
+            DrawerNavOption("Memory", Icons.Rounded.Memory, FridayScreen.MEMORY),
+            DrawerNavOption("Settings", Icons.Rounded.Settings, FridayScreen.SETTINGS),
+        )
+    }
 
     ModalDrawerSheet(
         drawerContainerColor = PureWhite,

@@ -3,6 +3,7 @@ package com.ajay.friday
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
+import android.service.notification.StatusBarNotification
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -41,18 +42,21 @@ class DeviceVerificationTest {
         @BeforeClass
         @JvmStatic
         fun resetSessionBeforeSuite() {
-            SessionStore.clear(ApplicationProvider.getApplicationContext())
+            SessionStore.clearAllForTests(ApplicationProvider.getApplicationContext())
         }
 
         @AfterClass
         @JvmStatic
         fun clearTestSessionAfterSuite() {
-            SessionStore.clear(ApplicationProvider.getApplicationContext())
+            SessionStore.clearAllForTests(ApplicationProvider.getApplicationContext())
         }
     }
 
     @get:Rule
     val composeRule = createAndroidComposeRule<MainActivity>()
+
+    private fun testToken(): String = if (BuildConfig.IS_TEAMMATE_APP) "adb-team-verify-tok" else "adb-verify-tok"
+    private fun testUser(): String = if (BuildConfig.IS_TEAMMATE_APP) "teammate" else "ajay"
 
     @Test
     fun realDeviceOrdinaryNotificationPostsPrivately() {
@@ -65,7 +69,13 @@ class DeviceVerificationTest {
         assertTrue("Notification failed: ${postRes.exceptionOrNull()}", postRes.isSuccess)
 
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val active = nm.activeNotifications.firstOrNull { it.id == NotificationHelper.TEST_NOTIFICATION_ID }
+        var active: StatusBarNotification? = null
+        val deadline = System.currentTimeMillis() + 2_000L
+        while (System.currentTimeMillis() < deadline) {
+            active = nm.activeNotifications.firstOrNull { it.id == NotificationHelper.TEST_NOTIFICATION_ID }
+            if (active != null) break
+            Thread.sleep(50L)
+        }
         assertNotNull("Expected active notification ${NotificationHelper.TEST_NOTIFICATION_ID}", active)
         assertEquals(NotificationHelper.CHANNEL_ID, active!!.notification.channelId)
         assertEquals(Notification.VISIBILITY_PRIVATE, active.notification.visibility)
@@ -78,7 +88,7 @@ class DeviceVerificationTest {
         val dbFile = File(ctx.filesDir, "device-sync-${System.nanoTime()}.db")
         val transport = HttpCoordinatorTransport(
             baseUrl = "http://127.0.0.1:18080",
-            bearerToken = "adb-verify-tok",
+            bearerToken = testToken(),
         )
 
         try {
@@ -120,53 +130,78 @@ class DeviceVerificationTest {
     }
 
     @Test
-    fun realDeviceSyncsLiveAiRolesAndInferenceWithoutKeysOnPhone() = runTest {
+    fun realDeviceSyncsLiveAiAndEnforcesRoleBoundaries() = runTest {
         val transport = HttpCoordinatorTransport(
             baseUrl = "http://127.0.0.1:18080",
-            bearerToken = "adb-verify-tok",
+            bearerToken = testToken(),
         )
-        val roles = transport.fetchModelRoles().getOrThrow()
-        assertEquals(4, roles.size)
-        assertTrue(roles.any { it.role == "chat" && it.model == "gemini-3.5-flash-lite" })
-        assertTrue(roles.any { it.role == "plan" && it.model == "gemini-helium" })
-        assertTrue(roles.any { it.role == "fallback" && it.model == "openai/gpt-oss-20b" })
+        if (BuildConfig.IS_TEAMMATE_APP) {
+            assertTrue("Teammate must be forbidden from /v1/devices", transport.fetchDevices().isFailure)
+            assertTrue("Teammate must be forbidden from /v1/models/status", transport.fetchModelRoles().isFailure)
+        } else {
+            val roles = transport.fetchModelRoles().getOrThrow()
+            assertEquals(4, roles.size)
+            assertTrue(roles.any { it.role == "chat" && it.model == "gemini-3.5-flash-lite" })
+            assertTrue(roles.any { it.role == "plan" && it.model == "gemini-helium" })
+            assertTrue(roles.any { it.role == "fallback" && it.model == "openai/gpt-oss-20b" })
+        }
 
         val reply = transport.routeModelMessage(
             requestId = "adb-live-ai-${System.nanoTime()}",
-            prompt = "Ajay ko Hinglish me 1 short sentence me hello bolo.",
-            purpose = "simple_qa",
+            prompt = "Who are you? Reply in one crisp English sentence.",
+            purpose = if (BuildConfig.IS_TEAMMATE_APP) "complex_plan" else "simple_qa",
             providerGrant = true,
         ).getOrThrow()
         assertFalse("Expected live non-simulated AI reply", reply.simulated)
         assertTrue("Expected non-empty Gemini reply", reply.visibleText.isNotBlank())
+        if (BuildConfig.IS_TEAMMATE_APP) {
+            assertEquals("chat", reply.role)
+        }
     }
 
     @Test
-    fun realDeviceAdminLoginUiSidebarAndEmptyChatFlow() {
-        composeRule.onNodeWithText("Admin Account").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Admin username").performTextInput("ajay")
-        composeRule.onNodeWithContentDescription("Admin password").performTextInput("adb-verify-tok")
+    fun realDeviceLoginUiSidebarAndChatFlow() {
+        val expectedBadge = if (BuildConfig.IS_TEAMMATE_APP) "Team Member" else "Admin Account"
+        composeRule.onNodeWithText(expectedBadge).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Login username").performTextInput(testUser())
+        composeRule.onNodeWithContentDescription("Login password").performTextInput(testToken())
         composeRule.onNodeWithContentDescription("Sign In").performClick()
 
-        composeRule.waitUntil(timeoutMillis = 10_000) {
-            composeRule.onAllNodesWithText("Hii Sir").fetchSemanticsNodes().isNotEmpty()
+        if (BuildConfig.IS_TEAMMATE_APP) {
+            composeRule.waitUntil(timeoutMillis = 10_000) {
+                composeRule.onAllNodesWithText(
+                    "I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+                ).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onAllNodesWithText("Call").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+        } else {
+            composeRule.waitUntil(timeoutMillis = 10_000) {
+                composeRule.onAllNodesWithText("Hii Sir").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("How can I help you?").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen")
+                .assertIsDisplayed()
+                .assertHasClickAction()
         }
+
         composeRule.onAllNodesWithText("FRIDAY").onFirst().assertIsDisplayed()
-        composeRule.onNodeWithText("Hii Sir").assertIsDisplayed()
-        composeRule.onNodeWithText("How can I help you?").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Attach file").assertIsDisplayed().assertHasClickAction()
         composeRule.onNodeWithContentDescription("Send message to outbox").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen")
-            .assertIsDisplayed()
-            .assertHasClickAction()
 
         composeRule.onNodeWithContentDescription("Open sidebar").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("New Chat").assertIsDisplayed()
-        composeRule.onNodeWithText("Tasks").assertIsDisplayed()
-        composeRule.onNodeWithText("Devices").assertIsDisplayed()
-        composeRule.onNodeWithText("Memory").assertIsDisplayed()
-        composeRule.onNodeWithText("Settings").assertIsDisplayed()
         composeRule.onNodeWithText("Recent Chats").assertIsDisplayed()
+        if (BuildConfig.IS_TEAMMATE_APP) {
+            composeRule.onAllNodesWithText("Tasks").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+            composeRule.onAllNodesWithText("Devices").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+            composeRule.onAllNodesWithText("Memory").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+            composeRule.onAllNodesWithText("Settings").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+        } else {
+            composeRule.onNodeWithText("Tasks").assertIsDisplayed()
+            composeRule.onNodeWithText("Devices").assertIsDisplayed()
+            composeRule.onNodeWithText("Memory").assertIsDisplayed()
+            composeRule.onNodeWithText("Settings").assertIsDisplayed()
+        }
     }
 }

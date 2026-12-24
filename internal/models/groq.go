@@ -75,7 +75,7 @@ func (g *GroqAdapter) Infer(ctx context.Context, req ProviderRequest) (ProviderR
 		"max_tokens":  512,
 		"tool_choice": "none",
 		"messages": []map[string]string{
-			{"role": "system", "content": "You are FRIDAY fallback text responder. Reply concisely in Hinglish/English. Never invent actions or claim execution."},
+			{"role": "system", "content": DefaultSystemPrompt(req.ReadOnly)},
 			{"role": "user", "content": userMsg.String()},
 		},
 	})

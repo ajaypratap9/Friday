@@ -17,6 +17,21 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    flavorDimensions += "audience"
+    productFlavors {
+        create("admin") {
+            dimension = "audience"
+            buildConfigField("boolean", "IS_TEAMMATE_APP", "false")
+            resValue("string", "app_name", "FRIDAY")
+        }
+        create("teammate") {
+            dimension = "audience"
+            applicationIdSuffix = ".teammate"
+            buildConfigField("boolean", "IS_TEAMMATE_APP", "true")
+            resValue("string", "app_name", "FRIDAY Team")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -31,6 +46,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
 
     testOptions {

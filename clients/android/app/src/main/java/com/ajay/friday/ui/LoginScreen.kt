@@ -77,6 +77,7 @@ import com.ajay.friday.theme.PureWhite
 @Composable
 fun LoginScreen(
     initialUrl: String,
+    isTeammateApp: Boolean = false,
     isLoading: Boolean,
     errorText: String,
     onSignIn: (username: String, password: String, coordinatorUrl: String) -> Unit,
@@ -133,7 +134,7 @@ fun LoginScreen(
                     Spacer(Modifier.height(6.dp))
                     Surface(color = MarvelSoftRed, shape = RoundedCornerShape(999.dp)) {
                         Text(
-                            text = "Admin Account",
+                            text = if (isTeammateApp) "Team Member" else "Admin Account",
                             color = MarvelDarkRed,
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
@@ -152,7 +153,7 @@ fun LoginScreen(
                         value = username,
                         onValueChange = { username = it },
                         label = { Text("Username") },
-                        placeholder = { Text("ajay") },
+                        placeholder = { Text(if (isTeammateApp) "teammate" else "ajay") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -163,7 +164,7 @@ fun LoginScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .semantics { contentDescription = "Admin username" },
+                            .semantics { contentDescription = "Login username" },
                     )
 
                     Spacer(Modifier.height(12.dp))
@@ -202,7 +203,7 @@ fun LoginScreen(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .semantics { contentDescription = "Admin password" },
+                            .semantics { contentDescription = "Login password" },
                     )
 
                     Spacer(Modifier.height(10.dp))

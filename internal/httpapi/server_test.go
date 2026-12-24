@@ -324,3 +324,79 @@ func TestHTTPAdminLoginPreProvisionedOnly(t *testing.T) {
 		t.Fatalf("expected signup route absent, got %d", signupRec.Code)
 	}
 }
+
+func TestHTTPTeammateRoleRestrictedToReadOnlyChat(t *testing.T) {
+	srv, clk, _ := setupHTTPTest(t)
+	cfg, err := policy.LoadAndValidateConfig([]byte(`{
+		"mode":"mock",
+		"allow_paid":false,
+		"roles":{
+			"chat":{"provider":"gemini","account":"google-A","project":"friday-chat-A","credential":"GEMINI_CHAT_KEY","model":"gemini-3.5-flash-lite"},
+			"plan":{"provider":"gemini","account":"google-B","project":"friday-plan-B","credential":"GEMINI_PLAN_KEY","model":"gemini-helium"},
+			"live":{"provider":"gemini","account":"google-C","project":"friday-live-C","credential":"GEMINI_LIVE_KEY","model":"gemini-live-duplex-1"},
+			"fallback":{"provider":"groq","account":"groq-D","project":"friday-rescue","credential":"GROQ_FALLBACK_KEY","model":"openai/gpt-oss-20b"}
+		},
+		"fallback_on":["timeout_before_output","429","502","503","504"],
+		"fallback_from":["chat","plan"],
+		"fallback_modalities":["text"],
+		"max_fallbacks":1,
+		"allow_cross_account_rotation":false,
+		"allow_unattended_media":false
+	}`))
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	router, err := models.NewMockRouter(cfg, clk)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv.SetModelRouter(router)
+	srv.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
+		Owner:       "team:rahul",
+		DisplayName: "Rahul Team",
+		Username:    "rahul",
+		Password:    "team-pass-synthetic",
+		Role:        "teammate",
+		AccessToken: "team-bearer-tok",
+	})
+
+	loginRec := httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, httptest.NewRequest("POST", "/v1/auth/login", bytes.NewReader([]byte(`{"username":"rahul","password":"team-pass-synthetic"}`))))
+	if loginRec.Code != http.StatusOK || !strings.Contains(loginRec.Body.String(), `"role":"teammate"`) {
+		t.Fatalf("expected teammate login 200, got %d %s", loginRec.Code, loginRec.Body.String())
+	}
+
+	// Admin endpoints must fail closed with 403 for teammate token.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{"GET", "/v1/devices", nil},
+		{"GET", "/v1/models/status", nil},
+		{"GET", "/v1/diagnostics", nil},
+		{"POST", "/v1/tasks", []byte(`{"operation":"workspace.open_sample"}`)},
+		{"POST", "/v1/pairings", []byte(`{}`)},
+	} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, authedWithToken(tc.method, tc.path, tc.body, "team-bearer-tok"))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for teammate %s %s, got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Model route forces role=chat even if teammate attempts complex_plan.
+	routeRec := httptest.NewRecorder()
+	srv.ServeHTTP(routeRec, authedWithToken("POST", "/v1/models/route", []byte(`{"request_id":"tm-1","purpose":"complex_plan","modality":"text","sensitivity":"SHARED","provider_grant":true,"prompt":"Hi Friday"}`), "team-bearer-tok"))
+	if routeRec.Code != http.StatusOK || !strings.Contains(routeRec.Body.String(), `"role":"chat"`) {
+		t.Fatalf("expected forced chat role for teammate, got %d %s", routeRec.Code, routeRec.Body.String())
+	}
+
+	// Admin and teammate chat snapshots remain strictly isolated.
+	srv.ServeHTTP(httptest.NewRecorder(), authedReq("POST", "/v1/messages", []byte(`{"thread_id":"admin-t","client_id":"a1","body":"Admin private message"}`)))
+	tmSnap := httptest.NewRecorder()
+	srv.ServeHTTP(tmSnap, authedWithToken("GET", "/v1/snapshot", nil, "team-bearer-tok"))
+	if tmSnap.Code != http.StatusOK || strings.Contains(tmSnap.Body.String(), "Admin private message") {
+		t.Fatalf("teammate snapshot must not leak admin messages: %d %s", tmSnap.Code, tmSnap.Body.String())
+	}
+}

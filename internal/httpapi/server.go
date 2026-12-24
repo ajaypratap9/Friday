@@ -89,12 +89,13 @@ func ValidateListenAddress(addr string, allowNonLoopback bool, tlsCert, tlsKey s
 	return nil
 }
 
-// AdminLoginConfig configures pre-provisioned admin credentials (no public signup).
+// AdminLoginConfig configures pre-provisioned credentials (no public signup).
 type AdminLoginConfig struct {
 	Owner       string
 	DisplayName string
 	Username    string
 	Password    string
+	Role        string // "admin" (default) or "teammate"
 	AccessToken string
 }
 
@@ -107,7 +108,7 @@ type Server struct {
 	devices      *devices.Service
 	router       *models.Router
 	auth         Authenticator
-	adminLogin   *AdminLoginConfig
+	accounts     []AdminLoginConfig
 	logger       *slog.Logger
 	shuttingDown atomic.Bool
 	mux          *http.ServeMux
@@ -120,7 +121,15 @@ func (s *Server) SetModelRouter(r *models.Router) {
 
 // SetAdminLoginConfig registers server-side admin credentials for pre-created account login.
 func (s *Server) SetAdminLoginConfig(cfg AdminLoginConfig) {
-	s.adminLogin = &cfg
+	if cfg.Role == "" {
+		cfg.Role = "admin"
+	}
+	s.accounts = append(s.accounts, cfg)
+}
+
+// AddPreProvisionedAccount registers a pre-created admin or read-only teammate account.
+func (s *Server) AddPreProvisionedAccount(cfg AdminLoginConfig) {
+	s.SetAdminLoginConfig(cfg)
 }
 
 // NewServer constructs a configured HTTP handler for fridayd.
@@ -183,46 +192,96 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/pairings/{id}/claim", s.handleClaimPairing)
 	s.mux.HandleFunc("POST /v1/sessions/refresh", s.handleRefreshSession)
 
-	s.mux.HandleFunc("GET /v1/diagnostics", s.requireAuth(s.handleDiagnostics))
-	s.mux.HandleFunc("POST /v1/pairings", s.requireAuth(s.handleCreatePairing))
-	s.mux.HandleFunc("POST /v1/pairings/{id}/approve", s.requireAuth(s.handleApprovePairing))
-	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.handleListDevices))
-	s.mux.HandleFunc("PUT /v1/devices/self/capabilities", s.requireAuth(s.handleUpdateCapabilities))
-	s.mux.HandleFunc("POST /v1/devices/self/heartbeat", s.requireAuth(s.handleHeartbeat))
-	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAuth(s.handleRevokeDevice))
-	s.mux.HandleFunc("POST /v1/grants", s.requireAuth(s.handleIssueGrant))
-	s.mux.HandleFunc("POST /v1/decisions", s.requireAuth(s.handleSubmitDecision))
-	s.mux.HandleFunc("GET /v1/models/status", s.requireAuth(s.handleModelStatus))
-	s.mux.HandleFunc("POST /v1/models/route", s.requireAuth(s.handleModelRoute))
+	s.mux.HandleFunc("GET /v1/diagnostics", s.requireAdmin(s.handleDiagnostics))
+	s.mux.HandleFunc("POST /v1/pairings", s.requireAdmin(s.handleCreatePairing))
+	s.mux.HandleFunc("POST /v1/pairings/{id}/approve", s.requireAdmin(s.handleApprovePairing))
+	s.mux.HandleFunc("GET /v1/devices", s.requireAdmin(s.handleListDevices))
+	s.mux.HandleFunc("PUT /v1/devices/self/capabilities", s.requireAdmin(s.handleUpdateCapabilities))
+	s.mux.HandleFunc("POST /v1/devices/self/heartbeat", s.requireAdmin(s.handleHeartbeat))
+	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAdmin(s.handleRevokeDevice))
+	s.mux.HandleFunc("POST /v1/grants", s.requireAdmin(s.handleIssueGrant))
+	s.mux.HandleFunc("POST /v1/decisions", s.requireAdmin(s.handleSubmitDecision))
+	s.mux.HandleFunc("GET /v1/models/status", s.requireAdmin(s.handleModelStatus))
+	s.mux.HandleFunc("POST /v1/models/route", s.requireAuthWithRole(s.handleModelRoute))
 
 	s.mux.HandleFunc("POST /v1/messages", s.requireAuth(s.handlePostMessage))
 	s.mux.HandleFunc("PATCH /v1/messages/{id}", s.requireAuth(s.handleEditMessage))
 	s.mux.HandleFunc("DELETE /v1/messages/{id}", s.requireAuth(s.handleDeleteMessage))
 	s.mux.HandleFunc("GET /v1/snapshot", s.requireAuth(s.handleGetSnapshot))
 
-	s.mux.HandleFunc("POST /v1/tasks", s.requireAuth(s.handleCreateTask))
-	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
-	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.requireAuth(s.handleCancelTask))
+	s.mux.HandleFunc("POST /v1/tasks", s.requireAdmin(s.handleCreateTask))
+	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAdmin(s.handleGetTask))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.requireAdmin(s.handleCancelTask))
 	s.mux.HandleFunc("GET /v1/events", s.requireAuth(s.handleListEvents))
-	s.mux.HandleFunc("POST /v1/steps/claim", s.requireAuth(s.handleClaimStep))
-	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/renew", s.requireAuth(s.handleRenewStep))
-	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/receipt", s.requireAuth(s.handleSubmitReceipt))
-	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/reconcile", s.requireAuth(s.handleReconcileStep))
+	s.mux.HandleFunc("POST /v1/steps/claim", s.requireAdmin(s.handleClaimStep))
+	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/renew", s.requireAdmin(s.handleRenewStep))
+	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/receipt", s.requireAdmin(s.handleSubmitReceipt))
+	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/reconcile", s.requireAdmin(s.handleReconcileStep))
 }
 
-func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, string, string)) http.HandlerFunc {
+func (s *Server) authenticateWithRole(r *http.Request) (owner, device, role string, ok bool) {
+	if owner, device, authed := s.auth.Authenticate(r); authed {
+		return owner, device, "admin", true
+	}
+	if r.URL.Query().Get("token") != "" || r.URL.Query().Get("access_token") != "" {
+		return "", "", "", false
+	}
+	authz := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if !strings.HasPrefix(authz, prefix) {
+		return "", "", "", false
+	}
+	presented := strings.TrimPrefix(authz, prefix)
+	for _, acc := range s.accounts {
+		if acc.AccessToken != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(acc.AccessToken)) == 1 {
+			accRole := acc.Role
+			if accRole == "" {
+				accRole = "admin"
+			}
+			return acc.Owner, accRole + ":" + acc.Username, accRole, true
+		}
+	}
+	return "", "", "", false
+}
+
+func (s *Server) requireAuthWithRole(next func(http.ResponseWriter, *http.Request, string, string, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.shuttingDown.Load() {
 			writeErr(w, http.StatusServiceUnavailable, "SHUTTING_DOWN", "service is shutting down")
 			return
 		}
-		owner, device, ok := s.auth.Authenticate(r)
+		owner, device, role, ok := s.authenticateWithRole(r)
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "valid device authentication required")
 			return
 		}
+		next(w, r, owner, device, role)
+	}
+}
+
+func (s *Server) requireAdmin(next func(http.ResponseWriter, *http.Request, string, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.shuttingDown.Load() {
+			writeErr(w, http.StatusServiceUnavailable, "SHUTTING_DOWN", "service is shutting down")
+			return
+		}
+		owner, device, role, ok := s.authenticateWithRole(r)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "valid device authentication required")
+			return
+		}
+		if role != "admin" {
+			writeErr(w, http.StatusForbidden, "TEAMMATE_FORBIDDEN", "teammate account is restricted to chat-only access")
+			return
+		}
 		next(w, r, owner, device)
 	}
+}
+
+func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, string, string)) http.HandlerFunc {
+	return s.requireAuthWithRole(func(w http.ResponseWriter, r *http.Request, owner, device, _ string) {
+		next(w, r, owner, device)
+	})
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -264,8 +323,8 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "SHUTTING_DOWN", "service is shutting down")
 		return
 	}
-	if s.adminLogin == nil || s.adminLogin.Username == "" || s.adminLogin.AccessToken == "" {
-		writeErr(w, http.StatusUnauthorized, "LOGIN_DISABLED", "admin login not configured on server")
+	if len(s.accounts) == 0 {
+		writeErr(w, http.StatusUnauthorized, "LOGIN_DISABLED", "login not configured on server")
 		return
 	}
 	var body struct {
@@ -277,25 +336,34 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	user := strings.TrimSpace(body.Username)
 	pass := body.Password
-	userMatch := subtle.ConstantTimeCompare([]byte(strings.ToLower(user)), []byte(strings.ToLower(s.adminLogin.Username))) == 1 ||
-		subtle.ConstantTimeCompare([]byte(strings.ToLower(user)), []byte(strings.ToLower(s.adminLogin.Owner))) == 1
-	passMatch := (s.adminLogin.Password != "" && subtle.ConstantTimeCompare([]byte(pass), []byte(s.adminLogin.Password)) == 1) ||
-		subtle.ConstantTimeCompare([]byte(pass), []byte(s.adminLogin.AccessToken)) == 1
-	if !userMatch || !passMatch {
-		writeErr(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid admin username or password")
-		return
+	for _, acc := range s.accounts {
+		if acc.Username == "" || acc.AccessToken == "" {
+			continue
+		}
+		userMatch := subtle.ConstantTimeCompare([]byte(strings.ToLower(user)), []byte(strings.ToLower(acc.Username))) == 1 ||
+			subtle.ConstantTimeCompare([]byte(strings.ToLower(user)), []byte(strings.ToLower(acc.Owner))) == 1
+		passMatch := (acc.Password != "" && subtle.ConstantTimeCompare([]byte(pass), []byte(acc.Password)) == 1) ||
+			subtle.ConstantTimeCompare([]byte(pass), []byte(acc.AccessToken)) == 1
+		if userMatch && passMatch {
+			display := acc.DisplayName
+			if display == "" {
+				display = acc.Username
+			}
+			role := acc.Role
+			if role == "" {
+				role = "admin"
+			}
+			writeJSON(w, http.StatusOK, map[string]string{
+				"owner":        acc.Owner,
+				"display_name": display,
+				"username":     acc.Username,
+				"role":         role,
+				"access_token": acc.AccessToken,
+			})
+			return
+		}
 	}
-	display := s.adminLogin.DisplayName
-	if display == "" {
-		display = s.adminLogin.Owner
-	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"owner":        s.adminLogin.Owner,
-		"display_name": display,
-		"username":     s.adminLogin.Username,
-		"role":         "admin",
-		"access_token": s.adminLogin.AccessToken,
-	})
+	writeErr(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid username or password")
 }
 
 func (s *Server) handleCreatePairing(w http.ResponseWriter, r *http.Request, owner, _ string) {
@@ -463,7 +531,7 @@ func (s *Server) handleModelStatus(w http.ResponseWriter, _ *http.Request, _ str
 	})
 }
 
-func (s *Server) handleModelRoute(w http.ResponseWriter, r *http.Request, owner, _ string) {
+func (s *Server) handleModelRoute(w http.ResponseWriter, r *http.Request, owner, _ string, role string) {
 	if s.router == nil {
 		writeErr(w, http.StatusServiceUnavailable, "ROUTER_NOT_CONFIGURED", "model router is disabled")
 		return
@@ -472,8 +540,16 @@ func (s *Server) handleModelRoute(w http.ResponseWriter, r *http.Request, owner,
 	if !decodeBoundedJSON(w, r, &raw) {
 		return
 	}
-	// Owner is strictly derived from authenticated session context, never client JSON.
+	// Owner and role boundaries are strictly derived server-side from session context.
 	raw.Owner = owner
+	if role != "admin" {
+		raw.ReadOnly = true
+		raw.Purpose = policy.PurposeSimpleQA
+		raw.Modality = policy.ModalityText
+		raw.PreferredRole = policy.RoleChat
+		raw.LiveSessionActive = false
+		raw.LiveMediaEnabled = false
+	}
 	res := s.router.Route(r.Context(), raw)
 	writeJSON(w, http.StatusOK, res)
 }

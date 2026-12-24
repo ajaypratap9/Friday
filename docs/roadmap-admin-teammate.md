@@ -2,11 +2,11 @@
 
 **Owner:** Ajay Pratap Singh (personal + company-team workspace)  
 **Recorded:** 2026-12-24 · **Order requested (`A1`):**
-1. **Admin Android App** (with login, Muse AI sidebar UI, `fridayprofile.jpeg` branding, clean pages, working live AI reply)
-2. **Teammate Android App** (pre-created login only, Chat-only UI, read-only AI help)
-3. **Laptop / PC GUI** (device selector and team/admin dashboard — deferred per owner instruction)
+1. **Admin Android App (`com.ajay.friday`)** — **Implemented & verified on OnePlus `CPH2613`**
+2. **Safe Teammate Android App (`com.ajay.friday.teammate`)** — **Implemented & verified on OnePlus `CPH2613`** (Chat-only, pre-created login, read-only AI help, 1-time onboarding message, `POST_NOTIFICATIONS` + user-initiated `OpenDocument` picker; excludes SMS/gallery/contacts scraping & unprivileged system toggles)
+3. **Laptop / PC GUI** — **Deferred per owner instruction (`A1`)**
 
-## Deferred Milestone 2: Teammate Android App (Confirmed `A2` / `A3`)
+## Milestone 2 Summary: Teammate Android App (`com.ajay.friday.teammate`) — Verified Safe Scope (`A2` / `A3` / `A4`)
 
 - **Access & Navigation (`A2`):**
   - Strictly **Chat screen only** (`New Chat`, `Recent Chats`, logged-in account footer in sidebar).

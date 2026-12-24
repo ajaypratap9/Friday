@@ -81,6 +81,7 @@ import com.ajay.friday.theme.PureWhite
 @Composable
 fun ChatScreen(
     threadId: String,
+    greetingTitle: String = "Hii Sir",
     messages: List<MessageEntity>,
     pendingOutboxCount: Int,
     attachmentName: String?,
@@ -163,7 +164,7 @@ fun ChatScreen(
                         )
                         Spacer(Modifier.height(18.dp))
                         Text(
-                            text = "Hii Sir",
+                            text = greetingTitle,
                             color = InkBlack,
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,

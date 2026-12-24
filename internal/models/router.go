@@ -250,6 +250,7 @@ func (r *Router) Route(ctx context.Context, raw policy.RawModelRequest) RoutedRe
 		RedactedContext: norm.RedactedContext,
 		DeadlineMS:      norm.DeadlineMS,
 		StoreDisabled:   norm.Role == policy.RoleLive,
+		ReadOnly:        norm.ReadOnly,
 	})
 	if err == nil {
 		// Fence late output by checking no final result was committed meanwhile.
@@ -394,6 +395,7 @@ func (r *Router) executeGroqFallback(ctx context.Context, norm policy.Normalized
 		Prompt:          norm.Prompt,
 		RedactedContext: norm.RedactedContext,
 		DeadlineMS:      norm.DeadlineMS,
+		ReadOnly:        norm.ReadOnly,
 	})
 	if err != nil {
 		var provErr *ProviderError

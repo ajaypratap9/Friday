@@ -64,6 +64,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -153,6 +154,7 @@ fun FridayRoot(db: FridayDatabase) {
         if (activeSession == null) {
             LoginScreen(
                 initialUrl = SessionStore.loadCoordinatorUrl(context),
+                isTeammateApp = BuildConfig.IS_TEAMMATE_APP,
                 isLoading = isSigningIn,
                 errorText = loginError,
                 onSignIn = { user, pass, url ->
@@ -162,17 +164,26 @@ fun FridayRoot(db: FridayDatabase) {
                     scope.launch {
                         val res = HttpCoordinatorTransport(baseUrl = targetUrl).login(user, pass)
                         res.onSuccess { auth ->
-                            val saved = AdminSession(
-                                owner = auth.owner,
-                                username = auth.username,
-                                displayName = auth.displayName,
-                                role = auth.role,
-                                accessToken = auth.accessToken,
-                                coordinatorUrl = targetUrl,
-                                isLiveCoordinator = true,
-                            )
-                            SessionStore.save(context, saved)
-                            session = saved
+                            val expectedRole = if (BuildConfig.IS_TEAMMATE_APP) "teammate" else "admin"
+                            if (auth.role != expectedRole) {
+                                loginError = if (BuildConfig.IS_TEAMMATE_APP) {
+                                    "Use your teammate credentials for this app."
+                                } else {
+                                    "Use admin credentials for this app."
+                                }
+                            } else {
+                                val saved = AdminSession(
+                                    owner = auth.owner,
+                                    username = auth.username,
+                                    displayName = auth.displayName,
+                                    role = auth.role,
+                                    accessToken = auth.accessToken,
+                                    coordinatorUrl = targetUrl,
+                                    isLiveCoordinator = true,
+                                )
+                                SessionStore.save(context, saved)
+                                session = saved
+                            }
                         }.onFailure { err ->
                             loginError = err.message ?: "Unable to connect to coordinator"
                         }
@@ -184,6 +195,7 @@ fun FridayRoot(db: FridayDatabase) {
             FridayAdminShell(
                 db = db,
                 session = activeSession,
+                isTeammateMode = BuildConfig.IS_TEAMMATE_APP || activeSession.role == "teammate",
                 onSignOut = {
                     SessionStore.clear(context)
                     session = null
@@ -197,6 +209,7 @@ fun FridayRoot(db: FridayDatabase) {
 fun FridayAdminShell(
     db: FridayDatabase,
     session: AdminSession,
+    isTeammateMode: Boolean = false,
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -256,7 +269,11 @@ fun FridayAdminShell(
         }
     }
 
-    val messages by db.messageDao().observeThreadMessages(activeThreadId).collectAsState(initial = emptyList())
+    var messages by remember { mutableStateOf<List<MessageEntity>>(emptyList()) }
+    LaunchedEffect(activeThreadId) {
+        messages = emptyList()
+        db.messageDao().observeThreadMessages(activeThreadId).collect { messages = it }
+    }
     val outbox by db.outboxDao().observeAll().collectAsState(initial = emptyList())
     val threads by db.threadDao().observeThreads().collectAsState(initial = emptyList())
     val tasks by db.taskDao().observeTasks().collectAsState(initial = emptyList())
@@ -269,16 +286,53 @@ fun FridayAdminShell(
     fun refreshCoordinatorState() {
         scope.launch {
             eventSync.syncOnce()
-            activeTransport.fetchDevices().onSuccess { fetched ->
-                if (fetched.isNotEmpty()) {
-                    db.deviceDao().upsertAll(fetched)
+            if (!isTeammateMode) {
+                activeTransport.fetchDevices().onSuccess { fetched ->
+                    if (fetched.isNotEmpty()) {
+                        db.deviceDao().upsertAll(fetched)
+                    }
                 }
+                activeTransport.fetchModelRoles().onSuccess { modelRoles = it }
             }
-            activeTransport.fetchModelRoles().onSuccess { modelRoles = it }
         }
     }
 
-    LaunchedEffect(useLiveServer, session.accessToken) {
+    LaunchedEffect(useLiveServer, session.accessToken, isTeammateMode) {
+        if (isTeammateMode) {
+            if (!NotificationHelper.hasNotificationPermission(context) &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            ) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (!SessionStore.hasShownTeammateWelcome(context, session.username)) {
+                val now = System.currentTimeMillis()
+                val welcomeBody = "I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+                db.threadDao().upsert(
+                    ChatThreadEntity(
+                        threadId = activeThreadId,
+                        title = "Welcome to FRIDAY",
+                        lastPreview = welcomeBody,
+                        createdUtc = now,
+                        updatedUtc = now,
+                    )
+                )
+                db.messageDao().upsertAll(
+                    listOf(
+                        MessageEntity(
+                            messageId = "WELCOME-${session.username}-$now",
+                            threadId = activeThreadId,
+                            clientId = "welcome-$now",
+                            senderDevice = "friday-ai (onboarding)",
+                            body = welcomeBody,
+                            seq = now,
+                            createdUtc = now,
+                            deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
+                        )
+                    )
+                )
+                SessionStore.markTeammateWelcomeShown(context, session.username)
+            }
+        }
         refreshCoordinatorState()
     }
 
@@ -298,7 +352,9 @@ fun FridayAdminShell(
                 activeThreadId = activeThreadId,
                 threads = threads,
                 session = session,
+                isTeammateMode = isTeammateMode,
                 onNewChat = {
+                    messages = emptyList()
                     activeThreadId = "thread-${UUID.randomUUID().toString().take(8)}"
                     activeScreen = FridayScreen.CHAT
                     attachmentName = null
@@ -313,6 +369,7 @@ fun FridayAdminShell(
                     scope.launch { drawerState.close() }
                 },
                 onSelectThread = { tid ->
+                    messages = emptyList()
                     activeThreadId = tid
                     activeScreen = FridayScreen.CHAT
                     scope.launch { drawerState.close() }
@@ -371,21 +428,25 @@ fun FridayAdminShell(
                                 )
                             }
 
-                            Button(
-                                onClick = { activeScreen = FridayScreen.CALL },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MarvelSoftRed,
-                                    contentColor = MarvelDarkRed,
-                                ),
-                                shape = RoundedCornerShape(999.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 36.dp)
-                                    .semantics { contentDescription = "Open Call and Emergency Stop screen" },
-                            ) {
-                                Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Call", style = MaterialTheme.typography.labelLarge)
+                            if (isTeammateMode) {
+                                Spacer(Modifier.size(48.dp))
+                            } else {
+                                Button(
+                                    onClick = { activeScreen = FridayScreen.CALL },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MarvelSoftRed,
+                                        contentColor = MarvelDarkRed,
+                                    ),
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 36.dp)
+                                        .semantics { contentDescription = "Open Call and Emergency Stop screen" },
+                                ) {
+                                    Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Call", style = MaterialTheme.typography.labelLarge)
+                                }
                             }
                         }
                         HorizontalDivider(color = HairlineBorder)
@@ -407,19 +468,20 @@ fun FridayAdminShell(
                         .padding(horizontal = outerPad),
                 ) {
                     AnimatedContent(
-                        targetState = activeScreen,
+                        targetState = (if (isTeammateMode) FridayScreen.CHAT else activeScreen) to activeThreadId,
                         transitionSpec = {
-                            val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                            val dir = if (targetState.first.ordinal >= initialState.first.ordinal) 1 else -1
                             (slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { w -> dir * (w / 6) } +
                                 fadeIn(tween(200))) togetherWith
                                 (slideOutHorizontally(tween(160)) { w -> -dir * (w / 6) } +
                                     fadeOut(tween(150)))
                         },
                         label = "screenTransition",
-                    ) { screen ->
+                    ) { (screen, tid) ->
                         when (screen) {
                             FridayScreen.CHAT -> ChatScreen(
-                                threadId = activeThreadId,
+                                threadId = tid,
+                                greetingTitle = if (isTeammateMode) "Hii" else "Hii Sir",
                                 messages = messages,
                                 pendingOutboxCount = pendingCount,
                                 attachmentName = attachmentName,

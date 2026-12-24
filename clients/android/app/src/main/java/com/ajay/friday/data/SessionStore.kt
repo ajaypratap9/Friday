@@ -24,6 +24,7 @@ object SessionStore {
     private const val KEY_TOKEN = "access_token"
     private const val KEY_COORDINATOR_URL = "coordinator_url"
     private const val KEY_LIVE = "is_live_coordinator"
+    private const val KEY_TEAMMATE_WELCOME_PREFIX = "teammate_welcome_"
     const val DEFAULT_COORDINATOR_URL = "http://127.0.0.1:18080"
 
     fun load(context: Context): AdminSession? {
@@ -74,6 +75,23 @@ object SessionStore {
             .remove(KEY_DISPLAY_NAME)
             .remove(KEY_ROLE)
             .remove(KEY_TOKEN)
+            .apply()
+    }
+
+    fun hasShownTeammateWelcome(context: Context, username: String): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_TEAMMATE_WELCOME_PREFIX + username.lowercase(), false)
+    }
+
+    fun markTeammateWelcomeShown(context: Context, username: String) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_TEAMMATE_WELCOME_PREFIX + username.lowercase(), true)
+            .apply()
+    }
+
+    fun clearAllForTests(context: Context) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .clear()
             .apply()
     }
 }
