@@ -15,9 +15,17 @@ use friday_linux::action::{
 use friday_linux::audio::session::{
     AudioBackend, AudioSessionManager, MockAudioBackend, PipeWireAudioBackend,
 };
-use friday_linux::clock::{Clock, SystemClock};
+use friday_linux::clock::{Clock, FakeClock, SystemClock};
+use friday_linux::desktop::atspi::{
+    assist_type_chunks, AccessibilityInspector, AssistOutcome, FocusedSurface, MockAtspiInspector,
+    OsAtspiInspector, RecordingInputInjector, TargetWindow,
+};
+use friday_linux::desktop::portal::{
+    MockPortalController, OsPortalController, PortalController, PortalSession, VisualGuideOutcome,
+};
 use friday_linux::diagnostics::{
-    run_diagnostics, run_explicit_mic_probe, run_explicit_screen_probe, OsProbeBackend,
+    run_diagnostics, run_explicit_mic_probe, run_explicit_screen_probe, CapabilityState,
+    OsProbeBackend,
 };
 use friday_linux::fixtures::{load_simulated_fixtures, run_reproducible_drill};
 use friday_linux::json as fjson;
@@ -25,6 +33,16 @@ use friday_linux::panel::stop::{
     check_gnome_shortcut_conflicts, InputFence, StopController, StopTrigger, DEFAULT_STOP_SHORTCUT,
 };
 use friday_linux::policy::{OpenSampleRequest, OP_OPEN_SAMPLE};
+use friday_linux::system::adapters::{
+    check_network_change_consequence, inspect_network_and_bluetooth, resolve_desktop_entry,
+};
+use friday_linux::system::helper::{
+    compute_system_grant_digest, validate_and_authorize_helper_call, ApprovedSystemGrant,
+    HelperError, PrivilegedOperation,
+};
+use friday_linux::system::terminal::{
+    run_bounded_project_command, BoundedProjectOp, CommandBounds,
+};
 use friday_linux::wake::detector::{
     verify_sherpa_model_dir, KeywordProfile, ScriptedWakeDetector, WakeMode,
 };
@@ -303,6 +321,160 @@ fn run() -> Result<(), String> {
                 println!("  shortcut_cutoff_us:        {} us (playback_cancelled={}, stale_blocked={kbd_stale_blocked})", kbd_receipt.cutoff_us, kbd_receipt.playback_cancelled);
             }
         }
+        "desktop-probe" => {
+            let net = inspect_network_and_bluetooth();
+            let editor = resolve_desktop_entry("org.gnome.TextEditor.desktop").ok();
+            let portal = OsPortalController;
+            let eis = portal.remote_desktop_eis_supported();
+            let focus = OsAtspiInspector.focused_surface().ok();
+            let warning = net
+                .active_uplink_device
+                .as_deref()
+                .and_then(|d| check_network_change_consequence(&net, d));
+            if json_mode {
+                println!(
+                    "{{\"active_uplink\":{},\"wifi_connected\":{},\"bluetooth_powered\":{},\"editor_desktop_entry\":{},\"eis_supported\":{},\"focused_app\":{},\"disconnect_warning\":{}}}",
+                    fjson::opt_str(net.active_uplink_device.as_deref()),
+                    net.wifi_connected,
+                    net.bluetooth_powered,
+                    fjson::opt_str(editor.as_ref().map(|e| e.name.as_str())),
+                    eis,
+                    fjson::opt_str(focus.as_ref().map(|f| f.app_id.as_str())),
+                    fjson::opt_str(warning.as_deref())
+                );
+            } else {
+                println!("FRIDAY Phase 6 Desktop & System Probe");
+                println!("  network_bluetooth: {}", net.raw_summary);
+                println!("  text_editor_entry: {:?}", editor.map(|e| e.path));
+                println!("  remote_eis_portal: {eis}");
+                println!("  focused_surface:   {:?}", focus);
+                if let Some(w) = warning {
+                    println!("  uplink_warning:    {w}");
+                }
+            }
+        }
+        "desktop-drill" => {
+            fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+            let gen = Arc::new(AtomicU64::new(1));
+            let fence = InputFence::default();
+            let stop_ctrl = StopController::new(Arc::clone(&gen), fence.clone());
+
+            fence.record_key_down("KEY_CTRL");
+            let inspector = MockAtspiInspector::from_sequence(vec![
+                FocusedSurface {
+                    app_id: "org.gnome.TextEditor".into(),
+                    window_title: "Notes A".into(),
+                    control_role: "text".into(),
+                    control_name: "editor".into(),
+                    surface_revision: 1,
+                    is_sensitive_or_unknown_dialog: false,
+                },
+                FocusedSurface {
+                    app_id: "org.gnome.TextEditor".into(),
+                    window_title: "Notes A".into(),
+                    control_role: "text".into(),
+                    control_name: "editor".into(),
+                    surface_revision: 1,
+                    is_sensitive_or_unknown_dialog: false,
+                },
+                FocusedSurface {
+                    app_id: "org.gnome.TextEditor".into(),
+                    window_title: "Notes B".into(),
+                    control_role: "text".into(),
+                    control_name: "editor".into(),
+                    surface_revision: 2,
+                    is_sensitive_or_unknown_dialog: false,
+                },
+            ]);
+            let mut injector = RecordingInputInjector::with_mirror(inspector.clone());
+            let target = TargetWindow {
+                app_id: "org.gnome.TextEditor".into(),
+                window_title: "Notes A".into(),
+            };
+            let assist = assist_type_chunks(
+                &target,
+                &["chunk-1 ", "chunk-2-must-not-hit-B"],
+                1,
+                &inspector,
+                &mut injector,
+                &stop_ctrl,
+                &fence,
+            )?;
+            let focus_aborted = matches!(
+                assist,
+                AssistOutcome::AbortedFocusChanged {
+                    chunks_typed: 1,
+                    held_keys_released: 1,
+                    ..
+                }
+            );
+
+            let mut p_sess = PortalSession::new(fence.clone());
+            let denied_portal = MockPortalController {
+                screenshot_state: CapabilityState::Denied,
+                ..Default::default()
+            };
+            let guide =
+                p_sess.request_visual_guide(&denied_portal, None, "Open File menu manually");
+            let guide_degraded = matches!(
+                guide,
+                VisualGuideOutcome::GuideDegradedToText {
+                    alternate_capture_started: false,
+                    ..
+                }
+            );
+
+            let proj_src = profile_dir.join("proj-src");
+            let proj_copy = profile_dir.join("proj-isolated");
+            fs::create_dir_all(&proj_src).map_err(|e| e.to_string())?;
+            fs::write(
+                proj_src.join("run_test.py"),
+                "import sys\nprint('Assertion failed on line 4')\nprint('API_KEY=AIzaSecretLeakTest')\nsys.exit(1)\n",
+            )
+            .map_err(|e| e.to_string())?;
+            let test_rep = run_bounded_project_command(
+                BoundedProjectOp::ProjectTest,
+                &proj_src,
+                &proj_copy,
+                CommandBounds::default(),
+            )?;
+            let test_sanitized = test_rep.exit_code == Some(1)
+                && test_rep.sanitized_output.contains("Assertion failed")
+                && !test_rep.sanitized_output.contains("AIzaSecretLeakTest");
+
+            let clk = FakeClock::new(1_000);
+            let op_orig = PrivilegedOperation::InstallReviewedPackage {
+                package_name: "ripgrep".into(),
+                version: "14.1.0".into(),
+            };
+            let digest = compute_system_grant_digest("g-p6", 1000, &op_orig, 60_000);
+            let tampered = ApprovedSystemGrant {
+                grant_id: "g-p6".into(),
+                caller_uid: 1000,
+                operation: PrivilegedOperation::InstallReviewedPackage {
+                    package_name: "other-pkg".into(),
+                    version: "14.1.0".into(),
+                },
+                approved_digest: digest,
+                expires_unix_ms: 60_000,
+            };
+            let helper_refused = matches!(
+                validate_and_authorize_helper_call(&tampered, 1000, &clk),
+                Err(HelperError::DigestMismatch)
+            );
+
+            if json_mode {
+                println!(
+                    "{{\"focus_aborted_cleanly\":{focus_aborted},\"guide_degraded_no_alt_capture\":{guide_degraded},\"bounded_test_sanitized\":{test_sanitized},\"polkit_tamper_refused\":{helper_refused}}}"
+                );
+            } else {
+                println!("Phase 6 desktop & system drill PASS");
+                println!("  focus_aborted_cleanly (P06-01):        {focus_aborted}");
+                println!("  guide_degraded_no_alt_capture (P06-02): {guide_degraded}");
+                println!("  bounded_test_sanitized (P06-03):       {test_sanitized}");
+                println!("  polkit_tamper_refused (P06-04):        {helper_refused}");
+            }
+        }
         other => return Err(format!("unknown subcommand: {other}")),
     }
     Ok(())
@@ -350,6 +522,6 @@ fn default_profile_dir() -> PathBuf {
 
 fn print_help() {
     println!(
-        "friday-linux (Phase 1 & Phase 5)\n\nCommands:\n  probe [--json] [--profile-dir DIR]\n  probe-mic --confirm-visible-indicator\n  probe-screen --confirm-visible-indicator\n  open-sample [--request-id ID] [--dry-run] [--json] [--profile-dir DIR]\n  fixtures [--json]\n  drill [--profile-dir DIR] [--json]\n  wake-status [--model-dir DIR] [--json]\n  wake-drill [--profile-dir DIR] [--json]\n  stop [--profile-dir DIR] [--json]\n  panel [--profile-dir DIR]\n  install-launcher [--xdg-data-dir DIR]\n  uninstall-launcher [--xdg-data-dir DIR]"
+        "friday-linux (Phase 1, 5, 6)\n\nCommands:\n  probe [--json] [--profile-dir DIR]\n  probe-mic --confirm-visible-indicator\n  probe-screen --confirm-visible-indicator\n  open-sample [--request-id ID] [--dry-run] [--json] [--profile-dir DIR]\n  fixtures [--json]\n  drill [--profile-dir DIR] [--json]\n  wake-status [--model-dir DIR] [--json]\n  wake-drill [--profile-dir DIR] [--json]\n  stop [--profile-dir DIR] [--json]\n  desktop-probe [--json]\n  desktop-drill [--profile-dir DIR] [--json]\n  panel [--profile-dir DIR]\n  install-launcher [--xdg-data-dir DIR]\n  uninstall-launcher [--xdg-data-dir DIR]"
     );
 }

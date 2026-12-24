@@ -1,0 +1,12 @@
+[Unit]
+Description=FRIDAY On-Demand Linux Desktop Session (Opt-In Relay Off by Default)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/friday-linux panel
+Environment=FRIDAY_RELAY_ENABLED=0
+Restart=no
+
+[Install]
+WantedBy=graphical-session.target

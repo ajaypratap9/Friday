@@ -1,0 +1,13 @@
+[Unit]
+Description=FRIDAY Local Wake Listener (User Session Only)
+After=pipewire.service wireplumber.service xdg-desktop-portal.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/friday-linux wake-status
+Environment=FRIDAY_RELAY_ENABLED=0
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target
