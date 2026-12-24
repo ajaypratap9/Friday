@@ -1,0 +1,23 @@
+# Keep the build plan specification archive untouched outside version control edits
+FRIDAY-Build-Plan/
+
+# Build outputs and temporary profiles
+target/
+clients/linux/target/
+*.tmp
+*.bak
+.tmp/
+.disposable-profile/
+
+# Secrets, credentials, and private personal captures (never commit)
+.env
+.env.*
+config/providers.local.json
+*.key
+*.pem
+*.p12
+*.wav
+*.ogg
+*.mp4
+*.mkv
+local-evidence/private/
