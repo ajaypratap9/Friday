@@ -4,6 +4,8 @@ FRIDAY-Build-Plan/
 # Build outputs and temporary profiles
 target/
 clients/linux/target/
+__pycache__/
+*.pyc
 *.tmp
 *.bak
 .tmp/
