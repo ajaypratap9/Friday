@@ -145,6 +145,8 @@ class DeviceVerificationTest {
             assertTrue("Teammate must be forbidden from /v1/tasks", transport.createBrowserLayoutTask().isFailure)
             assertTrue("Teammate must be forbidden from /v1/artifacts", transport.fetchArtifacts().isFailure)
             assertTrue("Teammate must be forbidden from /v1/live/sessions", transport.startLiveSession().isFailure)
+            assertTrue("Teammate must be forbidden from /v1/alerts/signals", transport.sendAlertSignal("t1", "phone", "low", "x").isFailure)
+            assertTrue("Teammate must be forbidden from /v1/calls", transport.createCallInvite("x").isFailure)
         } else {
             val roles = transport.fetchModelRoles().getOrThrow()
             assertEquals(4, roles.size)
@@ -215,6 +217,35 @@ class DeviceVerificationTest {
             )
             assertEquals(CameraFeedMode.FRONT, dualFallback.activeMode)
             assertTrue(dualFallback.flipControlOffered)
+
+            // Phase 11 priority alerts, 2-signal escalation, atomic call claim & CallStyle privacy notification on OnePlus.
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            transport.setAlertPreferences(callSubscribed = true, allowCriticalOverride = true).getOrThrow()
+            val lowSig = transport.sendAlertSignal("adb-build-${System.nanoTime()}", "ci", "low", "APK check finished").getOrThrow()
+            assertTrue(lowSig.chatMessageSent)
+            assertFalse(lowSig.shouldStartCall)
+
+            val critKey = "adb-crit-${System.nanoTime()}"
+            val c1 = transport.sendAlertSignal(critKey, "probe", "critical", "Checkout 503").getOrThrow()
+            assertFalse("First health check must wait for second confirmation", c1.shouldStartCall)
+            val c2 = transport.sendAlertSignal(critKey, "probe", "critical", "Checkout 503").getOrThrow()
+            assertTrue("Second health check triggers call invite", c2.shouldStartCall)
+            val invite = c2.callInvite!!
+            assertEquals("FRIDAY Priority Call", invite.privacySafeTitle)
+
+            val callNotif = NotificationHelper.postIncomingCallInviteNotification(ctx, invite.callId, invite.privacySafeTitle).getOrThrow()
+            assertEquals(Notification.VISIBILITY_PRIVATE, callNotif.visibility)
+            assertEquals(Notification.CATEGORY_CALL, callNotif.category)
+            NotificationHelper.cancelCallInviteNotification(ctx)
+
+            val winner = transport.acceptCallInvite(invite.callId, "oneplus-cph2613", videoConsent = false).getOrThrow()
+            assertTrue(winner.mediaTicket.startsWith("mtk-"))
+            assertFalse("Video must stay off until separate consent", winner.videoConsented)
+            assertTrue(
+                "Simultaneous second accept must fail cleanly (409)",
+                transport.acceptCallInvite(invite.callId, "linux-laptop").isFailure,
+            )
+            transport.endCallInvite(invite.callId, "adb_test_done").getOrThrow()
         }
 
         val reply = transport.routeModelMessage(

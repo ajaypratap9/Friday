@@ -601,3 +601,75 @@ func TestHTTPPhase10LiveAudioVideoAndInterruption(t *testing.T) {
 		t.Fatalf("expected 409 on reconnect after hangup, got %d (%s)", reconnRec.Code, reconnRec.Body.String())
 	}
 }
+
+func TestHTTPPhase11AlertsAndAtomicCallClaim(t *testing.T) {
+	srv, clk, _ := setupHTTPTest(t)
+
+	// Opt in to incident call invitations (outside quiet hours).
+	prefRec := httptest.NewRecorder()
+	srv.ServeHTTP(prefRec, authedReq("PUT", "/v1/alerts/preferences", []byte(`{"call_subscribed":true,"quiet_start_hour":2,"quiet_end_hour":5,"quiet_zone":"Asia/Kolkata"}`)))
+	if prefRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on preferences, got %d (%s)", prefRec.Code, prefRec.Body.String())
+	}
+
+	// P11-01 Low event: sends 1 chat item, zero call_invite.
+	lowRec := httptest.NewRecorder()
+	srv.ServeHTTP(lowRec, authedReq("POST", "/v1/alerts/signals", []byte(`{"dedup_key":"ci-build-99","source":"github-ci","severity":"low","summary":"Android release check finished"}`)))
+	if lowRec.Code != http.StatusOK || !strings.Contains(lowRec.Body.String(), `"chat_message_sent":true`) || !strings.Contains(lowRec.Body.String(), `"call_invite":null`) {
+		t.Fatalf("expected low event chat item with null call_invite, got %d (%s)", lowRec.Code, lowRec.Body.String())
+	}
+
+	// P11-02 Two critical health checks -> single call_invite, further signals suppressed by cooldown.
+	s1 := httptest.NewRecorder()
+	srv.ServeHTTP(s1, authedReq("POST", "/v1/alerts/signals", []byte(`{"dedup_key":"api-503","source":"uptime","severity":"critical","summary":"Prod checkout 503"}`)))
+	if s1.Code != http.StatusOK || !strings.Contains(s1.Body.String(), `"call_invite":null`) {
+		t.Fatalf("first signal should await second check, got %d (%s)", s1.Code, s1.Body.String())
+	}
+	clk.AdvanceMS(10_000)
+	s2 := httptest.NewRecorder()
+	srv.ServeHTTP(s2, authedReq("POST", "/v1/alerts/signals", []byte(`{"dedup_key":"api-503","source":"uptime","severity":"critical","summary":"Prod checkout 503"}`)))
+	if s2.Code != http.StatusOK || !strings.Contains(s2.Body.String(), `"should_start_call":true`) {
+		t.Fatalf("second critical signal within 2m must trigger single call invite, got %d (%s)", s2.Code, s2.Body.String())
+	}
+	var sigResp struct {
+		CallInvite struct {
+			CallID     string `json:"call_id"`
+			OpaquePush struct {
+				PrivacySafeTitle string `json:"privacy_safe_title"`
+			} `json:"opaque_push"`
+		} `json:"call_invite"`
+	}
+	_ = json.Unmarshal(s2.Body.Bytes(), &sigResp)
+	if sigResp.CallInvite.CallID == "" || sigResp.CallInvite.OpaquePush.PrivacySafeTitle != "FRIDAY Priority Call" {
+		t.Fatalf("missing opaque call invite: %+v", sigResp)
+	}
+
+	// P11-03 First accept wins (200), second simultaneous accept fails with 409 CALL_ALREADY_CLAIMED.
+	a1 := httptest.NewRecorder()
+	srv.ServeHTTP(a1, authedReq("POST", "/v1/calls/"+sigResp.CallInvite.CallID+"/accept", []byte(`{"device_id":"oneplus-phone"}`)))
+	if a1.Code != http.StatusOK || !strings.Contains(a1.Body.String(), `"media_ticket":"mtk-`) {
+		t.Fatalf("expected 200 winner claim with ticket, got %d (%s)", a1.Code, a1.Body.String())
+	}
+	a2 := httptest.NewRecorder()
+	srv.ServeHTTP(a2, authedReq("POST", "/v1/calls/"+sigResp.CallInvite.CallID+"/accept", []byte(`{"device_id":"linux-laptop"}`)))
+	if a2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on second device accept, got %d (%s)", a2.Code, a2.Body.String())
+	}
+
+	// P11-04 Delayed push accept past 35s returns 410 INVITE_EXPIRED.
+	lateInvRec := httptest.NewRecorder()
+	srv.ServeHTTP(lateInvRec, authedReq("POST", "/v1/calls", []byte(`{"reason":"Slow push test","ttl_seconds":35}`)))
+	if lateInvRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create call invite, got %d", lateInvRec.Code)
+	}
+	var lateInv struct {
+		CallID string `json:"call_id"`
+	}
+	_ = json.Unmarshal(lateInvRec.Body.Bytes(), &lateInv)
+	clk.AdvanceMS(40_000)
+	lateAcc := httptest.NewRecorder()
+	srv.ServeHTTP(lateAcc, authedReq("POST", "/v1/calls/"+lateInv.CallID+"/accept", []byte(`{"device_id":"oneplus-phone"}`)))
+	if lateAcc.Code != http.StatusGone {
+		t.Fatalf("expected 410 INVITE_EXPIRED, got %d (%s)", lateAcc.Code, lateAcc.Body.String())
+	}
+}

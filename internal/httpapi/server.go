@@ -18,8 +18,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ajay/friday/internal/alerts"
 	"github.com/ajay/friday/internal/artifacts"
 	"github.com/ajay/friday/internal/auth"
+	"github.com/ajay/friday/internal/calls"
 	"github.com/ajay/friday/internal/chat"
 	"github.com/ajay/friday/internal/devices"
 	"github.com/ajay/friday/internal/memory"
@@ -110,6 +112,8 @@ type Server struct {
 	reminders    *tasks.ReminderService
 	memory       *memory.Service
 	artifacts    *artifacts.Service
+	alerts       *alerts.Service
+	calls        *calls.Service
 	authSvc      *auth.Service
 	chatSvc      *chat.Service
 	devices      *devices.Service
@@ -159,6 +163,8 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		reminders: tasks.NewReminderService(st),
 		memory:    memory.NewService(st),
 		artifacts: artifacts.NewService(st, blobDir),
+		alerts:    alerts.NewService(st),
+		calls:     calls.NewService(st),
 		authSvc:   auth.NewService(st),
 		chatSvc: chat.NewService(st),
 		devices: devices.NewService(st),
@@ -227,6 +233,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/live/sessions/{id}/drop", s.requireAdmin(s.handleDropLiveSession))
 	s.mux.HandleFunc("POST /v1/live/sessions/{id}/reconnect", s.requireAdmin(s.handleReconnectLiveSession))
 	s.mux.HandleFunc("POST /v1/live/sessions/{id}/end", s.requireAdmin(s.handleEndLiveSession))
+	s.mux.HandleFunc("GET /v1/alerts/preferences", s.requireAdmin(s.handleGetAlertPreferences))
+	s.mux.HandleFunc("PUT /v1/alerts/preferences", s.requireAdmin(s.handleSetAlertPreferences))
+	s.mux.HandleFunc("GET /v1/alerts/incidents", s.requireAdmin(s.handleListIncidents))
+	s.mux.HandleFunc("POST /v1/alerts/signals", s.requireAdmin(s.handleIngestSignal))
+	s.mux.HandleFunc("GET /v1/calls", s.requireAdmin(s.handleListCalls))
+	s.mux.HandleFunc("POST /v1/calls", s.requireAdmin(s.handleCreateCallInvite))
+	s.mux.HandleFunc("POST /v1/calls/{id}/accept", s.requireAdmin(s.handleAcceptCall))
+	s.mux.HandleFunc("POST /v1/calls/{id}/decline", s.requireAdmin(s.handleDeclineCall))
+	s.mux.HandleFunc("POST /v1/calls/{id}/end", s.requireAdmin(s.handleEndCall))
 
 	s.mux.HandleFunc("POST /v1/messages", s.requireAuth(s.handlePostMessage))
 	s.mux.HandleFunc("PATCH /v1/messages/{id}", s.requireAuth(s.handleEditMessage))

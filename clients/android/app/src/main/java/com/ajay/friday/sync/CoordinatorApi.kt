@@ -147,6 +147,30 @@ data class RemoteLiveTurnResult(
     val replyText: String = "",
 )
 
+data class RemoteCallInvite(
+    val callId: String,
+    val incidentId: String = "",
+    val reason: String,
+    val state: String,
+    val expiresUtc: Long,
+    val claimedBy: String = "",
+    val mediaTicket: String = "",
+    val videoConsented: Boolean = false,
+    val dismissDevices: List<String> = emptyList(),
+    val privacySafeTitle: String = "FRIDAY Priority Call",
+    val missedCardPosted: Boolean = false,
+)
+
+data class RemoteSignalOutcome(
+    val incidentId: String,
+    val severity: String,
+    val state: String,
+    val chatMessageSent: Boolean,
+    val shouldStartCall: Boolean,
+    val suppressedReason: String = "",
+    val callInvite: RemoteCallInvite? = null,
+)
+
 /**
  * Typed network interface to the Go coordinator (`reference/api.md`).
  * Credentials stay strictly server-side; the Android client never holds raw AI keys.
@@ -267,4 +291,36 @@ interface CoordinatorTransport {
 
     suspend fun endLiveSession(sessionId: String): Result<RemoteLiveSession> =
         Result.failure(UnsupportedOperationException("Live sessions disabled"))
+
+    suspend fun setAlertPreferences(callSubscribed: Boolean, allowCriticalOverride: Boolean = false): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Alerts disabled"))
+
+    suspend fun sendAlertSignal(
+        dedupKey: String,
+        source: String,
+        severity: String,
+        summary: String,
+    ): Result<RemoteSignalOutcome> = Result.failure(UnsupportedOperationException("Alerts disabled"))
+
+    suspend fun createCallInvite(
+        reason: String,
+        ttlSeconds: Long = 35L,
+        incidentId: String = "",
+    ): Result<RemoteCallInvite> = Result.failure(UnsupportedOperationException("Calls disabled"))
+
+    suspend fun acceptCallInvite(
+        callId: String,
+        deviceId: String,
+        videoConsent: Boolean = false,
+    ): Result<RemoteCallInvite> = Result.failure(UnsupportedOperationException("Calls disabled"))
+
+    suspend fun declineCallInvite(
+        callId: String,
+        reason: String = "owner_declined",
+    ): Result<RemoteCallInvite> = Result.failure(UnsupportedOperationException("Calls disabled"))
+
+    suspend fun endCallInvite(
+        callId: String,
+        reason: String = "hangup",
+    ): Result<RemoteCallInvite> = Result.failure(UnsupportedOperationException("Calls disabled"))
 }

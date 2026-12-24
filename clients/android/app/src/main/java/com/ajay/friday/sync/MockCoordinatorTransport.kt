@@ -525,4 +525,91 @@ class MockCoordinatorTransport(
         liveSession = updated
         return Result.success(updated)
     }
+
+    private var activeMockCall: RemoteCallInvite? = null
+
+    override suspend fun setAlertPreferences(callSubscribed: Boolean, allowCriticalOverride: Boolean): Result<Unit> =
+        Result.success(Unit)
+
+    override suspend fun sendAlertSignal(
+        dedupKey: String,
+        source: String,
+        severity: String,
+        summary: String,
+    ): Result<RemoteSignalOutcome> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        if (severity.equals("low", ignoreCase = true)) {
+            return Result.success(
+                RemoteSignalOutcome(
+                    incidentId = "INC-LOW-${++nextSeq}",
+                    severity = "low",
+                    state = "resolved",
+                    chatMessageSent = true,
+                    shouldStartCall = false,
+                )
+            )
+        }
+        val cid = "CAL-MOCK-${++nextSeq}"
+        val inv = RemoteCallInvite(
+            callId = cid,
+            incidentId = "INC-CRIT-$nextSeq",
+            reason = summary,
+            state = "offered",
+            expiresUtc = System.currentTimeMillis() + 35_000L,
+            privacySafeTitle = "FRIDAY Priority Call",
+        )
+        activeMockCall = inv
+        return Result.success(
+            RemoteSignalOutcome(
+                incidentId = inv.incidentId,
+                severity = "critical",
+                state = "escalated",
+                chatMessageSent = false,
+                shouldStartCall = true,
+                callInvite = inv,
+            )
+        )
+    }
+
+    override suspend fun createCallInvite(reason: String, ttlSeconds: Long, incidentId: String): Result<RemoteCallInvite> {
+        val cid = "CAL-MOCK-${++nextSeq}"
+        val inv = RemoteCallInvite(
+            callId = cid,
+            incidentId = incidentId.ifBlank { "INC-MOCK-$nextSeq" },
+            reason = reason,
+            state = "offered",
+            expiresUtc = System.currentTimeMillis() + ttlSeconds * 1000L,
+        )
+        activeMockCall = inv
+        return Result.success(inv)
+    }
+
+    override suspend fun acceptCallInvite(callId: String, deviceId: String, videoConsent: Boolean): Result<RemoteCallInvite> {
+        val cur = activeMockCall ?: return Result.failure(NoSuchElementException(callId))
+        if (cur.state == "claimed") return Result.failure(IllegalStateException("CALL_ALREADY_CLAIMED"))
+        if (System.currentTimeMillis() >= cur.expiresUtc) return Result.failure(IllegalStateException("INVITE_EXPIRED"))
+        val updated = cur.copy(
+            state = "claimed",
+            claimedBy = deviceId,
+            mediaTicket = "mtk-mock-${++nextSeq}",
+            videoConsented = videoConsent,
+            dismissDevices = listOf("laptop-companion"),
+        )
+        activeMockCall = updated
+        return Result.success(updated)
+    }
+
+    override suspend fun declineCallInvite(callId: String, reason: String): Result<RemoteCallInvite> {
+        val cur = activeMockCall ?: return Result.failure(NoSuchElementException(callId))
+        val updated = cur.copy(state = "ended", mediaTicket = "", missedCardPosted = true)
+        activeMockCall = updated
+        return Result.success(updated)
+    }
+
+    override suspend fun endCallInvite(callId: String, reason: String): Result<RemoteCallInvite> {
+        val cur = activeMockCall ?: return Result.failure(NoSuchElementException(callId))
+        val updated = cur.copy(state = "ended", mediaTicket = "")
+        activeMockCall = updated
+        return Result.success(updated)
+    }
 }

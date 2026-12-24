@@ -579,6 +579,122 @@ class HttpCoordinatorTransport(
         }
     }
 
+    override suspend fun setAlertPreferences(callSubscribed: Boolean, allowCriticalOverride: Boolean): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("call_subscribed", callSubscribed)
+                    put("allow_critical_override", allowCriticalOverride)
+                    put("quiet_start_hour", 23)
+                    put("quiet_end_hour", 7)
+                    put("quiet_zone", "Asia/Kolkata")
+                    put("cooldown_minutes", 30)
+                }
+                val (code, text) = request("PUT", "/v1/alerts/preferences", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+            }
+        }
+
+    override suspend fun sendAlertSignal(
+        dedupKey: String,
+        source: String,
+        severity: String,
+        summary: String,
+    ): Result<RemoteSignalOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("dedup_key", dedupKey)
+                put("source", source)
+                put("severity", severity)
+                put("summary", summary)
+            }
+            val (code, text) = request("POST", "/v1/alerts/signals", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            val root = JSONObject(text)
+            val out = root.getJSONObject("outcome")
+            val inc = out.getJSONObject("incident")
+            val invObj = root.optJSONObject("call_invite")
+            RemoteSignalOutcome(
+                incidentId = inc.getString("incident_id"),
+                severity = inc.optString("severity", severity),
+                state = inc.optString("state", "open"),
+                chatMessageSent = out.optBoolean("chat_message_sent", false),
+                shouldStartCall = out.optBoolean("should_start_call", false),
+                suppressedReason = out.optString("suppressed_reason", ""),
+                callInvite = invObj?.let { parseCallRecord(it) },
+            )
+        }
+    }
+
+    override suspend fun createCallInvite(reason: String, ttlSeconds: Long, incidentId: String): Result<RemoteCallInvite> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("reason", reason)
+                    put("ttl_seconds", ttlSeconds)
+                    if (incidentId.isNotBlank()) put("incident_id", incidentId)
+                }
+                val (code, text) = request("POST", "/v1/calls", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+                parseCallRecord(JSONObject(text))
+            }
+        }
+
+    override suspend fun acceptCallInvite(callId: String, deviceId: String, videoConsent: Boolean): Result<RemoteCallInvite> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("device_id", deviceId)
+                    put("video_consent", videoConsent)
+                }
+                val (code, text) = request("POST", "/v1/calls/$callId/accept", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+                parseCallRecord(JSONObject(text))
+            }
+        }
+
+    override suspend fun declineCallInvite(callId: String, reason: String): Result<RemoteCallInvite> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply { put("reason", reason) }
+                val (code, text) = request("POST", "/v1/calls/$callId/decline", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+                parseCallRecord(JSONObject(text))
+            }
+        }
+
+    override suspend fun endCallInvite(callId: String, reason: String): Result<RemoteCallInvite> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply { put("reason", reason) }
+                val (code, text) = request("POST", "/v1/calls/$callId/end", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+                parseCallRecord(JSONObject(text))
+            }
+        }
+
+    private fun parseCallRecord(obj: JSONObject): RemoteCallInvite {
+        val push = obj.optJSONObject("opaque_push")
+        val dismissArr = obj.optJSONArray("dismiss_devices")
+        val dismiss = mutableListOf<String>()
+        if (dismissArr != null) {
+            for (i in 0 until dismissArr.length()) dismiss.add(dismissArr.optString(i))
+        }
+        return RemoteCallInvite(
+            callId = obj.getString("call_id"),
+            incidentId = obj.optString("incident_id", ""),
+            reason = obj.optString("reason", ""),
+            state = obj.optString("state", "offered"),
+            expiresUtc = obj.optLong("expires_utc", 0L),
+            claimedBy = obj.optString("claimed_by", ""),
+            mediaTicket = obj.optString("media_ticket", ""),
+            videoConsented = obj.optBoolean("video_consented", false),
+            dismissDevices = dismiss,
+            privacySafeTitle = push?.optString("privacy_safe_title", "FRIDAY Priority Call") ?: "FRIDAY Priority Call",
+            missedCardPosted = obj.optBoolean("missed_card_posted", false),
+        )
+    }
+
     private fun parseLiveSession(obj: JSONObject): RemoteLiveSession = RemoteLiveSession(
         sessionId = obj.getString("session_id"),
         state = obj.optString("state", "active"),

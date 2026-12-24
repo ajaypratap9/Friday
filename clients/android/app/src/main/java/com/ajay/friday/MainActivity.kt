@@ -83,7 +83,10 @@ import com.ajay.friday.call.CameraChooser
 import com.ajay.friday.call.CameraFeedMode
 import com.ajay.friday.call.CameraHardwareCaps
 import com.ajay.friday.call.CameraSelectionState
+import com.ajay.friday.call.IncomingCallCoordinator
 import com.ajay.friday.call.LocalCallAudioController
+import com.ajay.friday.push.OpaqueInviteProcessor
+import com.ajay.friday.push.OpaquePushInvite
 import com.ajay.friday.data.AdminSession
 import com.ajay.friday.data.ChatThreadEntity
 import com.ajay.friday.data.DeliveryStage
@@ -254,6 +257,8 @@ fun FridayAdminShell(
     val callController = remember { LocalCallAudioController() }
     var callAudioSnapshot by remember { mutableStateOf(callController.snapshot) }
     var cameraSelection by remember { mutableStateOf(CameraSelectionState()) }
+    val incomingCoordinator = remember { IncomingCallCoordinator() }
+    var incomingSnapshot by remember { mutableStateOf(incomingCoordinator.snapshot) }
     var memoryNotice by remember { mutableStateOf("") }
     var isReplying by remember { mutableStateOf(false) }
     var privateSession by remember { mutableStateOf(false) }
@@ -329,6 +334,10 @@ fun FridayAdminShell(
     }
 
     LaunchedEffect(useLiveServer, session.accessToken, isTeammateMode) {
+        if (!isTeammateMode) {
+            incomingCoordinator.registerTelecomAccount(context)
+            incomingSnapshot = incomingCoordinator.snapshot
+        }
         if (isTeammateMode) {
             if (!NotificationHelper.hasNotificationPermission(context) &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -875,8 +884,71 @@ fun FridayAdminShell(
                                         }
                                     },
                                     onOpenTextChat = { activeScreen = FridayScreen.CHAT },
+                                    incomingSnapshot = incomingSnapshot,
+                                    onTriggerDemoInvite = {
+                                        scope.launch {
+                                            val nowMs = System.currentTimeMillis()
+                                            activeTransport.createCallInvite("Confirmed production checkout incident", 35L)
+                                                .onSuccess { inv ->
+                                                    val push = OpaquePushInvite(
+                                                        callId = inv.callId,
+                                                        expiresUtc = inv.expiresUtc,
+                                                        ttlSeconds = 35,
+                                                        privacySafeTitle = inv.privacySafeTitle,
+                                                    )
+                                                    OpaqueInviteProcessor.receivePushInvite(
+                                                        context = context,
+                                                        invite = push,
+                                                        nowMs = nowMs,
+                                                        ownerCallEnabled = true,
+                                                        postSystemNotification = false,
+                                                    )
+                                                    incomingSnapshot = incomingCoordinator.onIncomingInviteOffered(push, nowMs)
+                                                }
+                                        }
+                                    },
+                                    onAnswerIncomingInvite = { cid ->
+                                        scope.launch {
+                                            activeTransport.acceptCallInvite(cid, selectedDevice, videoConsent = false)
+                                                .onSuccess { claimed ->
+                                                    NotificationHelper.cancelCallInviteNotification(context)
+                                                    incomingSnapshot = incomingCoordinator.onAnswerAccepted(
+                                                        claimedBy = claimed.claimedBy.ifBlank { selectedDevice },
+                                                        mediaTicket = claimed.mediaTicket,
+                                                    )
+                                                    callAudioSnapshot = callController.startCall(
+                                                        sessionId = claimed.callId,
+                                                        micPermitted = micPermGranted,
+                                                        startMuted = false,
+                                                    )
+                                                }
+                                                .onFailure { err ->
+                                                    NotificationHelper.cancelCallInviteNotification(context)
+                                                    incomingSnapshot = incomingCoordinator.onAnswerLostToSiblingDevice(
+                                                        err.message ?: "Already claimed",
+                                                    )
+                                                }
+                                        }
+                                    },
+                                    onDeclineIncomingInvite = { cid ->
+                                        scope.launch {
+                                            activeTransport.declineCallInvite(cid, "owner_declined")
+                                            NotificationHelper.cancelCallInviteNotification(context)
+                                            incomingSnapshot = incomingCoordinator.onDeclinedOrMissed(
+                                                reason = "owner_declined",
+                                                facts = "Owner declined call invite $cid",
+                                                nextAction = "Inspect incident details in Chat or Alerts",
+                                                nowMs = System.currentTimeMillis(),
+                                            )
+                                        }
+                                    },
+                                    onEnableSeparateVideo = {
+                                        incomingSnapshot = incomingCoordinator.grantSeparateVideoConsent()
+                                    },
                                     onEmergencyStop = {
                                         val sid = callAudioSnapshot.sessionId
+                                        NotificationHelper.cancelCallInviteNotification(context)
+                                        incomingSnapshot = incomingCoordinator.disconnectAndFinalize()
                                         callAudioSnapshot = callController.hangUp()
                                         cameraSelection = CameraChooser.select(CameraFeedMode.OFF, hwCaps)
                                         scope.launch {

@@ -4,18 +4,24 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Person
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.os.Build
 import androidx.core.content.ContextCompat
 
 /**
- * Posts privacy-safe ordinary notifications (`VISIBILITY_PRIVATE` by default per PRD section 5)
- * and explicitly reports permission denials without silent failures.
+ * Posts privacy-safe notifications (`VISIBILITY_PRIVATE` by default per PRD section 5 & Phase 11)
+ * including `CallStyle` incoming call invitations on API 31+ without leaking incident text on lockscreen.
  */
 object NotificationHelper {
     const val CHANNEL_ID = "friday_general"
+    const val CHANNEL_CALL_INVITES = "friday_priority_calls"
     const val TEST_NOTIFICATION_ID = 7001
+    const val CALL_NOTIFICATION_ID = 7002
 
     fun hasNotificationPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -25,6 +31,15 @@ object NotificationHelper {
             context,
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { nm.canUseFullScreenIntent() }.getOrDefault(false)
+        } else {
+            true
+        }
     }
 
     fun ensureChannel(context: Context): NotificationManager {
@@ -39,6 +54,17 @@ object NotificationHelper {
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
             nm.createNotificationChannel(channel)
+        }
+        if (nm.getNotificationChannel(CHANNEL_CALL_INVITES) == null) {
+            val callChannel = NotificationChannel(
+                CHANNEL_CALL_INVITES,
+                "FRIDAY Priority Calls",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Opaque high-priority call invitations for critical confirmed incidents"
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            }
+            nm.createNotificationChannel(callChannel)
         }
         return nm
     }
@@ -57,5 +83,85 @@ object NotificationHelper {
             .build()
         nm.notify(TEST_NOTIFICATION_ID, notification)
         return Result.success(TEST_NOTIFICATION_ID)
+    }
+
+    /**
+     * Posts a privacy-safe CallStyle priority call notification using opaque invite fields only
+     * (`privacySafeTitle` never includes raw incident body or secrets on locked screens).
+     */
+    fun postIncomingCallInviteNotification(
+        context: Context,
+        callId: String,
+        privacySafeTitle: String = "FRIDAY Priority Call",
+        fullScreenPendingIntent: PendingIntent? = null,
+    ): Result<Notification> {
+        if (!hasNotificationPermission(context)) {
+            return Result.failure(SecurityException("POST_NOTIFICATIONS permission denied"))
+        }
+        val nm = ensureChannel(context)
+
+        val baseIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent().setClassName(context.packageName, "com.ajay.friday.MainActivity")
+        baseIntent.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        val answerIntent = Intent(baseIntent).putExtra("friday_call_action", "answer").putExtra("friday_call_id", callId)
+        val declineIntent = Intent(baseIntent).putExtra("friday_call_action", "decline").putExtra("friday_call_id", callId)
+
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val contentPi = PendingIntent.getActivity(context, 7100, baseIntent, piFlags)
+        val answerPi = PendingIntent.getActivity(context, 7101, answerIntent, piFlags)
+        val declinePi = PendingIntent.getActivity(context, 7102, declineIntent, piFlags)
+
+        val fullScreenPi = fullScreenPendingIntent
+            ?: PendingIntent.getActivity(context, 7103, baseIntent, piFlags)
+
+        fun buildCallNotification(useCallStyle: Boolean): Notification {
+            val builder = Notification.Builder(context, CHANNEL_CALL_INVITES)
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setContentTitle(privacySafeTitle)
+                .setContentText("Tap to authenticate & answer")
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setContentIntent(contentPi)
+                .setOngoing(useCallStyle)
+                .setAutoCancel(true)
+
+            if (useCallStyle && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val caller = Person.Builder()
+                    .setName("FRIDAY")
+                    .setImportant(true)
+                    .build()
+                builder.style = Notification.CallStyle.forIncomingCall(caller, declinePi, answerPi)
+                if (canUseFullScreenIntent(context) || fullScreenPendingIntent != null) {
+                    builder.setFullScreenIntent(fullScreenPi, true)
+                }
+            } else {
+                builder.addAction(
+                    Notification.Action.Builder(Icon.createWithResource(context, android.R.drawable.ic_menu_call), "Answer", answerPi).build()
+                )
+                builder.addAction(
+                    Notification.Action.Builder(Icon.createWithResource(context, android.R.drawable.ic_menu_close_clear_cancel), "Decline", declinePi).build()
+                )
+            }
+            return builder.build()
+        }
+
+        // Prefer CallStyle when foreground/full-screen eligible; fall back to standard call notification on OEM/API 34+ denials.
+        val preferCallStyle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            (fullScreenPendingIntent != null || canUseFullScreenIntent(context))
+        val primary = buildCallNotification(useCallStyle = preferCallStyle)
+        val posted = runCatching {
+            nm.notify(CALL_NOTIFICATION_ID, primary)
+            primary
+        }.recoverCatching {
+            val fallback = buildCallNotification(useCallStyle = false)
+            nm.notify(CALL_NOTIFICATION_ID, fallback)
+            fallback
+        }
+        return posted
+    }
+
+    fun cancelCallInviteNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(CALL_NOTIFICATION_ID)
     }
 }

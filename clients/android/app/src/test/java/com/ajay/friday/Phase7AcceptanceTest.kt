@@ -32,7 +32,11 @@ import com.ajay.friday.call.CallLifecycleState
 import com.ajay.friday.call.CameraChooser
 import com.ajay.friday.call.CameraFeedMode
 import com.ajay.friday.call.CameraHardwareCaps
+import com.ajay.friday.call.IncomingCallCoordinator
 import com.ajay.friday.call.LocalCallAudioController
+import com.ajay.friday.call.TelecomCallState
+import com.ajay.friday.push.OpaqueInviteProcessor
+import com.ajay.friday.push.OpaquePushInvite
 import com.ajay.friday.data.AdminSession
 import com.ajay.friday.data.DecisionCardEntity
 import com.ajay.friday.data.DeliveryStage
@@ -674,7 +678,7 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithContentDescription("Send voice turn").performScrollTo().performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
-                    composeRule.onNodeWithText("Target: Presentation • Gen 1").assertIsDisplayed()
+                    composeRule.onNodeWithText("Target: Presentation • Gen 1").performScrollTo().assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }
@@ -682,7 +686,7 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithContentDescription("Interrupt playback and pivot target").performScrollTo().performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
-                    composeRule.onNodeWithText("Target: BeUnwrapd • Gen 2").assertIsDisplayed()
+                    composeRule.onNodeWithText("Target: BeUnwrapd • Gen 2").performScrollTo().assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }
@@ -691,7 +695,9 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithContentDescription("Request Dual Camera").performScrollTo().performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
-                    composeRule.onNodeWithText("Camera denied — voice audio active with camera off").assertIsDisplayed()
+                    composeRule.onNodeWithText("Camera denied — voice audio active with camera off")
+                        .performScrollTo()
+                        .assertIsDisplayed()
                     composeRule.onNodeWithText("Mic: Live").assertIsDisplayed()
                     true
                 }.getOrDefault(false)
@@ -701,6 +707,109 @@ class Phase7AcceptanceTest {
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
                     composeRule.onNodeWithText("Hii Sir").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+        } finally {
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun phase11IncomingCallPriorityInviteAtomicClaimAndExpiredPushGuard() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val coordinator = IncomingCallCoordinator()
+
+        // P11-01: Low event emits one chat item and leaves Telecom idle.
+        val lowSnap = coordinator.recordLowEventChatNotice("Build finished")
+        assertEquals(TelecomCallState.IDLE, lowSnap.telecomState)
+        assertEquals(1, lowSnap.chatFeedItems.size)
+
+        // P11-04: Delayed push arriving past expiresUtc produces ZERO ringing and saves missed card.
+        val staleInvite = OpaquePushInvite(
+            callId = "CAL-STALE-11",
+            expiresUtc = 10_000L,
+            ttlSeconds = 35,
+        )
+        val staleOutcome = OpaqueInviteProcessor.receivePushInvite(
+            context = ctx,
+            invite = staleInvite,
+            nowMs = 45_000L,
+            ownerCallEnabled = true,
+            postSystemNotification = true,
+        )
+        assertTrue(staleOutcome.expiredRejected)
+        assertTrue(staleOutcome.phantomRingPrevented)
+        assertFalse(staleOutcome.ringingPosted)
+        assertTrue(staleOutcome.inboxFallbackCard != null)
+
+        // P11-03: Losing race to sibling device dismisses ringing cleanly and releases audio focus.
+        val freshInvite = OpaquePushInvite(callId = "CAL-LIVE-11", expiresUtc = 90_000L)
+        val offered = coordinator.onIncomingInviteOffered(freshInvite, nowMs = 60_000L)
+        assertEquals(TelecomCallState.OFFERED_RINGING, offered.telecomState)
+        val dismissed = coordinator.onAnswerLostToSiblingDevice("Claimed by oneplus-phone")
+        assertEquals(TelecomCallState.CONFLICT_DISMISSED, dismissed.telecomState)
+        assertFalse(dismissed.audioFocusHeld)
+    }
+
+    @Test
+    fun phase11CallScreenIncomingInviteAnswerVideoConsentAndDeclineWork() {
+        val (db, dbFile) = openTempRoom("phase11-ui")
+        try {
+            val session = AdminSession(
+                owner = "ajay",
+                username = "ajay",
+                displayName = "Ajay Pratap Singh",
+                role = "admin",
+                accessToken = "p11-test-tok",
+                coordinatorUrl = "http://127.0.0.1:18080",
+                isLiveCoordinator = false,
+            )
+            composeRule.setContent {
+                FridayTheme {
+                    FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
+                }
+            }
+
+            composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("FRIDAY Live Call").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Simulate priority incident call invite")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("FRIDAY Priority Call").performScrollTo().assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Answer incoming priority call")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Video: Off (separate consent)", substring = true)
+                        .performScrollTo()
+                        .assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Grant separate video consent")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Video: Enabled", substring = true)
+                        .performScrollTo()
+                        .assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }

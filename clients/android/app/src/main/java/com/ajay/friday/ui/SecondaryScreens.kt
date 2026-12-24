@@ -53,6 +53,8 @@ import com.ajay.friday.call.CallAudioSnapshot
 import com.ajay.friday.call.CallLifecycleState
 import com.ajay.friday.call.CameraFeedMode
 import com.ajay.friday.call.CameraSelectionState
+import com.ajay.friday.call.IncomingCallSnapshot
+import com.ajay.friday.call.TelecomCallState
 import com.ajay.friday.sync.RemoteModelRole
 import com.ajay.friday.theme.AmberBg
 import com.ajay.friday.theme.AmberPending
@@ -79,6 +81,11 @@ fun CallScreen(
     onSendVoiceTurn: (String) -> Unit = {},
     onInterruptAndPivot: (String) -> Unit = {},
     onOpenTextChat: () -> Unit = {},
+    incomingSnapshot: IncomingCallSnapshot = IncomingCallSnapshot(),
+    onTriggerDemoInvite: () -> Unit = {},
+    onAnswerIncomingInvite: (String) -> Unit = {},
+    onDeclineIncomingInvite: (String) -> Unit = {},
+    onEnableSeparateVideo: () -> Unit = {},
     onEmergencyStop: () -> Unit,
 ) {
     var turnDraft by remember { mutableStateOf("") }
@@ -299,6 +306,94 @@ fun CallScreen(
                         .semantics { contentDescription = "Continue in text chat" },
                 ) {
                     Text("Continue in Text Chat", color = MarvelDarkRed)
+                }
+            }
+
+            if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING && incomingSnapshot.activeInvite != null) {
+                val inv = incomingSnapshot.activeInvite
+                Surface(
+                    color = PureWhite,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MarvelRed),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(inv.privacySafeTitle, color = InkBlack, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text("Call ${inv.callId} • Voice claim only until video consented", color = InkMuted, style = MaterialTheme.typography.bodySmall)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onAnswerIncomingInvite(inv.callId) },
+                                colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Answer incoming priority call" },
+                            ) {
+                                Text("Answer")
+                            }
+                            OutlinedButton(
+                                onClick = { onDeclineIncomingInvite(inv.callId) },
+                                border = BorderStroke(1.dp, HairlineBorder),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Decline incoming priority call" },
+                            ) {
+                                Text("Decline", color = InkBlack)
+                            }
+                        }
+                    }
+                }
+            } else if (incomingSnapshot.telecomState == TelecomCallState.CLAIMED_ACTIVE) {
+                Surface(
+                    color = EmeraldSoft,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "Claimed by ${incomingSnapshot.claimedByDevice} • Video: ${if (incomingSnapshot.videoConsentedSeparately) "Enabled" else "Off (separate consent)"}",
+                            color = EmeraldGreen,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        if (!incomingSnapshot.videoConsentedSeparately) {
+                            OutlinedButton(
+                                onClick = onEnableSeparateVideo,
+                                border = BorderStroke(1.dp, EmeraldGreen),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 40.dp)
+                                    .semantics { contentDescription = "Grant separate video consent" },
+                            ) {
+                                Text("Enable Video", color = EmeraldGreen)
+                            }
+                        }
+                    }
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onTriggerDemoInvite,
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 44.dp)
+                        .semantics { contentDescription = "Simulate priority incident call invite" },
+                ) {
+                    Text("Test Incoming Call Invite", color = InkBlack)
+                }
+            }
+
+            if (incomingSnapshot.missedInbox.isNotEmpty()) {
+                val latestMissed = incomingSnapshot.missedInbox.first()
+                Surface(
+                    color = AmberBg,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(latestMissed.incidentSummary, color = AmberPending, style = MaterialTheme.typography.labelLarge)
+                        Text(latestMissed.verifiedFacts, color = InkBlack, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }
