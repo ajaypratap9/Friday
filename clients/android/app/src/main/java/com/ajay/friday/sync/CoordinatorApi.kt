@@ -1,7 +1,6 @@
 package com.ajay.friday.sync
 
 import com.ajay.friday.data.DeviceEntity
-import com.ajay.friday.data.MessageEntity
 import com.ajay.friday.data.TaskEntity
 
 data class RemoteMessage(
@@ -19,7 +18,7 @@ data class RemoteMessage(
 
 data class RemoteSyncEvent(
     val seq: Long,
-    val kind: String, // "message.created", "message.edited", "message.deleted", "task.updated"
+    val kind: String,
     val message: RemoteMessage? = null,
     val deletedMessageId: String? = null,
     val deletedUtc: Long? = null,
@@ -40,9 +39,30 @@ data class RemoteSnapshot(
     val devices: List<DeviceEntity>,
 )
 
+data class RemoteModelRole(
+    val role: String,
+    val account: String,
+    val project: String,
+    val model: String,
+    val circuitOpen: Boolean,
+    val disabledReason: String = "",
+)
+
+data class RemoteModelReply(
+    val requestId: String,
+    val role: String,
+    val account: String,
+    val model: String,
+    val visibleText: String,
+    val fallbackUsed: Boolean,
+    val simulated: Boolean,
+    val localOnlyHeld: Boolean,
+    val errorCode: String = "",
+)
+
 /**
  * Typed network interface to the Go coordinator (`reference/api.md`).
- * Allows clean mock injection with `isSimulated = true` vs real HTTP transport.
+ * Credentials stay strictly server-side; the Android client never holds raw AI keys.
  */
 interface CoordinatorTransport {
     val isSimulated: Boolean
@@ -67,4 +87,13 @@ interface CoordinatorTransport {
     ): Result<Unit>
 
     suspend fun cancelTask(taskId: String, reason: String): Result<String>
+
+    suspend fun fetchModelRoles(): Result<List<RemoteModelRole>> = Result.success(emptyList())
+
+    suspend fun routeModelMessage(
+        requestId: String,
+        prompt: String,
+        purpose: String = "simple_qa",
+        providerGrant: Boolean = true,
+    ): Result<RemoteModelReply> = Result.failure(UnsupportedOperationException("Model routing disabled"))
 }

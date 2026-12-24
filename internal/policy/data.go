@@ -306,8 +306,9 @@ func ContainsPotentialSecret(text string) bool {
 	}
 	lower := strings.ToLower(text)
 	for _, marker := range []string{
-		"aiza", // Google API keys
-		"gsk_", // Groq API keys
+		"aiza",   // Google API keys
+		"aq.ab8", // Google AI Studio project tokens
+		"gsk_",   // Groq API keys
 		"sk-ant-",
 		"sk-proj-",
 		"-----begin ",

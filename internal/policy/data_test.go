@@ -83,6 +83,10 @@ func TestDataClassificationSecretScanningAndUntrustedProposals(t *testing.T) {
 		t.Fatalf("expected ErrSecretDetected, got %v", err)
 	}
 
+	if !policy.ContainsPotentialSecret("token AQ.Ab8TestDummyTokenValueForPolicyCheck") {
+		t.Fatal("expected AQ.Ab8 token prefix to be flagged as potential secret")
+	}
+
 	// Raw cookies/browser profiles are stripped; untrusted webpage cannot propose upload/deploy actions.
 	norm, err := policy.NormalizeRequest(policy.RawModelRequest{
 		RequestID:     "req-3",

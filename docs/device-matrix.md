@@ -42,17 +42,17 @@
 | Field | Status | Details |
 |---|---|---|
 | `adb` CLI | `supported` | `Android Debug Bridge version 1.0.41` (`/usr/bin/adb`) |
-| Java Runtime | `supported` | `/usr/bin/java` present |
-| Android SDK / Gradle | `unavailable` | No `~/Android/Sdk` or `gradle` installed yet (Phase 7 prerequisite) |
-| Physical Android Device | `UNVERIFIED` | `adb devices -l` returned zero attached devices at Phase 1 inventory |
-| Android SDK Level / Notifications / Background Restrictions | `UNVERIFIED` | Pending owner connecting personal test phone / test profile over ADB to verify ordinary notification delivery |
+| Java Runtime / JDK | `supported` | Temurin JDK `21.0.13.1` (`/home/ajay/.local/jdk-21`) alongside `/usr/bin/java` |
+| Android SDK / Gradle | `supported` | `/home/ajay/.local/android-sdk` (`platforms: android-35, android-37.0`, `build-tools: 35.0.0, 36.0.0`), Gradle `9.8.2` wrapper |
+| Physical Android Device | `supported` | OnePlus `CPH2613` (`OP5D3FL1`), `arm64-v8a`, display `1080x2412` @ `480 dpi`, battery saver `low_power=0` (serial omitted) |
+| Android SDK Level / Notifications / Background Restrictions | `supported` (TalkBack `UNVERIFIED`) | Android `16` (API `36`); `friday_general` notification channel (`VISIBILITY_PRIVATE`) verified via `DeviceVerificationTest` (`adb install -r -g` runtime `POST_NOTIFICATIONS` grant; ColorOS blocks shell `UiAutomation` permission grants); `adb reverse tcp:18080` loopback sync verified; manual TalkBack walkthrough `UNVERIFIED` |
 
 ## 4. Installed Developer Toolchains
 
 | Tool | Version | Purpose |
 |---|---|---|
 | `git` | `2.53.0` | Version control on working branch |
-| `rustc` / `cargo` | `1.100.1` | `clients/linux` pure-Rust Phase 1 core + unit/integration tests + `clippy` |
+| `rustc` / `cargo` | `1.100.1` | `clients/linux` pure-Rust core + unit/integration tests + `clippy` |
+| `go` | `go1.27.4 linux/amd64` | `cmd/fridayd` coordinator + `internal/*` packages |
 | `node` / `npm` | `v24.19.0` / `11.19.0` | Future Phase 9+ TypeScript workers |
 | `python3` | `3.14.6` | Plan offline tools (`check_plan.py`) + optional GTK4 panel bridge (`PyGObject Gtk 4.0`) |
-| `go` | `NOT_FOUND` | Needed starting Phase 2 (`cmd/fridayd`) |

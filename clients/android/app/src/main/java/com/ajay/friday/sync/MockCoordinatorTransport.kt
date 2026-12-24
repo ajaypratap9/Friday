@@ -128,4 +128,37 @@ class MockCoordinatorTransport(
         if (!online) return Result.failure(IllegalStateException("Network offline"))
         return Result.success("cancelled")
     }
+
+    override suspend fun fetchModelRoles(): Result<List<RemoteModelRole>> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        return Result.success(
+            listOf(
+                RemoteModelRole("chat", "google-A", "friday-chat-A", "gemini-3.5-flash-lite", false),
+                RemoteModelRole("plan", "google-B", "friday-plan-B", "gemini-helium", false),
+                RemoteModelRole("live", "google-C", "friday-live-C", "gemini-live-duplex-1", false),
+                RemoteModelRole("fallback", "groq-D", "friday-rescue", "openai/gpt-oss-20b", false),
+            )
+        )
+    }
+
+    override suspend fun routeModelMessage(
+        requestId: String,
+        prompt: String,
+        purpose: String,
+        providerGrant: Boolean,
+    ): Result<RemoteModelReply> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        return Result.success(
+            RemoteModelReply(
+                requestId = requestId,
+                role = "chat",
+                account = "google-A",
+                model = "gemini-3.5-flash-lite",
+                visibleText = "[SIMULATED] Samajh gaya Ajay — \"$prompt\" local mock queue me recorded hai.",
+                fallbackUsed = false,
+                simulated = true,
+                localOnlyHeld = false,
+            )
+        )
+    }
 }

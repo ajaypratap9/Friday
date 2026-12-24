@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -45,6 +46,7 @@ func run(args []string) error {
 	runDrillPhase3 := fs.Bool("drill-phase3", false, "run deterministic Phase 3 pairing/revocation drill and exit")
 	runDrillPhase4 := fs.Bool("drill-phase4", false, "run deterministic Phase 4 four-role routing drill and exit")
 	providersConfigPath := fs.String("providers-config", "config/providers.mock.json", "path to non-secret providers JSON config")
+	envFile := fs.String("env-file", ".env", "optional server-side .env file loaded without overwriting existing env vars")
 	bootstrapOwner := fs.String("bootstrap-owner", "", "enroll first owner via trusted local admin session and exit")
 	bootstrapName := fs.String("bootstrap-name", "Owner", "display name for --bootstrap-owner")
 	bootstrapCredID := fs.String("bootstrap-cred-id", "passkey-primary", "passkey credential ID for --bootstrap-owner")
@@ -57,6 +59,7 @@ func run(args []string) error {
 	}
 
 	ctx := context.Background()
+	loadDotEnvIfPresent(*envFile)
 	if *runDrill {
 		return executeDrill(ctx)
 	}
@@ -136,7 +139,7 @@ func run(args []string) error {
 		Handler:           api,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      75 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -301,4 +304,29 @@ func defaultDBPath() string {
 		return filepath.Join(stateDir, "fridayd.db")
 	}
 	return "fridayd.db"
+}
+
+func loadDotEnvIfPresent(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if key != "" && os.Getenv(key) == "" {
+			_ = os.Setenv(key, val)
+		}
+	}
 }

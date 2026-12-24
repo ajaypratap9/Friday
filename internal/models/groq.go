@@ -72,6 +72,7 @@ func (g *GroqAdapter) Infer(ctx context.Context, req ProviderRequest) (ProviderR
 	payload, err := json.Marshal(map[string]any{
 		"model":       g.role.Model,
 		"temperature": 0.2,
+		"max_tokens":  512,
 		"tool_choice": "none",
 		"messages": []map[string]string{
 			{"role": "system", "content": "You are FRIDAY fallback text responder. Reply concisely in Hinglish/English. Never invent actions or claim execution."},
@@ -88,6 +89,7 @@ func (g *GroqAdapter) Infer(ctx context.Context, req ProviderRequest) (ProviderR
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+g.apiKey)
+	httpReq.Header.Set("User-Agent", "FRIDAY-Coordinator/1.0")
 
 	start := time.Now()
 	resp, err := g.client.Do(httpReq)
