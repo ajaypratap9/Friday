@@ -803,3 +803,86 @@ func TestHTTPPhase13ReviewedToolsAndTeammateForbidden(t *testing.T) {
 		t.Fatalf("expected 200 revoked, got %d (%s)", delRes.Code, delRes.Body.String())
 	}
 }
+
+func TestHTTPPhase14RecipesDigestsAndTeammateForbidden(t *testing.T) {
+	srv, clk, st := setupHTTPTest(t)
+	clk.SetUnixMS(1_798_169_400_000) // 09:00 IST (non-quiet)
+	if err := st.EnsureOwner(context.Background(), "team:bob", "Bob Team"); err != nil {
+		t.Fatalf("ensure teammate: %v", err)
+	}
+	srv.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
+		Owner:       "team:bob",
+		Username:    "bob",
+		DisplayName: "Bob Team",
+		Role:        "teammate",
+		AccessToken: "team-bob-tok",
+	})
+
+	// Teammate is strictly blocked (403) on recipes and digests.
+	if rec := httptest.NewRecorder(); func() int {
+		srv.ServeHTTP(rec, authedWithToken("GET", "/v1/recipes", nil, "team-bob-tok"))
+		return rec.Code
+	}() != http.StatusForbidden {
+		t.Fatal("expected 403 for teammate GET /v1/recipes")
+	}
+	if rec := httptest.NewRecorder(); func() int {
+		srv.ServeHTTP(rec, authedWithToken("GET", "/v1/digests", nil, "team-bob-tok"))
+		return rec.Code
+	}() != http.StatusForbidden {
+		t.Fatal("expected 403 for teammate GET /v1/digests")
+	}
+
+	// Admin compiles Axe Animation recipe, dry-runs, reviews, schedules, and triggers drift pause (P14-04).
+	axeRes := httptest.NewRecorder()
+	srv.ServeHTTP(axeRes, authedReq("POST", "/v1/recipes/axe", []byte(`{
+		"sample_clip_path":"/tmp/clips/demo.mp4",
+		"allowed_output_dir":"/tmp/axe-out",
+		"duration_ms":12000,
+		"transcript_permitted":true,
+		"captions":["Title Card"]
+	}`)))
+	if axeRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Axe recipe, got %d (%s)", axeRes.Code, axeRes.Body.String())
+	}
+	var axe struct {
+		RecipeID     string `json:"recipe_id"`
+		ReviewDigest string `json:"review_digest"`
+		Version      int    `json:"version"`
+	}
+	_ = json.Unmarshal(axeRes.Body.Bytes(), &axe)
+
+	dryRes := httptest.NewRecorder()
+	srv.ServeHTTP(dryRes, authedReq("POST", "/v1/recipes/"+axe.RecipeID+"/dry-run", []byte(`{"sample_inputs_present":true,"output_dir":"/tmp/axe-out","observed_locators":["probe.clip.duration","axe.caption.preview"]}`)))
+	if dryRes.Code != http.StatusOK || !strings.Contains(dryRes.Body.String(), `"passed":true`) {
+		t.Fatalf("expected passing dry-run, got %d (%s)", dryRes.Code, dryRes.Body.String())
+	}
+
+	revRes := httptest.NewRecorder()
+	srv.ServeHTTP(revRes, authedReq("POST", "/v1/recipes/"+axe.RecipeID+"/review", []byte(`{"review_digest":"`+axe.ReviewDigest+`"}`)))
+	if revRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 review, got %d (%s)", revRes.Code, revRes.Body.String())
+	}
+	var approved struct {
+		ApprovedGrantDigest string `json:"approved_grant_digest"`
+	}
+	_ = json.Unmarshal(revRes.Body.Bytes(), &approved)
+
+	execWrong := httptest.NewRecorder()
+	srv.ServeHTTP(execWrong, authedReq("POST", "/v1/recipes/"+axe.RecipeID+"/execute", []byte(`{"grant_digest":"`+approved.ApprovedGrantDigest+`","target_output_dir":"/tmp/wrong-out"}`)))
+	if execWrong.Code != http.StatusConflict || !strings.Contains(execWrong.Body.String(), `"paused":true`) {
+		t.Fatalf("expected 409 paused on changed output dir, got %d (%s)", execWrong.Code, execWrong.Body.String())
+	}
+
+	// Morning digest dedup over HTTP (P14-03).
+	dBody := []byte(`{"trigger_key":"http-morning-1","digest_kind":"morning_brief","verified_changes":["Build green"],"source_links":[{"label":"Repo","uri":"https://github.com/ajaypratap9/Friday","kind":"commit"}]}`)
+	d1 := httptest.NewRecorder()
+	srv.ServeHTTP(d1, authedReq("POST", "/v1/digests/deliver", dBody))
+	if d1.Code != http.StatusOK || strings.Contains(d1.Body.String(), `"duplicate_suppressed":true`) {
+		t.Fatalf("expected first digest delivered cleanly, got %d (%s)", d1.Code, d1.Body.String())
+	}
+	d2 := httptest.NewRecorder()
+	srv.ServeHTTP(d2, authedReq("POST", "/v1/digests/deliver", dBody))
+	if d2.Code != http.StatusOK || !strings.Contains(d2.Body.String(), `"duplicate_suppressed":true`) {
+		t.Fatalf("expected duplicate_suppressed=true on duplicate morning trigger, got %d (%s)", d2.Code, d2.Body.String())
+	}
+}

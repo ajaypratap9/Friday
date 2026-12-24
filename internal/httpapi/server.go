@@ -27,6 +27,7 @@ import (
 	"github.com/ajay/friday/internal/memory"
 	"github.com/ajay/friday/internal/models"
 	"github.com/ajay/friday/internal/policy"
+	"github.com/ajay/friday/internal/recipes"
 	"github.com/ajay/friday/internal/store"
 	"github.com/ajay/friday/internal/tasks"
 	"github.com/ajay/friday/internal/tools"
@@ -119,6 +120,7 @@ type Server struct {
 	chatSvc      *chat.Service
 	devices      *devices.Service
 	tools        *tools.Service
+	recipes      *recipes.Service
 	router       *models.Router
 	live         *models.LiveSessionService
 	auth         Authenticator
@@ -171,6 +173,7 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		chatSvc: chat.NewService(st),
 		devices: devices.NewService(st),
 		tools:   tools.NewService(st),
+		recipes: recipes.NewService(st),
 		live:    models.NewLiveSessionService(nil, st.Clock()),
 		auth:    authenticator,
 		logger:  logger,
@@ -284,6 +287,22 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tools/{id}/approve", s.requireAdmin(s.handleApproveTool))
 	s.mux.HandleFunc("POST /v1/tools/{id}/authorize", s.requireAdmin(s.handleAuthorizeTool))
 	s.mux.HandleFunc("DELETE /v1/tools/{id}", s.requireAdmin(s.handleRevokeTool))
+
+	s.mux.HandleFunc("POST /v1/teach/start", s.requireAdmin(s.handleStartTeachSession))
+	s.mux.HandleFunc("POST /v1/teach/{id}/event", s.requireAdmin(s.handleRecordTeachEvent))
+	s.mux.HandleFunc("POST /v1/teach/{id}/compile", s.requireAdmin(s.handleCompileTeachSession))
+	s.mux.HandleFunc("GET /v1/recipes", s.requireAdmin(s.handleListRecipes))
+	s.mux.HandleFunc("POST /v1/recipes/axe", s.requireAdmin(s.handleCompileAxeRecipe))
+	s.mux.HandleFunc("POST /v1/recipes/{id}/review", s.requireAdmin(s.handleReviewRecipe))
+	s.mux.HandleFunc("POST /v1/recipes/{id}/dry-run", s.requireAdmin(s.handleDryRunRecipe))
+	s.mux.HandleFunc("POST /v1/recipes/{id}/schedule", s.requireAdmin(s.handleScheduleRecipe))
+	s.mux.HandleFunc("POST /v1/recipes/{id}/execute", s.requireAdmin(s.handleExecuteRecipe))
+	s.mux.HandleFunc("POST /v1/recipes/{id}/disable", s.requireAdmin(s.handleDisableRecipe))
+	s.mux.HandleFunc("DELETE /v1/recipes/{id}", s.requireAdmin(s.handleDeleteRecipe))
+	s.mux.HandleFunc("POST /v1/digests/deliver", s.requireAdmin(s.handleDeliverDigest))
+	s.mux.HandleFunc("GET /v1/digests", s.requireAdmin(s.handleListDigests))
+	s.mux.HandleFunc("POST /v1/digests/mute", s.requireAdmin(s.handleMuteDigests))
+	s.mux.HandleFunc("POST /v1/digests/snooze", s.requireAdmin(s.handleSnoozeDigests))
 }
 
 func (s *Server) authenticateWithRole(r *http.Request) (owner, device, role string, ok bool) {
