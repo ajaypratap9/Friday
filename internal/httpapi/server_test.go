@@ -292,3 +292,35 @@ func TestHTTPPhase4ModelRoutingAndPrivacy(t *testing.T) {
 		t.Fatalf("expected local_only_held=true, got %d %s", privRec.Code, privRec.Body.String())
 	}
 }
+
+func TestHTTPAdminLoginPreProvisionedOnly(t *testing.T) {
+	srv, _, _ := setupHTTPTest(t)
+	srv.SetAdminLoginConfig(httpapi.AdminLoginConfig{
+		Owner:       "ajay",
+		DisplayName: "Ajay Pratap Singh",
+		Username:    "ajay",
+		Password:    "test-pass-synthetic",
+		AccessToken: "test-token",
+	})
+
+	badRec := httptest.NewRecorder()
+	badReq := httptest.NewRequest("POST", "/v1/auth/login", bytes.NewReader([]byte(`{"username":"ajay","password":"wrong"}`)))
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong password, got %d", badRec.Code)
+	}
+
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest("POST", "/v1/auth/login", bytes.NewReader([]byte(`{"username":"ajay","password":"test-pass-synthetic"}`)))
+	srv.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), `"access_token":"test-token"`) || !strings.Contains(okRec.Body.String(), `"role":"admin"`) {
+		t.Fatalf("expected 200 admin login with bearer token, got %d %s", okRec.Code, okRec.Body.String())
+	}
+
+	signupRec := httptest.NewRecorder()
+	signupReq := httptest.NewRequest("POST", "/v1/auth/signup", bytes.NewReader([]byte(`{"username":"new"}`)))
+	srv.ServeHTTP(signupRec, signupReq)
+	if signupRec.Code != http.StatusNotFound && signupRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected signup route absent, got %d", signupRec.Code)
+	}
+}

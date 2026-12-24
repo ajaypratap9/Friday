@@ -120,6 +120,23 @@ func run(args []string) error {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	api := httpapi.NewServer(st, authenticator, logger)
+	if *devOwner != "" && token != "" {
+		adminUser := strings.TrimSpace(os.Getenv("FRIDAY_ADMIN_USER"))
+		if adminUser == "" {
+			adminUser = *devOwner
+		}
+		adminName := strings.TrimSpace(os.Getenv("FRIDAY_ADMIN_NAME"))
+		if adminName == "" {
+			adminName = "Ajay Pratap Singh"
+		}
+		api.SetAdminLoginConfig(httpapi.AdminLoginConfig{
+			Owner:       *devOwner,
+			DisplayName: adminName,
+			Username:    adminUser,
+			Password:    os.Getenv("FRIDAY_ADMIN_PASS"),
+			AccessToken: token,
+		})
+	}
 
 	if cfg, err := loadProvidersConfig(*providersConfigPath); err == nil {
 		var router *models.Router

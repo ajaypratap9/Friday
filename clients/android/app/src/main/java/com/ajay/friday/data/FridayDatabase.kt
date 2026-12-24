@@ -14,9 +14,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TaskEntity::class,
         DeviceEntity::class,
         DecisionCardEntity::class,
+        ChatThreadEntity::class,
         SyncCursorEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class FridayDatabase : RoomDatabase() {
@@ -25,6 +26,7 @@ abstract class FridayDatabase : RoomDatabase() {
     abstract fun taskDao(): TaskDao
     abstract fun deviceDao(): DeviceDao
     abstract fun decisionDao(): DecisionDao
+    abstract fun threadDao(): ThreadDao
     abstract fun syncCursorDao(): SyncCursorDao
 
     companion object {
@@ -37,9 +39,18 @@ abstract class FridayDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds persistent Recent Chats threads without wiping existing v2 data. */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS chat_threads (threadId TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, lastPreview TEXT NOT NULL, createdUtc INTEGER NOT NULL, updatedUtc INTEGER NOT NULL)"
+                )
+            }
+        }
+
         fun openPersistent(context: Context): FridayDatabase =
             Room.databaseBuilder(context.applicationContext, FridayDatabase::class.java, "friday-companion.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }

@@ -39,6 +39,14 @@ data class RemoteSnapshot(
     val devices: List<DeviceEntity>,
 )
 
+data class RemoteAuthSession(
+    val owner: String,
+    val displayName: String,
+    val username: String,
+    val role: String,
+    val accessToken: String,
+)
+
 data class RemoteModelRole(
     val role: String,
     val account: String,
@@ -87,6 +95,11 @@ interface CoordinatorTransport {
     ): Result<Unit>
 
     suspend fun cancelTask(taskId: String, reason: String): Result<String>
+
+    suspend fun login(username: String, password: String): Result<RemoteAuthSession> =
+        Result.failure(UnsupportedOperationException("Auth login disabled"))
+
+    suspend fun fetchDevices(): Result<List<DeviceEntity>> = Result.success(emptyList())
 
     suspend fun fetchModelRoles(): Result<List<RemoteModelRole>> = Result.success(emptyList())
 

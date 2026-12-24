@@ -17,7 +17,7 @@ import java.net.URL
  */
 class HttpCoordinatorTransport(
     private val baseUrl: String,
-    private val bearerToken: String,
+    private val bearerToken: String = "",
 ) : CoordinatorTransport {
     override val isSimulated: Boolean = false
 
@@ -112,22 +112,7 @@ class HttpCoordinatorTransport(
             val devs = mutableListOf<DeviceEntity>()
             val devArr = root.optJSONArray("devices") ?: JSONArray()
             for (i in 0 until devArr.length()) {
-                val d = devArr.getJSONObject(i)
-                devs.add(
-                    DeviceEntity(
-                        deviceId = d.getString("device_id"),
-                        displayName = d.optString("display_name", d.getString("device_id")),
-                        platform = d.optString("platform", "unknown"),
-                        presenceStatus = d.optString("presence_status", "last_seen"),
-                        mode = d.optString("mode", "wake_only"),
-                        accessRevision = d.optLong("access_revision", 0L),
-                        lastConfirmedCapability = d.optJSONArray("capabilities")?.toString() ?: "[]",
-                        permissionOrigin = "Server snapshot",
-                        remoteReady = d.optBoolean("remote_ready", false),
-                        lastSeenAgoLabel = d.optString("presence_status", "last_seen"),
-                        waitingReason = d.optString("waiting_reason", ""),
-                    )
-                )
+                devs.add(parseDevice(devArr.getJSONObject(i)))
             }
             RemoteSnapshot(
                 cursor = root.optLong("cursor", 0L),
@@ -163,6 +148,41 @@ class HttpCoordinatorTransport(
             val (code, text) = request("POST", "/v1/tasks/$taskId/cancel", payload.toString())
             if (code !in 200..299) error("HTTP $code: $text")
             JSONObject(text).optString("state", "cancelled")
+        }
+    }
+
+    override suspend fun login(username: String, password: String): Result<RemoteAuthSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("username", username.trim())
+                put("password", password)
+            }
+            val (code, text) = request("POST", "/v1/auth/login", payload.toString(), includeAuth = false)
+            if (code !in 200..299) {
+                val msg = runCatching { JSONObject(text).optString("message", "HTTP $code") }.getOrDefault("HTTP $code")
+                error(msg)
+            }
+            val obj = JSONObject(text)
+            RemoteAuthSession(
+                owner = obj.getString("owner"),
+                displayName = obj.optString("display_name", obj.getString("owner")),
+                username = obj.optString("username", obj.getString("owner")),
+                role = obj.optString("role", "admin"),
+                accessToken = obj.getString("access_token"),
+            )
+        }
+    }
+
+    override suspend fun fetchDevices(): Result<List<DeviceEntity>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", "/v1/devices", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val arr = JSONObject(text).optJSONArray("devices") ?: JSONArray()
+            val out = mutableListOf<DeviceEntity>()
+            for (i in 0 until arr.length()) {
+                out.add(parseDevice(arr.getJSONObject(i)))
+            }
+            out
         }
     }
 
@@ -221,6 +241,20 @@ class HttpCoordinatorTransport(
         }
     }
 
+    private fun parseDevice(d: JSONObject): DeviceEntity = DeviceEntity(
+        deviceId = d.getString("device_id"),
+        displayName = d.optString("display_name", d.getString("device_id")),
+        platform = d.optString("platform", "unknown"),
+        presenceStatus = d.optString("presence_status", "last_seen"),
+        mode = d.optString("mode", "wake_only"),
+        accessRevision = d.optLong("access_revision", 0L),
+        lastConfirmedCapability = d.optJSONArray("capabilities")?.toString() ?: "[]",
+        permissionOrigin = "Server sync",
+        remoteReady = d.optBoolean("remote_ready", false),
+        lastSeenAgoLabel = d.optString("presence_status", "last_seen"),
+        waitingReason = d.optString("waiting_reason", ""),
+    )
+
     private fun parseRemoteMessage(obj: JSONObject): RemoteMessage {
         val del = obj.optLong("deleted_utc", 0L)
         return RemoteMessage(
@@ -237,12 +271,14 @@ class HttpCoordinatorTransport(
         )
     }
 
-    private fun request(method: String, path: String, body: String?): Pair<Int, String> {
+    private fun request(method: String, path: String, body: String?, includeAuth: Boolean = true): Pair<Int, String> {
         val conn = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 8_000
             readTimeout = 45_000
-            setRequestProperty("Authorization", "Bearer $bearerToken")
+            if (includeAuth && bearerToken.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
             setRequestProperty("Content-Type", "application/json")
         }
         try {

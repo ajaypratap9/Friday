@@ -17,6 +17,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.performClick
+import com.ajay.friday.data.AdminSession
 import com.ajay.friday.data.DecisionCardEntity
 import com.ajay.friday.data.DeliveryStage
 import com.ajay.friday.data.FakeClock
@@ -325,8 +329,52 @@ class Phase7AcceptanceTest {
                 assertTrue(cursor.moveToFirst())
                 assertEquals("Preserved history", cursor.getString(0))
             }
+            FridayDatabase.MIGRATION_2_3.migrate(v1Db)
+            v1Db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_threads'").use { t ->
+                assertTrue(t.moveToFirst())
+            }
             v1Db.close()
         } finally {
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun museChatEmptyStateAndSidebarOptionsRenderCleanly() {
+        val (db, dbFile) = openTempRoom("muse-ui")
+        try {
+            val session = AdminSession(
+                owner = "ajay",
+                username = "ajay",
+                displayName = "Ajay Pratap Singh",
+                role = "admin",
+                accessToken = "unit-test-tok",
+                coordinatorUrl = "http://127.0.0.1:18080",
+                isLiveCoordinator = false,
+            )
+            composeRule.setContent {
+                FridayTheme {
+                    FridayAdminShell(db = db, session = session, onSignOut = {})
+                }
+            }
+            composeRule.onAllNodesWithText("FRIDAY").onFirst().assertIsDisplayed()
+            composeRule.onNodeWithText("Hii Sir").assertIsDisplayed()
+            composeRule.onNodeWithText("How can I help you?").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Attach file").assertIsDisplayed().assertHasClickAction()
+            composeRule.onNodeWithContentDescription("Send message to outbox").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen").assertIsDisplayed().assertHasClickAction()
+
+            composeRule.onNodeWithContentDescription("Open sidebar").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("New Chat").assertIsDisplayed()
+            composeRule.onNodeWithText("Tasks").assertIsDisplayed()
+            composeRule.onNodeWithText("Devices").assertIsDisplayed()
+            composeRule.onNodeWithText("Memory").assertIsDisplayed()
+            composeRule.onNodeWithText("Settings").assertIsDisplayed()
+            composeRule.onNodeWithText("Recent Chats").assertIsDisplayed()
+            composeRule.onNodeWithText("Ajay Pratap Singh").assertIsDisplayed()
+        } finally {
+            db.close()
             dbFile.delete()
         }
     }

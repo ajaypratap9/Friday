@@ -6,8 +6,12 @@ import android.content.Context
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -15,14 +19,17 @@ import com.ajay.friday.data.DeliveryStage
 import com.ajay.friday.data.FridayDatabase
 import com.ajay.friday.data.NotificationHelper
 import com.ajay.friday.data.OutboxRepository
+import com.ajay.friday.data.SessionStore
 import com.ajay.friday.data.SystemClock
 import com.ajay.friday.sync.EventSync
 import com.ajay.friday.sync.HttpCoordinatorTransport
 import kotlinx.coroutines.test.runTest
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +37,20 @@ import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class DeviceVerificationTest {
+    companion object {
+        @BeforeClass
+        @JvmStatic
+        fun resetSessionBeforeSuite() {
+            SessionStore.clear(ApplicationProvider.getApplicationContext())
+        }
+
+        @AfterClass
+        @JvmStatic
+        fun clearTestSessionAfterSuite() {
+            SessionStore.clear(ApplicationProvider.getApplicationContext())
+        }
+    }
+
     @get:Rule
     val composeRule = createAndroidComposeRule<MainActivity>()
 
@@ -81,7 +102,6 @@ class DeviceVerificationTest {
                 assertEquals(1, first.acceptedCount)
                 assertEquals(0, first.pendingRemaining)
 
-                // Retry flush must be idempotent (0 pending remaining).
                 val second = outbox2.flushPending(transport)
                 assertEquals(0, second.acceptedCount)
 
@@ -122,13 +142,31 @@ class DeviceVerificationTest {
     }
 
     @Test
-    fun realDeviceComposeUiLaunchesAndControlsAreReachable() {
-        composeRule.onNodeWithText("FRIDAY • Personal Companion").assertIsDisplayed()
+    fun realDeviceAdminLoginUiSidebarAndEmptyChatFlow() {
+        composeRule.onNodeWithText("Admin Account").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Admin username").performTextInput("ajay")
+        composeRule.onNodeWithContentDescription("Admin password").performTextInput("adb-verify-tok")
+        composeRule.onNodeWithContentDescription("Sign In").performClick()
+
+        composeRule.waitUntil(timeoutMillis = 10_000) {
+            composeRule.onAllNodesWithText("Hii Sir").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onAllNodesWithText("FRIDAY").onFirst().assertIsDisplayed()
+        composeRule.onNodeWithText("Hii Sir").assertIsDisplayed()
+        composeRule.onNodeWithText("How can I help you?").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Attach file").assertIsDisplayed().assertHasClickAction()
+        composeRule.onNodeWithContentDescription("Send message to outbox").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen")
             .assertIsDisplayed()
             .assertHasClickAction()
-        composeRule.onNodeWithContentDescription("Send message to outbox")
-            .assertIsDisplayed()
-            .assertHasClickAction()
+
+        composeRule.onNodeWithContentDescription("Open sidebar").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("New Chat").assertIsDisplayed()
+        composeRule.onNodeWithText("Tasks").assertIsDisplayed()
+        composeRule.onNodeWithText("Devices").assertIsDisplayed()
+        composeRule.onNodeWithText("Memory").assertIsDisplayed()
+        composeRule.onNodeWithText("Settings").assertIsDisplayed()
+        composeRule.onNodeWithText("Recent Chats").assertIsDisplayed()
     }
 }

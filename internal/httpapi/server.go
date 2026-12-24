@@ -89,6 +89,15 @@ func ValidateListenAddress(addr string, allowNonLoopback bool, tlsCert, tlsKey s
 	return nil
 }
 
+// AdminLoginConfig configures pre-provisioned admin credentials (no public signup).
+type AdminLoginConfig struct {
+	Owner       string
+	DisplayName string
+	Username    string
+	Password    string
+	AccessToken string
+}
+
 // Server wraps fridayd's HTTP routes, storage health, and graceful shutdown state.
 type Server struct {
 	store        *store.Store
@@ -98,6 +107,7 @@ type Server struct {
 	devices      *devices.Service
 	router       *models.Router
 	auth         Authenticator
+	adminLogin   *AdminLoginConfig
 	logger       *slog.Logger
 	shuttingDown atomic.Bool
 	mux          *http.ServeMux
@@ -106,6 +116,11 @@ type Server struct {
 // SetModelRouter attaches a policy-checked AI role router to the HTTP server.
 func (s *Server) SetModelRouter(r *models.Router) {
 	s.router = r
+}
+
+// SetAdminLoginConfig registers server-side admin credentials for pre-created account login.
+func (s *Server) SetAdminLoginConfig(cfg AdminLoginConfig) {
+	s.adminLogin = &cfg
 }
 
 // NewServer constructs a configured HTTP handler for fridayd.
@@ -163,7 +178,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 
-	// Pairing claim and session refresh authenticate via single-use challenge proof / refresh secret.
+	// Pairing claim, admin pre-provisioned login, and session refresh authenticate explicitly.
+	s.mux.HandleFunc("POST /v1/auth/login", s.handleAdminLogin)
 	s.mux.HandleFunc("POST /v1/pairings/{id}/claim", s.handleClaimPairing)
 	s.mux.HandleFunc("POST /v1/sessions/refresh", s.handleRefreshSession)
 
@@ -240,6 +256,45 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request, owner
 	writeJSON(w, http.StatusOK, map[string]any{
 		"owner":   owner,
 		"storage": m,
+	})
+}
+
+func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		writeErr(w, http.StatusServiceUnavailable, "SHUTTING_DOWN", "service is shutting down")
+		return
+	}
+	if s.adminLogin == nil || s.adminLogin.Username == "" || s.adminLogin.AccessToken == "" {
+		writeErr(w, http.StatusUnauthorized, "LOGIN_DISABLED", "admin login not configured on server")
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !decodeBoundedJSON(w, r, &body) {
+		return
+	}
+	user := strings.TrimSpace(body.Username)
+	pass := body.Password
+	userMatch := subtle.ConstantTimeCompare([]byte(strings.ToLower(user)), []byte(strings.ToLower(s.adminLogin.Username))) == 1 ||
+		subtle.ConstantTimeCompare([]byte(strings.ToLower(user)), []byte(strings.ToLower(s.adminLogin.Owner))) == 1
+	passMatch := (s.adminLogin.Password != "" && subtle.ConstantTimeCompare([]byte(pass), []byte(s.adminLogin.Password)) == 1) ||
+		subtle.ConstantTimeCompare([]byte(pass), []byte(s.adminLogin.AccessToken)) == 1
+	if !userMatch || !passMatch {
+		writeErr(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid admin username or password")
+		return
+	}
+	display := s.adminLogin.DisplayName
+	if display == "" {
+		display = s.adminLogin.Owner
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"owner":        s.adminLogin.Owner,
+		"display_name": display,
+		"username":     s.adminLogin.Username,
+		"role":         "admin",
+		"access_token": s.adminLogin.AccessToken,
 	})
 }
 

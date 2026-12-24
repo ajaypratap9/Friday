@@ -1,71 +1,75 @@
 package com.ajay.friday.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.ajay.friday.R
 import com.ajay.friday.data.DeliveryStage
 import com.ajay.friday.data.MessageEntity
-import com.ajay.friday.data.OutboxMessageEntity
 import com.ajay.friday.theme.AmberBg
 import com.ajay.friday.theme.AmberPending
-import com.ajay.friday.theme.EmeraldGreen
-import com.ajay.friday.theme.EmeraldSoft
 import com.ajay.friday.theme.HairlineBorder
 import com.ajay.friday.theme.InkBlack
 import com.ajay.friday.theme.InkMuted
@@ -74,309 +78,348 @@ import com.ajay.friday.theme.MarvelRed
 import com.ajay.friday.theme.MarvelSoftRed
 import com.ajay.friday.theme.PureWhite
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     threadId: String,
-    activeDevice: String,
-    availableDevices: List<String>,
     messages: List<MessageEntity>,
-    outbox: List<OutboxMessageEntity>,
-    conflictBanner: String,
-    simulatedMode: Boolean,
-    aiAssistEnabled: Boolean,
-    onToggleAiAssist: (Boolean) -> Unit,
-    onSelectDevice: (String) -> Unit,
-    onSendDraft: (String, Boolean) -> Unit,
-    onOpenThreadOnLinux: () -> Unit,
+    pendingOutboxCount: Int,
+    attachmentName: String?,
+    isReplying: Boolean,
+    statusNotice: String,
+    onDismissNotice: () -> Unit,
+    onPickFile: () -> Unit,
+    onClearAttachment: () -> Unit,
+    onSendMessage: (String) -> Unit,
 ) {
-    var draft by remember { mutableStateOf("") }
-    var transcriptEnabled by remember { mutableStateOf(false) }
+    var draft by remember(threadId) { mutableStateOf("") }
+    val listState = rememberLazyListState()
 
-    Column(
+    LaunchedEffect(messages.size, isReplying) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.size - 1)
+        }
+    }
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .navigationBarsPadding(),
     ) {
-        // Compact continuity & mode card
-        Surface(
-            color = PureWhite,
-            shape = MaterialTheme.shapes.medium,
-            border = BorderStroke(1.dp, HairlineBorder),
-            shadowElevation = 1.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text(
-                            text = "Continuity Thread • $threadId",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = InkBlack,
-                        )
-                        Text(
-                            text = "Executor: $activeDevice",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = InkMuted,
-                        )
-                    }
-                    val badgeBg by animateColorAsState(
-                        if (simulatedMode) AmberBg else EmeraldSoft,
-                        tween(250),
-                        label = "modeBg",
-                    )
-                    val badgeFg by animateColorAsState(
-                        if (simulatedMode) AmberPending else EmeraldGreen,
-                        tween(250),
-                        label = "modeFg",
-                    )
-                    Surface(color = badgeBg, shape = RoundedCornerShape(999.dp)) {
-                        Text(
-                            text = if (simulatedMode) "SIMULATED" else "LIVE COORDINATOR",
-                            color = badgeFg,
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                }
+        // Cap composer growth cleanly at <= half the available screen height
+        val maxComposerHeight = (maxHeight * 0.48f).coerceAtLeast(120.dp)
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Subtle status pill only when queued offline or status error exists
+            AnimatedVisibility(visible = pendingOutboxCount > 0 || statusNotice.isNotBlank()) {
+                Surface(
+                    color = if (pendingOutboxCount > 0) AmberBg else MarvelSoftRed,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
                 ) {
-                    availableDevices.forEach { dev ->
-                        val selected = dev == activeDevice
-                        FilterChip(
-                            selected = selected,
-                            onClick = { onSelectDevice(dev) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MarvelSoftRed,
-                                selectedLabelColor = MarvelDarkRed,
-                            ),
-                            label = { Text(dev) },
-                        )
-                    }
-                    FilterChip(
-                        selected = aiAssistEnabled,
-                        onClick = { onToggleAiAssist(!aiAssistEnabled) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MarvelRed,
-                            selectedLabelColor = PureWhite,
-                            selectedLeadingIconColor = PureWhite,
-                        ),
-                        label = { Text(if (aiAssistEnabled) "AI Reply: ON" else "AI Reply: OFF") },
-                    )
-                    OutlinedButton(
-                        onClick = onOpenThreadOnLinux,
-                        border = BorderStroke(1.dp, MarvelRed),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MarvelRed),
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Icon(Icons.Rounded.Computer, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Resume Linux")
-                    }
-                }
-            }
-        }
-
-        AnimatedVisibility(
-            visible = conflictBanner.isNotBlank(),
-            enter = fadeIn(tween(220)) + slideInVertically { -it / 2 },
-            exit = fadeOut(tween(180)),
-        ) {
-            Surface(
-                color = AmberBg,
-                shape = MaterialTheme.shapes.small,
-                border = BorderStroke(1.dp, AmberPending.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Rounded.Sync, contentDescription = null, tint = AmberPending, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = conflictBanner,
-                        color = AmberPending,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
-        }
-
-        // Message stream
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            items(
-                outbox.filter {
-                    it.stage == DeliveryStage.QUEUED_LOCAL.name || it.stage == DeliveryStage.LOCAL_DRAFT.name
-                },
-                key = { "outbox-${it.clientId}" },
-            ) { item ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MarvelSoftRed),
-                        border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.35f)),
-                        shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
-                        modifier = Modifier
-                            .widthIn(max = 310.dp)
-                            .animateContentSize(),
-                    ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "[QUEUED] ${DeliveryStage.QUEUED_LOCAL.label} • ${item.targetDevice}",
-                                color = MarvelDarkRed,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                            Text(text = item.body, style = MaterialTheme.typography.bodyLarge, color = InkBlack)
-                        }
-                    }
-                }
-            }
-
-            items(messages, key = { it.messageId }) { msg ->
-                val isFriday = msg.senderDevice.startsWith("friday-ai") || msg.senderDevice.startsWith("gemini") || msg.senderDevice.startsWith("groq")
-                val stage = runCatching { DeliveryStage.valueOf(msg.deliveryStage) }
-                    .getOrDefault(DeliveryStage.SERVER_ACCEPTED)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (isFriday) Arrangement.Start else Arrangement.End,
-                ) {
-                    if (isFriday) {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = PureWhite),
-                            border = BorderStroke(1.dp, HairlineBorder),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                            shape = RoundedCornerShape(18.dp, 18.dp, 18.dp, 4.dp),
-                            modifier = Modifier
-                                .widthIn(max = 320.dp)
-                                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
-                        ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(22.dp)
-                                            .clip(CircleShape)
-                                            .background(MarvelRed),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text("F", color = PureWhite, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = "FRIDAY • ${msg.senderDevice}",
-                                        color = MarvelRed,
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                }
-                                Text(text = msg.body, style = MaterialTheme.typography.bodyLarge, color = InkBlack)
+                        Text(
+                            text = if (pendingOutboxCount > 0) "$pendingOutboxCount message waiting to sync" else statusNotice,
+                            color = if (pendingOutboxCount > 0) AmberPending else MarvelDarkRed,
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (statusNotice.isNotBlank()) {
+                            IconButton(onClick = onDismissNotice, modifier = Modifier.size(24.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss notice", tint = MarvelDarkRed, modifier = Modifier.size(16.dp))
                             }
                         }
-                    } else {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MarvelRed),
-                            shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    }
+                }
+            }
+
+            // Center empty state OR message stream
+            if (messages.isEmpty() && !isReplying) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.friday_profile),
+                            contentDescription = "FRIDAY profile picture",
+                            contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .widthIn(max = 310.dp)
-                                .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
+                                .size(96.dp)
+                                .clip(CircleShape)
+                                .border(2.dp, MarvelRed, CircleShape),
+                        )
+                        Spacer(Modifier.height(18.dp))
+                        Text(
+                            text = "Hii Sir",
+                            color = InkBlack,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "How can I help you?",
+                            color = InkMuted,
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item { Spacer(Modifier.height(4.dp)) }
+                    items(messages, key = { it.messageId }) { msg ->
+                        val isAi = msg.senderDevice.startsWith("friday-ai")
+                        AnimatedVisibility(
+                            visible = true,
+                            enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 6 },
                         ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(text = msg.body, style = MaterialTheme.typography.bodyLarge, color = PureWhite)
+                            ChatBubbleRow(msg = msg, isAi = isAi)
+                        }
+                    }
+                    if (isReplying) {
+                        item {
+                            ThinkingRow()
+                        }
+                    }
+                    item { Spacer(Modifier.height(4.dp)) }
+                }
+            }
+
+            // Muse AI style expanding bottom composer
+            Surface(
+                color = PureWhite,
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, HairlineBorder),
+                shadowElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                    if (!attachmentName.isNullOrBlank()) {
+                        Surface(
+                            color = MarvelSoftRed,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 Text(
-                                    text = "${stage.label} • seq #${msg.seq}",
-                                    color = PureWhite.copy(alpha = 0.85f),
+                                    text = attachmentName,
+                                    color = MarvelDarkRed,
                                     style = MaterialTheme.typography.labelMedium,
                                 )
+                                IconButton(
+                                    onClick = onClearAttachment,
+                                    modifier = Modifier.size(18.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remove attachment", tint = MarvelDarkRed, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        IconButton(
+                            onClick = onPickFile,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .semantics { contentDescription = "Attach file" },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AttachFile,
+                                contentDescription = null,
+                                tint = InkMuted,
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 42.dp, max = maxComposerHeight)
+                                .verticalScroll(rememberScrollState())
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (draft.isEmpty()) {
+                                Text(
+                                    text = "Message FRIDAY...",
+                                    color = InkMuted,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                            }
+                            BasicTextField(
+                                value = draft,
+                                onValueChange = { draft = it },
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = InkBlack),
+                                cursorBrush = SolidColor(MarvelRed),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { contentDescription = "Chat message input" },
+                            )
+                        }
+
+                        val canSend = draft.isNotBlank() || !attachmentName.isNullOrBlank()
+                        Surface(
+                            color = if (canSend && !isReplying) MarvelRed else HairlineBorder,
+                            shape = CircleShape,
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    if (canSend && !isReplying) {
+                                        onSendMessage(draft.trim())
+                                        draft = ""
+                                    }
+                                },
+                                enabled = canSend && !isReplying,
+                                modifier = Modifier.semantics { contentDescription = "Send message to outbox" },
+                            ) {
+                                if (isReplying) {
+                                    CircularProgressIndicator(
+                                        color = MarvelRed,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowUpward,
+                                        contentDescription = null,
+                                        tint = if (canSend) PureWhite else InkMuted,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
 
-        // Composer card
-        Surface(
-            color = PureWhite,
-            shape = MaterialTheme.shapes.large,
-            border = BorderStroke(1.dp, HairlineBorder),
-            shadowElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier.padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+@Composable
+private fun ChatBubbleRow(msg: MessageEntity, isAi: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isAi) Arrangement.Start else Arrangement.End,
+        verticalAlignment = Alignment.Top,
+    ) {
+        if (isAi) {
+            Image(
+                painter = painterResource(id = R.drawable.friday_profile),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .border(1.dp, MarvelRed.copy(alpha = 0.6f), CircleShape),
+            )
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                color = PureWhite,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, HairlineBorder),
+                modifier = Modifier.widthIn(max = 320.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        modifier = Modifier
-                            .weight(1f)
-                            .semantics { contentDescription = "Chat message input" },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MarvelRed,
-                            unfocusedBorderColor = HairlineBorder,
-                            cursorColor = MarvelRed,
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        placeholder = { Text("Ajay, command ya sawal likho...") },
-                        maxLines = 3,
-                    )
-                    Button(
-                        onClick = {
-                            if (draft.isNotBlank()) {
-                                onSendDraft(draft, transcriptEnabled)
-                                draft = ""
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .semantics { contentDescription = "Send message to outbox" },
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Send")
+                    Text(text = msg.body, style = MaterialTheme.typography.bodyLarge, color = InkBlack)
+                    val modelTag = msg.senderDevice.removePrefix("friday-ai").trim(' ', '(', ')')
+                    if (modelTag.isNotBlank()) {
+                        Text(text = modelTag, style = MaterialTheme.typography.labelMedium, color = InkMuted)
                     }
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = transcriptEnabled,
-                        onClick = { transcriptEnabled = !transcriptEnabled },
-                        label = { Text(if (transcriptEnabled) "Transcript: ON" else "Transcript: OFF") },
-                    )
+            }
+        } else {
+            Surface(
+                color = MarvelRed,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.widthIn(max = 300.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (!msg.artifactId.isNullOrBlank()) {
+                        Surface(
+                            color = PureWhite.copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                text = msg.artifactId,
+                                color = PureWhite,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    if (msg.body.isNotBlank()) {
+                        Text(text = msg.body, style = MaterialTheme.typography.bodyLarge, color = PureWhite)
+                    }
+                    if (msg.deliveryStage == DeliveryStage.QUEUED_LOCAL.name) {
+                        Text(
+                            text = "Queued",
+                            color = PureWhite.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ThinkingRow() {
+    val alpha by rememberInfiniteTransition(label = "think").animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+        label = "thinkAlpha",
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.friday_profile),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(28.dp)
+                .alpha(alpha)
+                .clip(CircleShape)
+                .border(1.dp, MarvelRed, CircleShape),
+        )
+        Text("FRIDAY is thinking...", color = InkMuted, style = MaterialTheme.typography.bodyMedium)
     }
 }

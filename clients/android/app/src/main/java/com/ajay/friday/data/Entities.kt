@@ -90,6 +90,15 @@ data class DecisionCardEntity(
     val statusExplanation: String = "",
 )
 
+@Entity(tableName = "chat_threads")
+data class ChatThreadEntity(
+    @PrimaryKey val threadId: String,
+    val title: String,
+    val lastPreview: String = "",
+    val createdUtc: Long,
+    val updatedUtc: Long,
+)
+
 @Entity(tableName = "sync_cursor")
 data class SyncCursorEntity(
     @PrimaryKey val id: Int = 1,

@@ -129,6 +129,27 @@ class MockCoordinatorTransport(
         return Result.success("cancelled")
     }
 
+    override suspend fun login(username: String, password: String): Result<RemoteAuthSession> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        if (username.isBlank() || password.isBlank()) {
+            return Result.failure(IllegalArgumentException("Username and password required"))
+        }
+        return Result.success(
+            RemoteAuthSession(
+                owner = username.trim(),
+                displayName = "Ajay Pratap Singh",
+                username = username.trim(),
+                role = "admin",
+                accessToken = "mock-session-token",
+            )
+        )
+    }
+
+    override suspend fun fetchDevices(): Result<List<DeviceEntity>> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        return Result.success(sampleDevices.toList())
+    }
+
     override suspend fun fetchModelRoles(): Result<List<RemoteModelRole>> {
         if (!online) return Result.failure(IllegalStateException("Network offline"))
         return Result.success(

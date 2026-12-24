@@ -76,6 +76,13 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 	}
 
 	bodyBytes, err := json.Marshal(map[string]any{
+		"systemInstruction": map[string]any{
+			"parts": []map[string]string{
+				{
+					"text": "You are FRIDAY, Ajay Pratap Singh's personal AI assistant. Reply concisely, clearly, and naturally in Hinglish or English matching the user. Never fabricate tool executions or reveal server secrets.",
+				},
+			},
+		},
 		"contents": []map[string]any{
 			{
 				"role": "user",

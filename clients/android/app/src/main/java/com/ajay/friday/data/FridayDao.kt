@@ -88,6 +88,18 @@ interface DecisionDao {
 }
 
 @Dao
+interface ThreadDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(thread: ChatThreadEntity)
+
+    @Query("SELECT * FROM chat_threads ORDER BY updatedUtc DESC")
+    fun observeThreads(): Flow<List<ChatThreadEntity>>
+
+    @Query("SELECT * FROM chat_threads ORDER BY updatedUtc DESC")
+    suspend fun listThreadsOnce(): List<ChatThreadEntity>
+}
+
+@Dao
 interface SyncCursorDao {
     @Query("SELECT * FROM sync_cursor WHERE id = 1 LIMIT 1")
     suspend fun get(): SyncCursorEntity?
