@@ -71,13 +71,17 @@ class FridayPanelWindow(Gtk.ApplicationWindow):
         btn_sim.connect("clicked", self.on_fixtures)
         buttons.append(btn_sim)
 
-        btn_stop = Gtk.Button(label="Stop / Close")
+        btn_stop = Gtk.Button(label="STOP FRIDAY (Emergency)")
         btn_stop.add_css_class("destructive-action")
-        btn_stop.connect("clicked", lambda _b: self.close())
+        btn_stop.connect("clicked", self.on_stop_friday)
         buttons.append(btn_stop)
 
         hw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         root.append(hw_row)
+
+        btn_wake = Gtk.Button(label="Wake & Shortcut Status")
+        btn_wake.connect("clicked", self.on_wake_status)
+        hw_row.append(btn_wake)
 
         btn_mic = Gtk.Button(label="Explicit Mic Probe (Visible Indicator)")
         btn_mic.connect("clicked", self.on_explicit_mic)
@@ -143,6 +147,20 @@ class FridayPanelWindow(Gtk.ApplicationWindow):
             self.set_output("Status: Fixture load failed", raw)
             return
         self.set_output("Status: [SIMULATED] Fake devices & browser fixture", raw)
+
+    def on_stop_friday(self, _btn: Gtk.Button) -> None:
+        ok, raw = run_cli(["stop", "--json"])
+        self.set_output(
+            "Status: STOPPED locally (independent of network/models)" if ok else "Status: Stop error",
+            raw,
+        )
+
+    def on_wake_status(self, _btn: Gtk.Button) -> None:
+        ok, raw = run_cli(["wake-status", "--json"])
+        self.set_output(
+            "Status: Phase 5 wake & shortcut status" if ok else "Status: Wake status error",
+            raw,
+        )
 
     def on_explicit_mic(self, _btn: Gtk.Button) -> None:
         ok, raw = run_cli(["probe-mic", "--confirm-visible-indicator"])

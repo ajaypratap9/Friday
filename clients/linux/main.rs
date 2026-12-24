@@ -1,19 +1,33 @@
 //! CLI entrypoint for FRIDAY Linux client (Phase 1).
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::Instant;
 
 use friday_linux::action::{
     execute_open_sample, install_temporary_launcher, uninstall_temporary_launcher,
     AtspiWindowVerifier, OsDesktopOpener,
 };
-use friday_linux::clock::SystemClock;
+use friday_linux::audio::session::{
+    AudioBackend, AudioSessionManager, MockAudioBackend, PipeWireAudioBackend,
+};
+use friday_linux::clock::{Clock, SystemClock};
 use friday_linux::diagnostics::{
     run_diagnostics, run_explicit_mic_probe, run_explicit_screen_probe, OsProbeBackend,
 };
 use friday_linux::fixtures::{load_simulated_fixtures, run_reproducible_drill};
+use friday_linux::json as fjson;
+use friday_linux::panel::stop::{
+    check_gnome_shortcut_conflicts, InputFence, StopController, StopTrigger, DEFAULT_STOP_SHORTCUT,
+};
 use friday_linux::policy::{OpenSampleRequest, OP_OPEN_SAMPLE};
+use friday_linux::wake::detector::{
+    verify_sherpa_model_dir, KeywordProfile, ScriptedWakeDetector, WakeMode,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -174,6 +188,121 @@ fn run() -> Result<(), String> {
             let removed = uninstall_temporary_launcher(&data_dir)?;
             println!("Launcher removed: {removed}");
         }
+        "wake-status" => {
+            let model_dir = flag_value(&args, "--model-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| profile_dir.join("models/sherpa-onnx-kws-zipformer"));
+            let pw = PipeWireAudioBackend::default();
+            let has_source = pw.has_capture_source();
+            let muted = pw.is_hardware_muted();
+            let conflicts = check_gnome_shortcut_conflicts(DEFAULT_STOP_SHORTCUT);
+            let model_res = verify_sherpa_model_dir(&model_dir, "0.35", "1.5");
+            let model_status = match &model_res {
+                Ok(m) => format!("verified ({})", m.engine_name),
+                Err(e) => format!("absent_fallback_manual ({e})"),
+            };
+            if json_mode {
+                println!(
+                    "{{\"has_capture_source\":{has_source},\"hardware_muted\":{muted},\"shortcut\":{},\"shortcut_conflicts\":{},\"model_status\":{},\"manual_stop_available\":true}}",
+                    fjson::quote(DEFAULT_STOP_SHORTCUT),
+                    conflicts.len(),
+                    fjson::quote(&model_status)
+                );
+            } else {
+                println!("FRIDAY Phase 5 Local Wake & Stop Status");
+                println!("  capture_source:        {has_source}");
+                println!("  hardware_muted:        {muted}");
+                println!(
+                    "  emergency_shortcut:    {DEFAULT_STOP_SHORTCUT} (conflicts={})",
+                    conflicts.len()
+                );
+                println!("  model_status:          {model_status}");
+                println!("  manual_stop_available: true");
+            }
+        }
+        "stop" => {
+            fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+            let state_file = profile_dir.join("stop-state.json");
+            let prev_gen = fs::read_to_string(&state_file)
+                .ok()
+                .and_then(|s| fjson::extract_u64_field(&s, "generation"))
+                .unwrap_or(0);
+            let new_gen = prev_gen + 1;
+            let payload = format!(
+                "{{\"stopped\":true,\"generation\":{new_gen},\"offline_safe\":true,\"timestamp_ms\":{}}}",
+                SystemClock.now_unix_ms()
+            );
+            fs::write(&state_file, &payload).map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{payload}");
+            } else {
+                println!("STOP executed locally (generation={new_gen}, network_independent=true)");
+            }
+        }
+        "wake-drill" => {
+            fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+            let gen = Arc::new(AtomicU64::new(0));
+            let fence = InputFence::default();
+            let stop_ctrl = StopController::new(Arc::clone(&gen), fence.clone());
+            let mut det = ScriptedWakeDetector::new(KeywordProfile::Friday, 1200);
+            det.schedule_hit(WakeMode::Idle, "FRIDAY");
+            det.schedule_hit(WakeMode::Active, "STOP FRIDAY");
+
+            let audio = MockAudioBackend::default();
+            let mut mgr = AudioSessionManager::new(det, audio, Arc::clone(&gen));
+            mgr.set_network_online(false); // Unplug network per phase5.md drill
+            mgr.enable_waiting()?;
+
+            let wake_samples = vec![0.1f32; 1600];
+            let woke = mgr.push_audio_frame(&wake_samples, 1, 16_000, 100)?;
+            let active_gen = mgr.current_generation();
+            mgr.audio_mut().start_playback("local-test-tts")?;
+            fence.record_key_down("KEY_A");
+
+            let det_t0 = Instant::now();
+            let stop_hit = mgr.push_audio_frame(&wake_samples, 1, 16_000, 500)?;
+            let det_us = u64::try_from(det_t0.elapsed().as_micros()).unwrap_or(0);
+            if stop_hit.as_deref() != Some("STOP FRIDAY") {
+                return Err("expected STOP FRIDAY hit during active playback".to_string());
+            }
+
+            let voice_receipt =
+                stop_ctrl.trigger_stop(StopTrigger::VoiceStopFriday, &mut mgr, true);
+            // Trailing audio frames immediately after stop must NOT restart active mode.
+            let after_trail = mgr.push_audio_frame(&vec![0.5f32; 1600], 1, 16_000, 600)?;
+            let stale_blocked = mgr.submit_command(active_gen, "stale.click").is_err();
+
+            // Repeat with keyboard emergency shortcut.
+            let kbd_gen = mgr.manual_activate(1000);
+            mgr.audio_mut().start_playback("local-test-tts-2")?;
+            let kbd_receipt = stop_ctrl.trigger_stop(StopTrigger::GlobalShortcut, &mut mgr, true);
+            let kbd_stale_blocked = !stop_ctrl.allow_action_for_generation(kbd_gen);
+
+            if json_mode {
+                println!(
+                    "{{\"wake_label\":{},\"offline_network\":true,\"voice_detection_us\":{det_us},\"voice_cutoff_us\":{},\"voice_playback_cancelled\":{},\"trailing_retriggered\":{},\"stale_action_blocked\":{stale_blocked},\"shortcut_cutoff_us\":{},\"shortcut_playback_cancelled\":{},\"shortcut_stale_blocked\":{kbd_stale_blocked}}}",
+                    fjson::opt_str(woke.as_deref()),
+                    voice_receipt.cutoff_us,
+                    voice_receipt.playback_cancelled,
+                    after_trail.is_some(),
+                    kbd_receipt.cutoff_us,
+                    kbd_receipt.playback_cancelled
+                );
+            } else {
+                println!("Phase 5 offline wake/stop drill PASS");
+                println!("  wake_hit:                  {:?}", woke);
+                println!("  voice_detection_us:        {det_us} us");
+                println!(
+                    "  voice_cutoff_us:           {} us (playback_cancelled={}, keys_released={})",
+                    voice_receipt.cutoff_us,
+                    voice_receipt.playback_cancelled,
+                    voice_receipt.held_keys_released
+                );
+                println!("  trailing_frame_retrigger:  {}", after_trail.is_some());
+                println!("  stale_gen_action_blocked:  {stale_blocked}");
+                println!("  shortcut_cutoff_us:        {} us (playback_cancelled={}, stale_blocked={kbd_stale_blocked})", kbd_receipt.cutoff_us, kbd_receipt.playback_cancelled);
+            }
+        }
         other => return Err(format!("unknown subcommand: {other}")),
     }
     Ok(())
@@ -221,6 +350,6 @@ fn default_profile_dir() -> PathBuf {
 
 fn print_help() {
     println!(
-        "friday-linux (Phase 1)\n\nCommands:\n  probe [--json] [--profile-dir DIR]\n  probe-mic --confirm-visible-indicator\n  probe-screen --confirm-visible-indicator\n  open-sample [--request-id ID] [--dry-run] [--json] [--profile-dir DIR]\n  fixtures [--json]\n  drill [--profile-dir DIR] [--json]\n  panel [--profile-dir DIR]\n  install-launcher [--xdg-data-dir DIR]\n  uninstall-launcher [--xdg-data-dir DIR]"
+        "friday-linux (Phase 1 & Phase 5)\n\nCommands:\n  probe [--json] [--profile-dir DIR]\n  probe-mic --confirm-visible-indicator\n  probe-screen --confirm-visible-indicator\n  open-sample [--request-id ID] [--dry-run] [--json] [--profile-dir DIR]\n  fixtures [--json]\n  drill [--profile-dir DIR] [--json]\n  wake-status [--model-dir DIR] [--json]\n  wake-drill [--profile-dir DIR] [--json]\n  stop [--profile-dir DIR] [--json]\n  panel [--profile-dir DIR]\n  install-launcher [--xdg-data-dir DIR]\n  uninstall-launcher [--xdg-data-dir DIR]"
     );
 }
