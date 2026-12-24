@@ -539,6 +539,65 @@ func TestHTTPPhase9ArtifactsAndBrowserTakeover(t *testing.T) {
 	stopRec := httptest.NewRecorder()
 	srv.ServeHTTP(stopRec, authedReq("POST", "/v1/tasks/"+created.TaskID+"/takeover/stop", nil))
 	if stopRec.Code != http.StatusOK || !strings.Contains(stopRec.Body.String(), `"state":"stopped"`) {
-		t.Fatalf("expected stopped takeover, got %d (%s)", stopRec.Code, stopRec.Body.String())
+		t.Fatalf("expected stopped takeover, got %d %s", stopRec.Code, stopRec.Body.String())
+	}
+}
+
+func TestHTTPPhase10LiveAudioVideoAndInterruption(t *testing.T) {
+	srv, _, _ := setupHTTPTest(t)
+
+	// Start consented live call with denied camera -> audio active, camera off, store_disabled=true (P10-02).
+	startRec := httptest.NewRecorder()
+	srv.ServeHTTP(startRec, authedReq("POST", "/v1/live/sessions", []byte(`{"user_initiated":true,"sensitivity":"PUBLIC_TEST","provider_grant":true,"mic_permitted":true,"camera_requested":true,"requested_camera_mode":"dual","camera_permitted":false}`)))
+	if startRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on start live session, got %d (%s)", startRec.Code, startRec.Body.String())
+	}
+	var sess struct {
+		SessionID          string `json:"session_id"`
+		StoreDisabled      bool   `json:"store_disabled"`
+		MicActive          bool   `json:"mic_active"`
+		CameraActive       bool   `json:"camera_active"`
+		TurnGeneration     int64  `json:"turn_generation"`
+		CameraDeniedNotice string `json:"camera_denied_notice"`
+	}
+	_ = json.Unmarshal(startRec.Body.Bytes(), &sess)
+	if !sess.StoreDisabled || !sess.MicActive || sess.CameraActive || sess.CameraDeniedNotice == "" {
+		t.Fatalf("unexpected live start state: %+v", sess)
+	}
+
+	// Turn 1 against Presentation.
+	t1Rec := httptest.NewRecorder()
+	srv.ServeHTTP(t1Rec, authedReq("POST", "/v1/live/sessions/"+sess.SessionID+"/turn", []byte(`{"turn_generation":1,"transcript":"Ajay check Presentation status"}`)))
+	if t1Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on live turn 1, got %d (%s)", t1Rec.Code, t1Rec.Body.String())
+	}
+
+	// P10-01 Interrupt and pivot to BeUnwrapd -> stale generation 1 returns 409 Conflict.
+	intRec := httptest.NewRecorder()
+	srv.ServeHTTP(intRec, authedReq("POST", "/v1/live/sessions/"+sess.SessionID+"/interrupt", []byte(`{"reason":"barge_in","target":"BeUnwrapd"}`)))
+	if intRec.Code != http.StatusOK || !strings.Contains(intRec.Body.String(), `"turn_generation":2`) {
+		t.Fatalf("expected interrupt pivot gen 2, got %d (%s)", intRec.Code, intRec.Body.String())
+	}
+	staleTurn := httptest.NewRecorder()
+	srv.ServeHTTP(staleTurn, authedReq("POST", "/v1/live/sessions/"+sess.SessionID+"/turn", []byte(`{"turn_generation":1,"transcript":"stale chunk"}`)))
+	if staleTurn.Code != http.StatusConflict {
+		t.Fatalf("expected 409 STALE_TURN_GENERATION for gen 1, got %d (%s)", staleTurn.Code, staleTurn.Body.String())
+	}
+
+	// P10-04 Drop -> End -> Late Reconnect refuses restart (409).
+	dropRec := httptest.NewRecorder()
+	srv.ServeHTTP(dropRec, authedReq("POST", "/v1/live/sessions/"+sess.SessionID+"/drop", nil))
+	if dropRec.Code != http.StatusOK || !strings.Contains(dropRec.Body.String(), `"state":"reconnecting"`) {
+		t.Fatalf("expected reconnecting state, got %d (%s)", dropRec.Code, dropRec.Body.String())
+	}
+	endRec := httptest.NewRecorder()
+	srv.ServeHTTP(endRec, authedReq("POST", "/v1/live/sessions/"+sess.SessionID+"/end", nil))
+	if endRec.Code != http.StatusOK || !strings.Contains(endRec.Body.String(), `"mic_active":false`) {
+		t.Fatalf("expected closed call with mic_active=false, got %d (%s)", endRec.Code, endRec.Body.String())
+	}
+	reconnRec := httptest.NewRecorder()
+	srv.ServeHTTP(reconnRec, authedReq("POST", "/v1/live/sessions/"+sess.SessionID+"/reconnect", []byte(`{"mic_permitted":true}`)))
+	if reconnRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on reconnect after hangup, got %d (%s)", reconnRec.Code, reconnRec.Body.String())
 	}
 }

@@ -368,7 +368,7 @@ func NormalizeRequest(raw RawModelRequest) (NormalizedRequest, error) {
 			return zero, fmt.Errorf("%w: live role requires an active consented user session", ErrGrantRequired)
 		}
 		if !raw.LiveMediaEnabled {
-			return zero, fmt.Errorf("%w: live media remains disabled until Phase 10", ErrInvalidRequest)
+			return zero, fmt.Errorf("%w: live media requires explicit call toggle activation", ErrInvalidRequest)
 		}
 	}
 

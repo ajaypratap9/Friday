@@ -415,4 +415,114 @@ class MockCoordinatorTransport(
         }
         return Result.success(st)
     }
+
+    private var liveSession: RemoteLiveSession? = null
+
+    override suspend fun startLiveSession(
+        micPermitted: Boolean,
+        cameraRequested: Boolean,
+        requestedCameraMode: String,
+        cameraPermitted: Boolean,
+        dualCameraSupported: Boolean,
+    ): Result<RemoteLiveSession> {
+        if (!online) return Result.failure(IllegalStateException("Network offline"))
+        val denied = cameraRequested && !cameraPermitted
+        val feed = when {
+            !cameraRequested || requestedCameraMode == "off" || denied -> "off"
+            requestedCameraMode == "dual" && !dualCameraSupported -> "front"
+            else -> requestedCameraMode
+        }
+        val sess = RemoteLiveSession(
+            sessionId = "LV-MOCK-${++nextSeq}",
+            state = "active",
+            candidateModel = "gemini-live-duplex-1",
+            storeDisabled = true,
+            ephemeralToken = "live-mock-g1",
+            turnGeneration = 1L,
+            micMuted = true,
+            micActive = false,
+            cameraFeed = feed,
+            cameraActive = feed != "off",
+            cameraDeniedNotice = if (denied) "Camera permission denied — audio remains active with camera off" else "",
+            flipControlOffered = requestedCameraMode == "dual" && !dualCameraSupported,
+            sampledVideoFps = if (feed != "off") 1 else 0,
+            echoCancellation = true,
+            offerTextOption = !micPermitted,
+        )
+        liveSession = sess
+        return Result.success(sess)
+    }
+
+    override suspend fun submitLiveTurn(
+        sessionId: String,
+        turnGeneration: Long,
+        transcript: String,
+    ): Result<RemoteLiveTurnResult> {
+        val cur = liveSession ?: return Result.failure(NoSuchElementException(sessionId))
+        if (cur.state == "closed") return Result.failure(IllegalStateException("LIVE_SESSION_CLOSED"))
+        if (turnGeneration != cur.turnGeneration) return Result.failure(IllegalStateException("STALE_TURN_GENERATION"))
+        val isStop = transcript.contains("stop friday", ignoreCase = true)
+        val nextGen = if (isStop) cur.turnGeneration + 1L else cur.turnGeneration
+        val updated = cur.copy(
+            turnGeneration = nextGen,
+            activeTarget = if (transcript.contains("BeUnwrapd", ignoreCase = true)) "BeUnwrapd" else cur.activeTarget.ifBlank { "Presentation" },
+        )
+        liveSession = updated
+        return Result.success(
+            RemoteLiveTurnResult(
+                session = updated,
+                accepted = true,
+                turnGeneration = nextGen,
+                stopCommandHit = isStop,
+                correctedTarget = updated.activeTarget,
+                intent = if (isStop) "hard_stop" else "status_query",
+                replyText = if (isStop) "Playback stopped cleanly." else "Haan Ajay, ${updated.activeTarget} status check kar liya.",
+            )
+        )
+    }
+
+    override suspend fun interruptLiveSession(
+        sessionId: String,
+        reason: String,
+        target: String,
+    ): Result<RemoteLiveSession> {
+        val cur = liveSession ?: return Result.failure(NoSuchElementException(sessionId))
+        if (cur.state == "closed") return Result.failure(IllegalStateException("LIVE_SESSION_CLOSED"))
+        val updated = cur.copy(
+            turnGeneration = cur.turnGeneration + 1L,
+            activeTarget = target.ifBlank { cur.activeTarget },
+        )
+        liveSession = updated
+        return Result.success(updated)
+    }
+
+    override suspend fun dropLiveSession(sessionId: String): Result<RemoteLiveSession> {
+        val cur = liveSession ?: return Result.failure(NoSuchElementException(sessionId))
+        val updated = cur.copy(state = "reconnecting", offerTextOption = true)
+        liveSession = updated
+        return Result.success(updated)
+    }
+
+    override suspend fun reconnectLiveSession(sessionId: String, micPermitted: Boolean): Result<RemoteLiveSession> {
+        val cur = liveSession ?: return Result.failure(NoSuchElementException(sessionId))
+        if (cur.state == "closed") return Result.failure(IllegalStateException("LIVE_SESSION_CLOSED"))
+        val updated = cur.copy(state = "active", turnGeneration = cur.turnGeneration + 1L, micActive = micPermitted && !cur.micMuted)
+        liveSession = updated
+        return Result.success(updated)
+    }
+
+    override suspend fun endLiveSession(sessionId: String): Result<RemoteLiveSession> {
+        val cur = liveSession ?: return Result.failure(NoSuchElementException(sessionId))
+        val updated = cur.copy(
+            state = "closed",
+            turnGeneration = cur.turnGeneration + 1L,
+            micMuted = true,
+            micActive = false,
+            cameraFeed = "off",
+            cameraActive = false,
+            ephemeralToken = "",
+        )
+        liveSession = updated
+        return Result.success(updated)
+    }
 }

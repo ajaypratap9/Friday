@@ -118,6 +118,35 @@ data class RemoteTakeoverState(
     val actionToken: String = "",
 )
 
+data class RemoteLiveSession(
+    val sessionId: String,
+    val state: String,
+    val candidateModel: String,
+    val storeDisabled: Boolean,
+    val ephemeralToken: String,
+    val turnGeneration: Long,
+    val micMuted: Boolean,
+    val micActive: Boolean,
+    val cameraFeed: String,
+    val cameraActive: Boolean,
+    val cameraDeniedNotice: String = "",
+    val flipControlOffered: Boolean = false,
+    val sampledVideoFps: Int = 0,
+    val echoCancellation: Boolean = true,
+    val offerTextOption: Boolean = false,
+    val activeTarget: String = "",
+)
+
+data class RemoteLiveTurnResult(
+    val session: RemoteLiveSession,
+    val accepted: Boolean,
+    val turnGeneration: Long,
+    val stopCommandHit: Boolean,
+    val correctedTarget: String = "",
+    val intent: String = "",
+    val replyText: String = "",
+)
+
 /**
  * Typed network interface to the Go coordinator (`reference/api.md`).
  * Credentials stay strictly server-side; the Android client never holds raw AI keys.
@@ -209,4 +238,33 @@ interface CoordinatorTransport {
 
     suspend fun stopTakeover(taskId: String): Result<RemoteTakeoverState> =
         Result.failure(UnsupportedOperationException("Takeover disabled"))
+
+    suspend fun startLiveSession(
+        micPermitted: Boolean = true,
+        cameraRequested: Boolean = false,
+        requestedCameraMode: String = "off",
+        cameraPermitted: Boolean = false,
+        dualCameraSupported: Boolean = false,
+    ): Result<RemoteLiveSession> = Result.failure(UnsupportedOperationException("Live sessions disabled"))
+
+    suspend fun submitLiveTurn(
+        sessionId: String,
+        turnGeneration: Long,
+        transcript: String,
+    ): Result<RemoteLiveTurnResult> = Result.failure(UnsupportedOperationException("Live sessions disabled"))
+
+    suspend fun interruptLiveSession(
+        sessionId: String,
+        reason: String,
+        target: String,
+    ): Result<RemoteLiveSession> = Result.failure(UnsupportedOperationException("Live sessions disabled"))
+
+    suspend fun dropLiveSession(sessionId: String): Result<RemoteLiveSession> =
+        Result.failure(UnsupportedOperationException("Live sessions disabled"))
+
+    suspend fun reconnectLiveSession(sessionId: String, micPermitted: Boolean = true): Result<RemoteLiveSession> =
+        Result.failure(UnsupportedOperationException("Live sessions disabled"))
+
+    suspend fun endLiveSession(sessionId: String): Result<RemoteLiveSession> =
+        Result.failure(UnsupportedOperationException("Live sessions disabled"))
 }

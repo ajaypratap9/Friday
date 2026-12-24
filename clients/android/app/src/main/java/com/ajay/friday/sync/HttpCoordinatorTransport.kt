@@ -488,6 +488,116 @@ class HttpCoordinatorTransport(
     override suspend fun stopTakeover(taskId: String): Result<RemoteTakeoverState> =
         postTakeoverAction(taskId, "stop", "")
 
+    override suspend fun startLiveSession(
+        micPermitted: Boolean,
+        cameraRequested: Boolean,
+        requestedCameraMode: String,
+        cameraPermitted: Boolean,
+        dualCameraSupported: Boolean,
+    ): Result<RemoteLiveSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("user_initiated", true)
+                put("sensitivity", "PUBLIC_TEST")
+                put("provider_grant", true)
+                put("mic_permitted", micPermitted)
+                put("camera_requested", cameraRequested)
+                put("requested_camera_mode", requestedCameraMode)
+                put("camera_permitted", cameraPermitted)
+                put("dual_camera_supported", dualCameraSupported)
+            }
+            val (code, text) = request("POST", "/v1/live/sessions", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            parseLiveSession(JSONObject(text))
+        }
+    }
+
+    override suspend fun submitLiveTurn(
+        sessionId: String,
+        turnGeneration: Long,
+        transcript: String,
+    ): Result<RemoteLiveTurnResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("turn_generation", turnGeneration)
+                put("transcript", transcript)
+            }
+            val (code, text) = request("POST", "/v1/live/sessions/$sessionId/turn", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            val obj = JSONObject(text)
+            RemoteLiveTurnResult(
+                session = parseLiveSession(obj.getJSONObject("session")),
+                accepted = obj.optBoolean("accepted", false),
+                turnGeneration = obj.optLong("turn_generation", turnGeneration),
+                stopCommandHit = obj.optBoolean("stop_command_hit", false),
+                correctedTarget = obj.optString("corrected_target", ""),
+                intent = obj.optString("intent", ""),
+                replyText = obj.optString("reply_text", ""),
+            )
+        }
+    }
+
+    override suspend fun interruptLiveSession(
+        sessionId: String,
+        reason: String,
+        target: String,
+    ): Result<RemoteLiveSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("reason", reason)
+                put("target", target)
+            }
+            val (code, text) = request("POST", "/v1/live/sessions/$sessionId/interrupt", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            parseLiveSession(JSONObject(text))
+        }
+    }
+
+    override suspend fun dropLiveSession(sessionId: String): Result<RemoteLiveSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("POST", "/v1/live/sessions/$sessionId/drop", "{}")
+            if (code !in 200..299) error("HTTP $code: $text")
+            parseLiveSession(JSONObject(text))
+        }
+    }
+
+    override suspend fun reconnectLiveSession(sessionId: String, micPermitted: Boolean): Result<RemoteLiveSession> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply { put("mic_permitted", micPermitted) }
+                val (code, text) = request("POST", "/v1/live/sessions/$sessionId/reconnect", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+                parseLiveSession(JSONObject(text))
+            }
+        }
+
+    override suspend fun endLiveSession(sessionId: String): Result<RemoteLiveSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("POST", "/v1/live/sessions/$sessionId/end", "{}")
+            if (code !in 200..299) error("HTTP $code: $text")
+            parseLiveSession(JSONObject(text))
+        }
+    }
+
+    private fun parseLiveSession(obj: JSONObject): RemoteLiveSession = RemoteLiveSession(
+        sessionId = obj.getString("session_id"),
+        state = obj.optString("state", "active"),
+        candidateModel = obj.optString("candidate_model", "gemini-live-duplex-1"),
+        storeDisabled = obj.optBoolean("store_disabled", true),
+        ephemeralToken = obj.optString("ephemeral_token", ""),
+        turnGeneration = obj.optLong("turn_generation", 1L),
+        micMuted = obj.optBoolean("mic_muted", true),
+        micActive = obj.optBoolean("mic_active", false),
+        cameraFeed = obj.optString("camera_feed", "off"),
+        cameraActive = obj.optBoolean("camera_active", false),
+        cameraDeniedNotice = obj.optString("camera_denied_notice", ""),
+        flipControlOffered = obj.optBoolean("flip_control_offered", false),
+        sampledVideoFps = obj.optInt("sampled_video_fps", 0),
+        echoCancellation = obj.optBoolean("echo_cancellation", true),
+        offerTextOption = obj.optBoolean("offer_text_option", false),
+        activeTarget = obj.optString("active_target", ""),
+    )
+
     private suspend fun postTakeoverAction(taskId: String, action: String, originUrl: String): Result<RemoteTakeoverState> =
         withContext(Dispatchers.IO) {
             runCatching {

@@ -2,6 +2,7 @@ package com.ajay.friday
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
@@ -77,6 +78,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.ajay.friday.call.CameraChooser
+import com.ajay.friday.call.CameraFeedMode
+import com.ajay.friday.call.CameraHardwareCaps
+import com.ajay.friday.call.CameraSelectionState
+import com.ajay.friday.call.LocalCallAudioController
 import com.ajay.friday.data.AdminSession
 import com.ajay.friday.data.ChatThreadEntity
 import com.ajay.friday.data.DeliveryStage
@@ -244,6 +251,9 @@ fun FridayAdminShell(
     var takeoverState by remember { mutableStateOf<RemoteTakeoverState?>(null) }
     var taskNotice by remember { mutableStateOf("") }
     var memoryQuery by remember { mutableStateOf("") }
+    val callController = remember { LocalCallAudioController() }
+    var callAudioSnapshot by remember { mutableStateOf(callController.snapshot) }
+    var cameraSelection by remember { mutableStateOf(CameraSelectionState()) }
     var memoryNotice by remember { mutableStateOf("") }
     var isReplying by remember { mutableStateOf(false) }
     var privateSession by remember { mutableStateOf(false) }
@@ -793,18 +803,95 @@ fun FridayAdminShell(
                                 onSignOut = onSignOut,
                             )
 
-                            FridayScreen.CALL -> CallScreen(
-                                criticalIncidentText = statusNotice.ifBlank { "No active alerts. Voice calls unlock in Phase 10." },
-                                onEmergencyStop = {
-                                    scope.launch {
-                                        tasks.firstOrNull()?.let {
-                                            activeTransport.cancelTask(it.taskId, "emergency_call_stop")
-                                            db.taskDao().updateState(it.taskId, "cancelled", "emergency_call_stop", System.currentTimeMillis())
+                            FridayScreen.CALL -> {
+                                val micPermGranted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                val camPermGranted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.CAMERA,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                val hwCaps = CameraHardwareCaps(
+                                    hasFront = true,
+                                    hasRear = true,
+                                    supportsConcurrentDual = false,
+                                    cameraPermitted = camPermGranted,
+                                )
+                                CallScreen(
+                                    criticalIncidentText = statusNotice,
+                                    audioSnapshot = callAudioSnapshot,
+                                    cameraSelection = cameraSelection,
+                                    onStartCall = {
+                                        scope.launch {
+                                            activeTransport.startLiveSession(
+                                                micPermitted = true,
+                                                cameraRequested = false,
+                                                cameraPermitted = camPermGranted,
+                                            ).onSuccess { remoteSess ->
+                                                callAudioSnapshot = callController.startCall(
+                                                    sessionId = remoteSess.sessionId,
+                                                    micPermitted = true,
+                                                    startMuted = true,
+                                                )
+                                                cameraSelection = CameraChooser.select(CameraFeedMode.OFF, hwCaps)
+                                            }.onFailure { err ->
+                                                callAudioSnapshot = callController.startCall(
+                                                    sessionId = "LOCAL-CALL",
+                                                    micPermitted = micPermGranted,
+                                                    startMuted = true,
+                                                )
+                                                statusNotice = err.message ?: "Live transport unavailable; text chat ready"
+                                            }
                                         }
-                                        activeScreen = FridayScreen.CHAT
-                                    }
-                                },
-                            )
+                                    },
+                                    onToggleMute = {
+                                        callAudioSnapshot = callController.toggleMute(micPermitted = true)
+                                    },
+                                    onSelectCamera = { requested ->
+                                        cameraSelection = CameraChooser.select(requested, hwCaps)
+                                    },
+                                    onFlipCamera = {
+                                        cameraSelection = CameraChooser.flip(cameraSelection.activeMode, hwCaps)
+                                    },
+                                    onSendVoiceTurn = { spoken ->
+                                        val sid = callAudioSnapshot.sessionId
+                                        val gen = callAudioSnapshot.turnGeneration
+                                        scope.launch {
+                                            activeTransport.submitLiveTurn(sid, gen, spoken).onSuccess { res ->
+                                                callController.enqueueReply(res.turnGeneration, res.correctedTarget, res.replyText)
+                                                callAudioSnapshot = callController.snapshot
+                                            }.onFailure { err ->
+                                                callAudioSnapshot = callController.onTransportDropped()
+                                                statusNotice = err.message ?: "Live turn dropped"
+                                            }
+                                        }
+                                    },
+                                    onInterruptAndPivot = { newTarget ->
+                                        val sid = callAudioSnapshot.sessionId
+                                        callAudioSnapshot = callController.interruptAndPivot(newTarget)
+                                        scope.launch {
+                                            activeTransport.interruptLiveSession(sid, "barge_in", newTarget)
+                                        }
+                                    },
+                                    onOpenTextChat = { activeScreen = FridayScreen.CHAT },
+                                    onEmergencyStop = {
+                                        val sid = callAudioSnapshot.sessionId
+                                        callAudioSnapshot = callController.hangUp()
+                                        cameraSelection = CameraChooser.select(CameraFeedMode.OFF, hwCaps)
+                                        scope.launch {
+                                            if (sid.isNotBlank()) {
+                                                activeTransport.endLiveSession(sid)
+                                            }
+                                            tasks.firstOrNull()?.let {
+                                                activeTransport.cancelTask(it.taskId, "emergency_call_stop")
+                                                db.taskDao().updateState(it.taskId, "cancelled", "emergency_call_stop", System.currentTimeMillis())
+                                            }
+                                            activeScreen = FridayScreen.CHAT
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }

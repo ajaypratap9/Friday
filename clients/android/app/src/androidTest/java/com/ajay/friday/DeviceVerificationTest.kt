@@ -16,6 +16,9 @@ import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.ajay.friday.call.CameraChooser
+import com.ajay.friday.call.CameraFeedMode
+import com.ajay.friday.call.CameraHardwareCaps
 import com.ajay.friday.data.DeliveryStage
 import com.ajay.friday.data.FridayDatabase
 import com.ajay.friday.data.NotificationHelper
@@ -141,6 +144,7 @@ class DeviceVerificationTest {
             assertTrue("Teammate must be forbidden from /v1/memory", transport.writeMemory("fact", "Test", "SHARED", "x", "phone").isFailure)
             assertTrue("Teammate must be forbidden from /v1/tasks", transport.createBrowserLayoutTask().isFailure)
             assertTrue("Teammate must be forbidden from /v1/artifacts", transport.fetchArtifacts().isFailure)
+            assertTrue("Teammate must be forbidden from /v1/live/sessions", transport.startLiveSession().isFailure)
         } else {
             val roles = transport.fetchModelRoles().getOrThrow()
             assertEquals(4, roles.size)
@@ -174,6 +178,43 @@ class DeviceVerificationTest {
             assertFalse(resumed.snapshotSuspended)
             val stopped = transport.stopTakeover(layoutTask.taskId).getOrThrow()
             assertEquals("stopped", stopped.state)
+
+            // Phase 10 live speech/video controls over ADB reverse + physical hardware fallback guard.
+            val liveSess = transport.startLiveSession(
+                micPermitted = true,
+                cameraRequested = true,
+                requestedCameraMode = "dual",
+                cameraPermitted = false,
+                dualCameraSupported = false,
+            ).getOrThrow()
+            assertTrue("Live sessions MUST enforce store=false", liveSess.storeDisabled)
+            assertTrue(liveSess.micActive)
+            assertFalse(liveSess.cameraActive)
+
+            val turn1 = transport.submitLiveTurn(liveSess.sessionId, 1L, "Ajay check Presentation status").getOrThrow()
+            assertEquals("Presentation", turn1.correctedTarget)
+            val pivoted = transport.interruptLiveSession(liveSess.sessionId, "barge_in", "BeUnwrapd").getOrThrow()
+            assertEquals(2L, pivoted.turnGeneration)
+            assertTrue(
+                "Stale turn gen 1 must fail closed on fridayd",
+                transport.submitLiveTurn(liveSess.sessionId, 1L, "stale turn").isFailure,
+            )
+
+            transport.dropLiveSession(liveSess.sessionId).getOrThrow()
+            val closed = transport.endLiveSession(liveSess.sessionId).getOrThrow()
+            assertEquals("closed", closed.state)
+            assertFalse(closed.micActive)
+            assertTrue(
+                "Late reconnect after hangup must NOT restart mic",
+                transport.reconnectLiveSession(liveSess.sessionId, true).isFailure,
+            )
+
+            val dualFallback = CameraChooser.select(
+                CameraFeedMode.DUAL_COMPOSITE,
+                CameraHardwareCaps(hasFront = true, hasRear = true, supportsConcurrentDual = false, cameraPermitted = true),
+            )
+            assertEquals(CameraFeedMode.FRONT, dualFallback.activeMode)
+            assertTrue(dualFallback.flipControlOffered)
         }
 
         val reply = transport.routeModelMessage(

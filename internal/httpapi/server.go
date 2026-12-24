@@ -114,6 +114,7 @@ type Server struct {
 	chatSvc      *chat.Service
 	devices      *devices.Service
 	router       *models.Router
+	live         *models.LiveSessionService
 	auth         Authenticator
 	accounts     []AdminLoginConfig
 	logger       *slog.Logger
@@ -124,6 +125,7 @@ type Server struct {
 // SetModelRouter attaches a policy-checked AI role router to the HTTP server.
 func (s *Server) SetModelRouter(r *models.Router) {
 	s.router = r
+	s.live = models.NewLiveSessionService(r, s.store.Clock())
 }
 
 // SetAdminLoginConfig registers server-side admin credentials for pre-created account login.
@@ -160,6 +162,7 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		authSvc:   auth.NewService(st),
 		chatSvc: chat.NewService(st),
 		devices: devices.NewService(st),
+		live:    models.NewLiveSessionService(nil, st.Clock()),
 		auth:    authenticator,
 		logger:  logger,
 		mux:     http.NewServeMux(),
@@ -217,6 +220,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/decisions", s.requireAdmin(s.handleSubmitDecision))
 	s.mux.HandleFunc("GET /v1/models/status", s.requireAdmin(s.handleModelStatus))
 	s.mux.HandleFunc("POST /v1/models/route", s.requireAuthWithRole(s.handleModelRoute))
+	s.mux.HandleFunc("POST /v1/live/sessions", s.requireAdmin(s.handleStartLiveSession))
+	s.mux.HandleFunc("GET /v1/live/sessions/{id}", s.requireAdmin(s.handleGetLiveSession))
+	s.mux.HandleFunc("POST /v1/live/sessions/{id}/turn", s.requireAdmin(s.handleSubmitLiveTurn))
+	s.mux.HandleFunc("POST /v1/live/sessions/{id}/interrupt", s.requireAdmin(s.handleInterruptLiveSession))
+	s.mux.HandleFunc("POST /v1/live/sessions/{id}/drop", s.requireAdmin(s.handleDropLiveSession))
+	s.mux.HandleFunc("POST /v1/live/sessions/{id}/reconnect", s.requireAdmin(s.handleReconnectLiveSession))
+	s.mux.HandleFunc("POST /v1/live/sessions/{id}/end", s.requireAdmin(s.handleEndLiveSession))
 
 	s.mux.HandleFunc("POST /v1/messages", s.requireAuth(s.handlePostMessage))
 	s.mux.HandleFunc("PATCH /v1/messages/{id}", s.requireAuth(s.handleEditMessage))

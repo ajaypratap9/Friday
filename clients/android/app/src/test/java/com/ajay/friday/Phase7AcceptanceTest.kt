@@ -24,9 +24,15 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
+import com.ajay.friday.call.CallLifecycleState
+import com.ajay.friday.call.CameraChooser
+import com.ajay.friday.call.CameraFeedMode
+import com.ajay.friday.call.CameraHardwareCaps
+import com.ajay.friday.call.LocalCallAudioController
 import com.ajay.friday.data.AdminSession
 import com.ajay.friday.data.DecisionCardEntity
 import com.ajay.friday.data.DeliveryStage
@@ -561,6 +567,140 @@ class Phase7AcceptanceTest {
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
                     composeRule.onNodeWithText("Stopped").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+        } finally {
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun phase10AudioControllerAndCameraChooserMeetP10AcceptanceCases() {
+        // P10-01: Interrupt and change target -> stale reply rejected, buffer cleared.
+        val ctrl = LocalCallAudioController()
+        val s1 = ctrl.startCall(sessionId = "LV-TEST-1", micPermitted = true, startMuted = false)
+        assertEquals(1L, s1.turnGeneration)
+        assertTrue(s1.micActive)
+        assertTrue(ctrl.enqueueReply(turnGen = 1L, target = "Presentation", replyText = "Checking Presentation"))
+        val pivoted = ctrl.interruptAndPivot("BeUnwrapd")
+        assertEquals(2L, pivoted.turnGeneration)
+        assertEquals(0, pivoted.queuedReplyChunks)
+        assertFalse(pivoted.playbackActive)
+        assertFalse("Stale turn gen 1 must be rejected", ctrl.enqueueReply(turnGen = 1L, target = "Presentation", replyText = "stale"))
+
+        // P10-02: Camera denied -> audio stays active with camera off.
+        val deniedCam = CameraChooser.select(
+            CameraFeedMode.FRONT,
+            CameraHardwareCaps(hasFront = true, hasRear = true, supportsConcurrentDual = false, cameraPermitted = false),
+        )
+        assertEquals(CameraFeedMode.OFF, deniedCam.activeMode)
+        assertTrue(deniedCam.permissionDenied)
+        assertEquals(0, deniedCam.sampledFps)
+
+        // P10-03: Dual unavailable -> single front + flip control at 1 FPS without crash.
+        val dualFallback = CameraChooser.select(
+            CameraFeedMode.DUAL_COMPOSITE,
+            CameraHardwareCaps(hasFront = true, hasRear = true, supportsConcurrentDual = false, cameraPermitted = true),
+        )
+        assertEquals(CameraFeedMode.FRONT, dualFallback.activeMode)
+        assertTrue(dualFallback.flipControlOffered)
+        assertTrue(dualFallback.dualFallbackUsed)
+        assertEquals(1, dualFallback.sampledFps)
+        val flipped = CameraChooser.flip(
+            dualFallback.activeMode,
+            CameraHardwareCaps(hasFront = true, hasRear = true, supportsConcurrentDual = false, cameraPermitted = true),
+        )
+        assertEquals(CameraFeedMode.REAR, flipped.activeMode)
+
+        // P10-04: Hang up during reconnect -> no late microphone restart.
+        val dropping = ctrl.onTransportDropped()
+        assertEquals(CallLifecycleState.RECONNECTING, dropping.lifecycle)
+        assertTrue(dropping.offerTextFallback)
+        val hungUp = ctrl.hangUp()
+        assertEquals(CallLifecycleState.CLOSED, hungUp.lifecycle)
+        assertFalse(hungUp.micActive)
+        assertFalse("Late reconnect must NOT restart mic", ctrl.onLateReconnect(micPermitted = true))
+        assertFalse(ctrl.snapshot.micActive)
+    }
+
+    @Test
+    fun phase10LiveCallUiStartsMutedInteractsPivotsAndEndsCleanly() {
+        val (db, dbFile) = openTempRoom("phase10-ui")
+        try {
+            val session = AdminSession(
+                owner = "ajay",
+                username = "ajay",
+                displayName = "Ajay Pratap Singh",
+                role = "admin",
+                accessToken = "p10-test-tok",
+                coordinatorUrl = "http://127.0.0.1:18080",
+                isLiveCoordinator = false,
+            )
+            composeRule.setContent {
+                FridayTheme {
+                    FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
+                }
+            }
+
+            composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("FRIDAY Live Call").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithText("Ready (Muted Default)").assertIsDisplayed()
+            composeRule.onNodeWithText("Camera off (privacy default)").assertIsDisplayed()
+
+            composeRule.onNodeWithContentDescription("Start live voice call").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Live • Gen 1").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            composeRule.onNodeWithText("Mic: Muted").assertIsDisplayed()
+
+            composeRule.onNodeWithContentDescription("Toggle call microphone").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Mic: Live").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Send voice turn").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Target: Presentation • Gen 1").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Interrupt playback and pivot target").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Target: BeUnwrapd • Gen 2").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            // Dual camera request with denied Robolectric permission must NOT crash & must keep audio live.
+            composeRule.onNodeWithContentDescription("Request Dual Camera").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Camera denied — voice audio active with camera off").assertIsDisplayed()
+                    composeRule.onNodeWithText("Mic: Live").assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithContentDescription("Emergency Stop and Hang Up").performClick()
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText("Hii Sir").assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }

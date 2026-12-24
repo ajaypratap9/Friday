@@ -54,11 +54,11 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 			Message: fmt.Sprintf("missing credential for role %s", g.roleName),
 		}
 	}
-	if g.roleName == policy.RoleLive {
-		// Live Duplex transport stays gated until Phase 10; requires store=false ephemeral token flow.
+	if g.roleName == policy.RoleLive && !req.StoreDisabled {
+		// Enforce mandatory store=false on Gemini Live / Duplex role calls.
 		return ProviderResponse{}, &ProviderError{
-			Code:    "transport_dropped",
-			Message: "live duplex media transport disabled until Phase 10",
+			Code:    "policy_refusal",
+			Message: "live duplex role requires store=false session state",
 		}
 	}
 

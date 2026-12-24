@@ -28,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -48,6 +49,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ajay.friday.R
+import com.ajay.friday.call.CallAudioSnapshot
+import com.ajay.friday.call.CallLifecycleState
+import com.ajay.friday.call.CameraFeedMode
+import com.ajay.friday.call.CameraSelectionState
 import com.ajay.friday.sync.RemoteModelRole
 import com.ajay.friday.theme.AmberBg
 import com.ajay.friday.theme.AmberPending
@@ -65,90 +70,282 @@ import com.ajay.friday.theme.PureWhite
 @Composable
 fun CallScreen(
     criticalIncidentText: String,
+    audioSnapshot: CallAudioSnapshot = CallAudioSnapshot(),
+    cameraSelection: CameraSelectionState = CameraSelectionState(),
+    onStartCall: () -> Unit = {},
+    onToggleMute: () -> Unit = {},
+    onSelectCamera: (CameraFeedMode) -> Unit = {},
+    onFlipCamera: () -> Unit = {},
+    onSendVoiceTurn: (String) -> Unit = {},
+    onInterruptAndPivot: (String) -> Unit = {},
+    onOpenTextChat: () -> Unit = {},
     onEmergencyStop: () -> Unit,
 ) {
-    var muted by remember { mutableStateOf(true) }
-    var cameraOn by remember { mutableStateOf(false) }
+    var turnDraft by remember { mutableStateOf("") }
+    var pivotTargetDraft by remember { mutableStateOf("BeUnwrapd") }
 
+    val isActive = audioSnapshot.lifecycle == CallLifecycleState.ACTIVE
+    val isReconnecting = audioSnapshot.lifecycle == CallLifecycleState.RECONNECTING
     val pulseAlpha by rememberInfiniteTransition(label = "callPulse").animateFloat(
-        initialValue = 0.6f,
+        initialValue = 0.65f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
         label = "pulseAlpha",
     )
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Spacer(Modifier.height(12.dp))
-        Image(
-            painter = painterResource(id = R.drawable.friday_profile),
-            contentDescription = "FRIDAY Voice Avatar",
-            contentScale = ContentScale.Crop,
+        Column(
             modifier = Modifier
-                .size(104.dp)
-                .alpha(pulseAlpha)
-                .clip(CircleShape)
-                .border(2.dp, MarvelRed, CircleShape),
-        )
-        Text("FRIDAY Voice", color = InkBlack, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        Text("Live duplex calls activate in Phase 10", color = InkMuted, style = MaterialTheme.typography.bodyMedium)
-
-        if (criticalIncidentText.isNotBlank()) {
-            Surface(
-                color = PureWhite,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.35f)),
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Surface(color = MarvelSoftRed, shape = RoundedCornerShape(999.dp)) {
+                Image(
+                    painter = painterResource(id = R.drawable.friday_profile),
+                    contentDescription = "FRIDAY Voice Avatar",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(56.dp)
+                        .alpha(if (isActive) pulseAlpha else 0.92f)
+                        .clip(CircleShape)
+                        .border(2.dp, MarvelRed, CircleShape),
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("FRIDAY Live Call", color = InkBlack, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    val pillLabel = when (audioSnapshot.lifecycle) {
+                        CallLifecycleState.ACTIVE -> "Live • Gen ${audioSnapshot.turnGeneration}"
+                        CallLifecycleState.INTERRUPTING -> "Interrupting"
+                        CallLifecycleState.RECONNECTING -> "Reconnecting"
+                        CallLifecycleState.CLOSED -> "Ended (Closed)"
+                        CallLifecycleState.CONNECTING -> "Connecting"
+                        CallLifecycleState.DISCONNECTED -> "Ready (Muted Default)"
+                    }
+                    Surface(
+                        color = if (isActive) EmeraldSoft else MarvelSoftRed,
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
                         Text(
-                            "[CRITICAL INCIDENT CARD]",
-                            color = MarvelDarkRed,
+                            text = pillLabel,
+                            color = if (isActive) EmeraldGreen else MarvelDarkRed,
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
                         )
                     }
-                    Text(criticalIncidentText, color = InkBlack, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+
+            if (criticalIncidentText.isNotBlank()) {
+                Surface(
+                    color = PureWhite,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Surface(color = MarvelSoftRed, shape = RoundedCornerShape(999.dp)) {
+                            Text(
+                                "[CRITICAL INCIDENT CARD]",
+                                color = MarvelDarkRed,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            )
+                        }
+                        Text(criticalIncidentText, color = InkBlack, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
+            Surface(
+                color = PureWhite,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, HairlineBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(audioSnapshot.statusBanner, color = InkBlack, style = MaterialTheme.typography.bodyMedium)
+                    Text(cameraSelection.statusLabel, color = InkMuted, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+
+            if (audioSnapshot.lastReplyText.isNotBlank() || audioSnapshot.pendingActionTarget.isNotBlank()) {
+                Surface(
+                    color = PureWhite,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (audioSnapshot.pendingActionTarget.isNotBlank()) {
+                            Text(
+                                "Target: ${audioSnapshot.pendingActionTarget} • Gen ${audioSnapshot.turnGeneration}",
+                                color = MarvelDarkRed,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        if (audioSnapshot.lastReplyText.isNotBlank()) {
+                            Text(audioSnapshot.lastReplyText, color = InkBlack, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onSelectCamera(if (cameraSelection.activeMode == CameraFeedMode.OFF) CameraFeedMode.FRONT else CameraFeedMode.OFF) },
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 44.dp)
+                        .semantics { contentDescription = "Toggle call camera" },
+                ) {
+                    Text(
+                        if (cameraSelection.activeMode == CameraFeedMode.OFF) "Camera: Off" else "Camera: ${cameraSelection.activeMode.name}",
+                        color = InkBlack,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { onSelectCamera(CameraFeedMode.DUAL_COMPOSITE) },
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 44.dp)
+                        .semantics { contentDescription = "Request Dual Camera" },
+                ) {
+                    Text("Dual Cam", color = InkBlack)
+                }
+                if (cameraSelection.flipControlOffered) {
+                    OutlinedButton(
+                        onClick = onFlipCamera,
+                        border = BorderStroke(1.dp, HairlineBorder),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 44.dp)
+                            .semantics { contentDescription = "Flip Camera" },
+                    ) {
+                        Text("Flip Cam", color = InkBlack)
+                    }
+                }
+            }
+
+            if (isActive) {
+                Surface(
+                    color = PureWhite,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = turnDraft,
+                            onValueChange = { turnDraft = it },
+                            placeholder = { Text("Hinglish speech turn (e.g. Check Presentation status)") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { contentDescription = "Live voice transcript input" },
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    val text = turnDraft.trim().ifBlank { "Check Presentation status" }
+                                    turnDraft = ""
+                                    onSendVoiceTurn(text)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Send voice turn" },
+                            ) {
+                                Text("Speak Turn")
+                            }
+                            OutlinedButton(
+                                onClick = { onInterruptAndPivot(pivotTargetDraft) },
+                                border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.5f)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Interrupt playback and pivot target" },
+                            ) {
+                                Text("Interrupt & Pivot", color = MarvelDarkRed)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (audioSnapshot.offerTextFallback) {
+                OutlinedButton(
+                    onClick = onOpenTextChat,
+                    border = BorderStroke(1.dp, MarvelRed),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .semantics { contentDescription = "Continue in text chat" },
+                ) {
+                    Text("Continue in Text Chat", color = MarvelDarkRed)
                 }
             }
         }
 
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        // Fixed thumb-zone call controls so Mute and End & Stop stay reachable at 2.0x text scale.
+        Surface(
+            color = PureWhite,
+            border = BorderStroke(1.dp, HairlineBorder),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            OutlinedButton(
-                onClick = { muted = !muted },
-                border = BorderStroke(1.dp, HairlineBorder),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            FlowRow(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(if (muted) "Mic: Muted" else "Mic: Unmuted", color = InkBlack)
-            }
-            OutlinedButton(
-                onClick = { cameraOn = !cameraOn },
-                border = BorderStroke(1.dp, HairlineBorder),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-            ) {
-                Text(if (cameraOn) "Camera: On" else "Camera: Off", color = InkBlack)
-            }
-            Button(
-                onClick = onEmergencyStop,
-                colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .semantics { contentDescription = "Emergency Stop and Hang Up" },
-            ) {
-                Text("End & Stop")
+                if (!isActive && !isReconnecting) {
+                    Button(
+                        onClick = onStartCall,
+                        colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { contentDescription = "Start live voice call" },
+                    ) {
+                        Text("Start Voice Call")
+                    }
+                }
+                OutlinedButton(
+                    onClick = onToggleMute,
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .semantics { contentDescription = "Toggle call microphone" },
+                ) {
+                    Text(if (audioSnapshot.muted) "Mic: Muted" else "Mic: Live", color = InkBlack)
+                }
+                Button(
+                    onClick = onEmergencyStop,
+                    colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .semantics { contentDescription = "Emergency Stop and Hang Up" },
+                ) {
+                    Text("End & Stop")
+                }
             }
         }
     }
