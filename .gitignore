@@ -4,6 +4,11 @@ FRIDAY-Build-Plan/
 # Build outputs and temporary profiles
 target/
 clients/linux/target/
+dist/
+/fridayd
+*.db
+*.db-wal
+*.db-shm
 __pycache__/
 *.pyc
 *.tmp

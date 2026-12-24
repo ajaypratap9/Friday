@@ -1,0 +1,25 @@
+[Unit]
+Description=FRIDAY Personal Coordinator (Phase 2 Core)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fridayd
+Group=fridayd
+ExecStart=/usr/local/bin/fridayd --listen 127.0.0.1:8080 --db /var/lib/fridayd/fridayd.db
+StateDirectory=fridayd
+RuntimeDirectory=fridayd
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/fridayd
+MemoryHigh=160M
+MemoryMax=256M
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target
