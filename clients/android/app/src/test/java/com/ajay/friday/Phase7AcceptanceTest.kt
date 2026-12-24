@@ -1,0 +1,333 @@
+package com.ajay.friday
+
+import android.content.Context
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.Density
+import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import androidx.test.core.app.ApplicationProvider
+import com.ajay.friday.data.DecisionCardEntity
+import com.ajay.friday.data.DeliveryStage
+import com.ajay.friday.data.FakeClock
+import com.ajay.friday.data.FridayDatabase
+import com.ajay.friday.data.MessageEntity
+import com.ajay.friday.data.OutboxRepository
+import com.ajay.friday.data.TaskEntity
+import com.ajay.friday.sync.CoordinatorTransport
+import com.ajay.friday.sync.DecisionGuard
+import com.ajay.friday.sync.DecisionOutcome
+import com.ajay.friday.sync.EventSync
+import com.ajay.friday.sync.MockCoordinatorTransport
+import com.ajay.friday.sync.RemoteDeltaPage
+import com.ajay.friday.sync.RemoteMessage
+import com.ajay.friday.sync.RemoteSnapshot
+import com.ajay.friday.sync.RemoteSyncEvent
+import com.ajay.friday.theme.FridayTheme
+import com.ajay.friday.ui.CallScreen
+import com.ajay.friday.ui.TasksScreen
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class Phase7AcceptanceTest {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private fun openTempRoom(name: String): Pair<FridayDatabase, File> {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = File(ctx.filesDir, "test-$name-${System.nanoTime()}.db")
+        val db = Room.databaseBuilder(ctx, FridayDatabase::class.java, dbFile.absolutePath)
+            .allowMainThreadQueries()
+            .build()
+        return db to dbFile
+    }
+
+    @Test
+    fun p07_01_airplaneModeSendRestartAndReconnectSendsOneMessage() = runTest {
+        val (db1, dbFile) = openTempRoom("p07-01")
+        try {
+            val clock = FakeClock(1_766_590_000_000L)
+            val transport = MockCoordinatorTransport(online = false)
+            val outbox1 = OutboxRepository(db1, clock)
+
+            val draft = outbox1.enqueueMessage(
+                threadId = "thread-main",
+                targetDevice = "cloud-worker-01",
+                body = "BeUnwrapd layout check karo",
+            )
+            val offlineFlush = outbox1.flushPending(transport)
+            assertEquals(0, offlineFlush.acceptedCount)
+            assertEquals(1, offlineFlush.pendingRemaining)
+            db1.close()
+
+            val ctx = ApplicationProvider.getApplicationContext<Context>()
+            val db2 = Room.databaseBuilder(ctx, FridayDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val persisted = db2.outboxDao().listAllOnce()
+                assertEquals(1, persisted.size)
+                assertEquals(draft.clientId, persisted[0].clientId)
+                assertEquals(DeliveryStage.QUEUED_LOCAL.name, persisted[0].stage)
+
+                transport.online = true
+                val outbox2 = OutboxRepository(db2, clock)
+                val firstReconnect = outbox2.flushPending(transport)
+                val secondReconnect = outbox2.flushPending(transport)
+
+                assertEquals(1, firstReconnect.acceptedCount)
+                assertEquals(0, secondReconnect.acceptedCount)
+
+                val snap = transport.fetchSnapshot().getOrThrow()
+                assertEquals(1, snap.messages.size)
+                assertEquals(draft.clientId, snap.messages[0].clientId)
+
+                val storedOutbox = db2.outboxDao().listAllOnce().single()
+                assertEquals(DeliveryStage.SERVER_ACCEPTED.name, storedOutbox.stage)
+            } finally {
+                db2.close()
+            }
+        } finally {
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun p07_02_deletionSurvivesResyncWhenOfflineEditArrives() = runTest {
+        val (db, dbFile) = openTempRoom("p07-02")
+        try {
+            val clock = FakeClock(1_766_590_000_000L)
+            db.messageDao().upsertAll(
+                listOf(
+                    MessageEntity(
+                        messageId = "MSG-100",
+                        threadId = "thread-main",
+                        clientId = "c-100",
+                        senderDevice = "linux-1",
+                        body = "Original text",
+                        seq = 1L,
+                        version = 1L,
+                        createdUtc = 1_000L,
+                    )
+                )
+            )
+
+            val fakeTransport = object : CoordinatorTransport {
+                override val isSimulated = true
+                override suspend fun postMessage(
+                    threadId: String,
+                    clientId: String,
+                    body: String,
+                    artifactId: String?,
+                    targetDevice: String,
+                ) = Result.failure<RemoteMessage>(UnsupportedOperationException())
+
+                override suspend fun fetchEvents(afterSeq: Long): Result<RemoteDeltaPage> = Result.success(
+                    RemoteDeltaPage(
+                        after = afterSeq,
+                        cursor = 3L,
+                        snapshotRequired = false,
+                        events = listOf(
+                            RemoteSyncEvent(seq = 2L, kind = "message.deleted", deletedMessageId = "MSG-100", deletedUtc = 2_000L),
+                            RemoteSyncEvent(
+                                seq = 3L,
+                                kind = "message.edited",
+                                message = RemoteMessage(
+                                    messageId = "MSG-100",
+                                    threadId = "thread-main",
+                                    clientId = "c-100",
+                                    senderDevice = "offline-client",
+                                    body = "Stale offline edit must not revive",
+                                    seq = 3L,
+                                    version = 2L,
+                                    createdUtc = 1_000L,
+                                ),
+                            ),
+                        ),
+                    )
+                )
+
+                override suspend fun fetchSnapshot() = Result.failure<RemoteSnapshot>(UnsupportedOperationException())
+
+                override suspend fun submitDecisionApproval(
+                    decisionId: String,
+                    actionDigest: String,
+                    boundRevision: String,
+                    approved: Boolean,
+                ) = Result.success(Unit)
+
+                override suspend fun cancelTask(taskId: String, reason: String) = Result.success("cancelled")
+            }
+
+            val sync = EventSync(db, fakeTransport, clock)
+            val outcome = sync.syncOnce().getOrThrow()
+            assertEquals(3L, outcome.newCursor)
+            assertTrue(db.messageDao().listActiveOnce().isEmpty())
+            assertTrue(outcome.conflictNotes.any { it.contains("MSG-100") })
+        } finally {
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun p07_03_staleDecisionCardApproveAfterExpiryTakesNoActionAndExplains() = runTest {
+        val (db, dbFile) = openTempRoom("p07-03")
+        try {
+            val clock = FakeClock(10_000L)
+            var remoteApprovals = 0
+            val transport = object : CoordinatorTransport {
+                override val isSimulated = true
+                override suspend fun postMessage(
+                    threadId: String,
+                    clientId: String,
+                    body: String,
+                    artifactId: String?,
+                    targetDevice: String,
+                ) = Result.failure<RemoteMessage>(UnsupportedOperationException())
+
+                override suspend fun fetchEvents(afterSeq: Long) = Result.failure<RemoteDeltaPage>(UnsupportedOperationException())
+                override suspend fun fetchSnapshot() = Result.failure<RemoteSnapshot>(UnsupportedOperationException())
+
+                override suspend fun submitDecisionApproval(
+                    decisionId: String,
+                    actionDigest: String,
+                    boundRevision: String,
+                    approved: Boolean,
+                ): Result<Unit> {
+                    remoteApprovals++
+                    return Result.success(Unit)
+                }
+
+                override suspend fun cancelTask(taskId: String, reason: String) = Result.success("cancelled")
+            }
+
+            val card = DecisionCardEntity(
+                decisionId = "DEC-EXP-1",
+                taskId = "T17",
+                resourceName = "Staging Restart",
+                changeSummary = "Restart staging container",
+                destination = "staging-worker",
+                actionDigest = "dig-1",
+                boundRevision = "rev-1",
+                expiresUtc = 12_000L,
+            )
+            db.decisionDao().upsert(card)
+
+            clock.advanceMs(5_000L)
+            val guard = DecisionGuard(db, transport, clock)
+            val res = guard.submitDecision("DEC-EXP-1", "dig-1", "rev-1", approve = true)
+
+            assertTrue(res is DecisionOutcome.RejectedStaleOrExpired)
+            assertEquals(0, remoteApprovals)
+            val updated = db.decisionDao().findById("DEC-EXP-1")!!
+            assertFalse(updated.consumed)
+            assertTrue(updated.statusExplanation.contains("expired", ignoreCase = true))
+        } finally {
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun p07_04_largeTextScaleKeepsIncidentAndStopButtonsReachable() {
+        var showCall by mutableStateOf(false)
+        val sampleTask = TaskEntity(
+            taskId = "T17",
+            operation = "project.preview",
+            selectedDevice = "cloud-worker-01",
+            executionLocation = "Cloud Workspace",
+            state = "running",
+            evidenceSummary = "Checking 360px overflow",
+            lastEvent = "step.claimed",
+            expectedNextStep = "Verify screenshot",
+            costEstimate = "Mock $0.00",
+            updatedUtc = 1_000L,
+        )
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(density = 1f, fontScale = 2.0f)) {
+                FridayTheme {
+                    if (!showCall) {
+                        TasksScreen(
+                            tasks = listOf(sampleTask),
+                            decisions = emptyList(),
+                            nowMs = 1_000L,
+                            onCancelTask = {},
+                            onDecisionAction = { _, _ -> },
+                        )
+                    } else {
+                        CallScreen(
+                            criticalIncidentText = "Critical production error detected on checkout API.",
+                            onEmergencyStop = {},
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.onNodeWithContentDescription("Stop or cancel task T17")
+            .assertIsDisplayed()
+            .assertHasClickAction()
+
+        showCall = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("[CRITICAL INCIDENT CARD]").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Emergency Stop and Hang Up")
+            .assertIsDisplayed()
+            .assertHasClickAction()
+    }
+
+    @Test
+    fun roomMigration1To2PreservesStoredHistory() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = File(ctx.filesDir, "mig-${System.nanoTime()}.db")
+        try {
+            val helper = FrameworkSQLiteOpenHelperFactory().create(
+                SupportSQLiteOpenHelper.Configuration.builder(ctx)
+                    .name(dbFile.absolutePath)
+                    .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                        override fun onCreate(db: SupportSQLiteDatabase) {
+                            db.execSQL("CREATE TABLE IF NOT EXISTS outbox_messages (clientId TEXT NOT NULL PRIMARY KEY, threadId TEXT NOT NULL, targetDevice TEXT NOT NULL, body TEXT NOT NULL, attachmentRef TEXT, transcriptEnabled INTEGER NOT NULL, stage TEXT NOT NULL, serverMessageId TEXT, serverSeq INTEGER NOT NULL, attempts INTEGER NOT NULL, lastError TEXT, createdUtc INTEGER NOT NULL, updatedUtc INTEGER NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS messages (messageId TEXT NOT NULL PRIMARY KEY, threadId TEXT NOT NULL, clientId TEXT NOT NULL, senderDevice TEXT NOT NULL, body TEXT NOT NULL, artifactId TEXT, seq INTEGER NOT NULL, version INTEGER NOT NULL, createdUtc INTEGER NOT NULL, deletedUtc INTEGER, deliveryStage TEXT NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS tasks (taskId TEXT NOT NULL PRIMARY KEY, operation TEXT NOT NULL, selectedDevice TEXT NOT NULL, executionLocation TEXT NOT NULL, state TEXT NOT NULL, evidenceSummary TEXT NOT NULL, lastEvent TEXT NOT NULL, expectedNextStep TEXT NOT NULL, costEstimate TEXT NOT NULL, updatedUtc INTEGER NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS devices (deviceId TEXT NOT NULL PRIMARY KEY, displayName TEXT NOT NULL, platform TEXT NOT NULL, presenceStatus TEXT NOT NULL, mode TEXT NOT NULL, accessRevision INTEGER NOT NULL, lastConfirmedCapability TEXT NOT NULL, permissionOrigin TEXT NOT NULL, remoteReady INTEGER NOT NULL, lastSeenAgoLabel TEXT NOT NULL, waitingReason TEXT NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS decision_cards (decisionId TEXT NOT NULL PRIMARY KEY, taskId TEXT NOT NULL, resourceName TEXT NOT NULL, changeSummary TEXT NOT NULL, destination TEXT NOT NULL, actionDigest TEXT NOT NULL, expiresUtc INTEGER NOT NULL, consumed INTEGER NOT NULL, statusExplanation TEXT NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS sync_cursor (id INTEGER NOT NULL PRIMARY KEY, lastSeq INTEGER NOT NULL, lastSnapshotUtc INTEGER NOT NULL, conflictSummary TEXT NOT NULL)")
+                            db.execSQL("INSERT INTO messages VALUES ('M1','thread-main','c1','phone','Preserved history',NULL,1,1,100,NULL,'SERVER_ACCEPTED')")
+                        }
+
+                        override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                    })
+                    .build()
+            )
+            val v1Db = helper.writableDatabase
+            FridayDatabase.MIGRATION_1_2.migrate(v1Db)
+            v1Db.query("SELECT body, conflictNote FROM messages WHERE messageId='M1'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("Preserved history", cursor.getString(0))
+            }
+            v1Db.close()
+        } finally {
+            dbFile.delete()
+        }
+    }
+}

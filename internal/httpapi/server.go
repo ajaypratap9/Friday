@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ajay/friday/internal/auth"
+	"github.com/ajay/friday/internal/chat"
 	"github.com/ajay/friday/internal/devices"
 	"github.com/ajay/friday/internal/models"
 	"github.com/ajay/friday/internal/policy"
@@ -93,6 +94,7 @@ type Server struct {
 	store        *store.Store
 	tasks        *tasks.Service
 	authSvc      *auth.Service
+	chatSvc      *chat.Service
 	devices      *devices.Service
 	router       *models.Router
 	auth         Authenticator
@@ -118,6 +120,7 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		store:   st,
 		tasks:   tasks.NewService(st),
 		authSvc: auth.NewService(st),
+		chatSvc: chat.NewService(st),
 		devices: devices.NewService(st),
 		auth:    authenticator,
 		logger:  logger,
@@ -175,6 +178,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/decisions", s.requireAuth(s.handleSubmitDecision))
 	s.mux.HandleFunc("GET /v1/models/status", s.requireAuth(s.handleModelStatus))
 	s.mux.HandleFunc("POST /v1/models/route", s.requireAuth(s.handleModelRoute))
+
+	s.mux.HandleFunc("POST /v1/messages", s.requireAuth(s.handlePostMessage))
+	s.mux.HandleFunc("PATCH /v1/messages/{id}", s.requireAuth(s.handleEditMessage))
+	s.mux.HandleFunc("DELETE /v1/messages/{id}", s.requireAuth(s.handleDeleteMessage))
+	s.mux.HandleFunc("GET /v1/snapshot", s.requireAuth(s.handleGetSnapshot))
 
 	s.mux.HandleFunc("POST /v1/tasks", s.requireAuth(s.handleCreateTask))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
@@ -415,6 +423,67 @@ func (s *Server) handleModelRoute(w http.ResponseWriter, r *http.Request, owner,
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request, owner, device string) {
+	var in chat.PostMessageInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.Owner = owner
+	in.SenderDevice = device
+	msg, err := s.chatSvc.PostMessage(r.Context(), in)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_MESSAGE", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var body struct {
+		Body            string `json:"body"`
+		ExpectedVersion int64  `json:"expected_version"`
+	}
+	if !decodeBoundedJSON(w, r, &body) {
+		return
+	}
+	msg, err := s.chatSvc.EditMessage(r.Context(), owner, r.PathValue("id"), body.Body, body.ExpectedVersion)
+	if errors.Is(err, chat.ErrMessageNotFound) {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+		return
+	}
+	if errors.Is(err, chat.ErrMessageDeleted) || errors.Is(err, chat.ErrVersionConflict) {
+		writeErr(w, http.StatusConflict, "MESSAGE_CONFLICT", err.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "MESSAGE_EDIT_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, msg)
+}
+
+func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	seq, err := s.chatSvc.DeleteMessage(r.Context(), owner, r.PathValue("id"))
+	if errors.Is(err, chat.ErrMessageNotFound) {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "MESSAGE_DELETE_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "seq": seq})
+}
+
+func (s *Server) handleGetSnapshot(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	snap, err := s.chatSvc.GetSnapshot(r.Context(), owner)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "SNAPSHOT_ERROR", "failed to read snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner, _ string) {
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idemKey == "" {
@@ -484,12 +553,21 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request, owner,
 		}
 		after = v
 	}
-	events, err := s.tasks.ListEvents(r.Context(), owner, after, 25)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "EVENTS_QUERY_ERROR", "failed to list events")
+	if r.URL.Query().Get("stream") == "tasks" {
+		events, err := s.tasks.ListEvents(r.Context(), owner, after, 25)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "EVENTS_QUERY_ERROR", "failed to list events")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"after": after, "events": events})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"after": after, "events": events})
+	deltas, err := s.chatSvc.ListSyncEvents(r.Context(), owner, after, 25)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "EVENTS_QUERY_ERROR", "failed to list sync events")
+		return
+	}
+	writeJSON(w, http.StatusOK, deltas)
 }
 
 func (s *Server) handleClaimStep(w http.ResponseWriter, r *http.Request, owner, device string) {

@@ -4,6 +4,9 @@ FRIDAY-Build-Plan/
 # Build outputs and temporary profiles
 target/
 clients/linux/target/
+clients/android/.gradle/
+clients/android/local.properties
+clients/android/**/build/
 dist/
 /fridayd
 *.db
