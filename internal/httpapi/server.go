@@ -18,6 +18,8 @@ import (
 
 	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/devices"
+	"github.com/ajay/friday/internal/models"
+	"github.com/ajay/friday/internal/policy"
 	"github.com/ajay/friday/internal/store"
 	"github.com/ajay/friday/internal/tasks"
 )
@@ -92,10 +94,16 @@ type Server struct {
 	tasks        *tasks.Service
 	authSvc      *auth.Service
 	devices      *devices.Service
+	router       *models.Router
 	auth         Authenticator
 	logger       *slog.Logger
 	shuttingDown atomic.Bool
 	mux          *http.ServeMux
+}
+
+// SetModelRouter attaches a policy-checked AI role router to the HTTP server.
+func (s *Server) SetModelRouter(r *models.Router) {
+	s.router = r
 }
 
 // NewServer constructs a configured HTTP handler for fridayd.
@@ -165,6 +173,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAuth(s.handleRevokeDevice))
 	s.mux.HandleFunc("POST /v1/grants", s.requireAuth(s.handleIssueGrant))
 	s.mux.HandleFunc("POST /v1/decisions", s.requireAuth(s.handleSubmitDecision))
+	s.mux.HandleFunc("GET /v1/models/status", s.requireAuth(s.handleModelStatus))
+	s.mux.HandleFunc("POST /v1/models/route", s.requireAuth(s.handleModelRoute))
 
 	s.mux.HandleFunc("POST /v1/tasks", s.requireAuth(s.handleCreateTask))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
@@ -378,6 +388,31 @@ func (s *Server) handleSubmitDecision(w http.ResponseWriter, r *http.Request, ow
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"decision_id": in.DecisionID, "status": "recorded"})
+}
+
+func (s *Server) handleModelStatus(w http.ResponseWriter, _ *http.Request, _ string, _ string) {
+	if s.router == nil {
+		writeErr(w, http.StatusServiceUnavailable, "ROUTER_NOT_CONFIGURED", "model router is disabled")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"roles": s.router.RoleStatuses(),
+	})
+}
+
+func (s *Server) handleModelRoute(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	if s.router == nil {
+		writeErr(w, http.StatusServiceUnavailable, "ROUTER_NOT_CONFIGURED", "model router is disabled")
+		return
+	}
+	var raw policy.RawModelRequest
+	if !decodeBoundedJSON(w, r, &raw) {
+		return
+	}
+	// Owner is strictly derived from authenticated session context, never client JSON.
+	raw.Owner = owner
+	res := s.router.Route(r.Context(), raw)
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner, _ string) {

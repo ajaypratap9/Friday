@@ -16,6 +16,8 @@ import (
 	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/clock"
 	"github.com/ajay/friday/internal/httpapi"
+	"github.com/ajay/friday/internal/models"
+	"github.com/ajay/friday/internal/policy"
 	"github.com/ajay/friday/internal/store"
 	"github.com/ajay/friday/internal/tasks"
 )
@@ -242,5 +244,51 @@ func TestHTTPPhase3PairingPresenceAndRevocation(t *testing.T) {
 	srv.ServeHTTP(afterRevRec, authedWithToken("GET", "/v1/devices", nil, sess.AccessToken))
 	if afterRevRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after revocation, got %d", afterRevRec.Code)
+	}
+}
+
+func TestHTTPPhase4ModelRoutingAndPrivacy(t *testing.T) {
+	srv, clk, _ := setupHTTPTest(t)
+	cfg, err := policy.LoadAndValidateConfig([]byte(`{
+		"mode":"mock",
+		"allow_paid":false,
+		"roles":{
+			"chat":{"provider":"gemini","account":"google-A","project":"friday-chat-A","credential":"GEMINI_CHAT_KEY","model":"gemini-3.5-flash-lite"},
+			"plan":{"provider":"gemini","account":"google-B","project":"friday-plan-B","credential":"GEMINI_PLAN_KEY","model":"gemini-helium"},
+			"live":{"provider":"gemini","account":"google-C","project":"friday-live-C","credential":"GEMINI_LIVE_KEY","model":"gemini-live-duplex-1"},
+			"fallback":{"provider":"groq","account":"groq-D","project":"friday-rescue","credential":"GROQ_FALLBACK_KEY","model":"openai/gpt-oss-20b"}
+		},
+		"fallback_on":["timeout_before_output","429","502","503","504"],
+		"fallback_from":["chat","plan"],
+		"fallback_modalities":["text"],
+		"max_fallbacks":1,
+		"allow_cross_account_rotation":false,
+		"allow_unattended_media":false
+	}`))
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	router, err := models.NewMockRouter(cfg, clk)
+	if err != nil {
+		t.Fatalf("mock router: %v", err)
+	}
+	srv.SetModelRouter(router)
+
+	statusRec := httptest.NewRecorder()
+	srv.ServeHTTP(statusRec, authedReq("GET", "/v1/models/status", nil))
+	if statusRec.Code != http.StatusOK || !strings.Contains(statusRec.Body.String(), `"google-A"`) {
+		t.Fatalf("expected 200 model status, got %d %s", statusRec.Code, statusRec.Body.String())
+	}
+
+	routeRec := httptest.NewRecorder()
+	srv.ServeHTTP(routeRec, authedReq("POST", "/v1/models/route", []byte(`{"request_id":"http-m1","purpose":"simple_qa","modality":"text","sensitivity":"PUBLIC_TEST","provider_grant":true,"prompt":"Hello Friday"}`)))
+	if routeRec.Code != http.StatusOK || !strings.Contains(routeRec.Body.String(), `"simulated":true`) {
+		t.Fatalf("expected simulated mock route response, got %d %s", routeRec.Code, routeRec.Body.String())
+	}
+
+	privRec := httptest.NewRecorder()
+	srv.ServeHTTP(privRec, authedReq("POST", "/v1/models/route", []byte(`{"request_id":"http-m2","purpose":"simple_qa","modality":"text","sensitivity":"LOCAL_ONLY","provider_grant":true,"prompt":"Private screen"}`)))
+	if privRec.Code != http.StatusOK || !strings.Contains(privRec.Body.String(), `"local_only_held":true`) {
+		t.Fatalf("expected local_only_held=true, got %d %s", privRec.Code, privRec.Body.String())
 	}
 }

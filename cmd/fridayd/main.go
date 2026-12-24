@@ -18,6 +18,8 @@ import (
 	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/clock"
 	"github.com/ajay/friday/internal/httpapi"
+	"github.com/ajay/friday/internal/models"
+	"github.com/ajay/friday/internal/policy"
 	"github.com/ajay/friday/internal/store"
 	"github.com/ajay/friday/internal/tasks"
 )
@@ -41,6 +43,8 @@ func run(args []string) error {
 	shutdownTimeout := fs.Duration("shutdown-timeout", 10*time.Second, "graceful HTTP shutdown deadline")
 	runDrill := fs.Bool("drill", false, "run deterministic Phase 2 drill on an isolated temp DB and exit")
 	runDrillPhase3 := fs.Bool("drill-phase3", false, "run deterministic Phase 3 pairing/revocation drill and exit")
+	runDrillPhase4 := fs.Bool("drill-phase4", false, "run deterministic Phase 4 four-role routing drill and exit")
+	providersConfigPath := fs.String("providers-config", "config/providers.mock.json", "path to non-secret providers JSON config")
 	bootstrapOwner := fs.String("bootstrap-owner", "", "enroll first owner via trusted local admin session and exit")
 	bootstrapName := fs.String("bootstrap-name", "Owner", "display name for --bootstrap-owner")
 	bootstrapCredID := fs.String("bootstrap-cred-id", "passkey-primary", "passkey credential ID for --bootstrap-owner")
@@ -58,6 +62,9 @@ func run(args []string) error {
 	}
 	if *runDrillPhase3 {
 		return executePhase3Drill(ctx)
+	}
+	if *runDrillPhase4 {
+		return executePhase4Drill(ctx, *providersConfigPath)
 	}
 	if *restoreVerify != "" {
 		return executeRestoreVerify(ctx, *restoreVerify)
@@ -110,6 +117,19 @@ func run(args []string) error {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	api := httpapi.NewServer(st, authenticator, logger)
+
+	if cfg, err := loadProvidersConfig(*providersConfigPath); err == nil {
+		var router *models.Router
+		if cfg.Mode == "mock" {
+			router, err = models.NewMockRouter(cfg, clock.RealClock{})
+		} else {
+			router, err = models.NewLiveRouter(cfg, policy.EnvSecretResolver{}, clock.RealClock{})
+		}
+		if err != nil {
+			return fmt.Errorf("init model router: %w", err)
+		}
+		api.SetModelRouter(router)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              *listen,
@@ -238,6 +258,42 @@ func executeRestoreVerify(ctx context.Context, backupPath string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(rep)
+}
+
+func executePhase4Drill(ctx context.Context, cfgPath string) error {
+	cfg, err := loadProvidersConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	rep, err := models.RunPhase4Drill(ctx, cfg, clock.NewFakeClock(0))
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rep)
+}
+
+func loadProvidersConfig(path string) (policy.ProvidersConfig, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		return policy.LoadAndValidateConfig(raw)
+	}
+	return policy.LoadAndValidateConfig([]byte(`{
+		"mode":"mock",
+		"allow_paid":false,
+		"roles":{
+			"chat":{"provider":"gemini","account":"google-A","project":"friday-chat-A","credential":"GEMINI_CHAT_KEY","model":"gemini-3.5-flash-lite"},
+			"plan":{"provider":"gemini","account":"google-B","project":"friday-plan-B","credential":"GEMINI_PLAN_KEY","model":"gemini-helium"},
+			"live":{"provider":"gemini","account":"google-C","project":"friday-live-C","credential":"GEMINI_LIVE_KEY","model":"gemini-live-duplex-1","alternative_same_role":"gemini-live-1"},
+			"fallback":{"provider":"groq","account":"groq-D","project":"friday-rescue","credential":"GROQ_FALLBACK_KEY","model":"openai/gpt-oss-20b"}
+		},
+		"fallback_on":["timeout_before_output","429","502","503","504"],
+		"fallback_from":["chat","plan"],
+		"fallback_modalities":["text"],
+		"max_fallbacks":1,
+		"allow_cross_account_rotation":false,
+		"allow_unattended_media":false
+	}`))
 }
 
 func defaultDBPath() string {

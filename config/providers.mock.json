@@ -1,0 +1,41 @@
+{
+  "mode": "mock",
+  "allow_paid": false,
+  "roles": {
+    "chat": {
+      "provider": "gemini",
+      "account": "google-A",
+      "project": "friday-chat-A",
+      "credential": "GEMINI_CHAT_KEY",
+      "model": "gemini-3.5-flash-lite"
+    },
+    "plan": {
+      "provider": "gemini",
+      "account": "google-B",
+      "project": "friday-plan-B",
+      "credential": "GEMINI_PLAN_KEY",
+      "model": "gemini-helium"
+    },
+    "live": {
+      "provider": "gemini",
+      "account": "google-C",
+      "project": "friday-live-C",
+      "credential": "GEMINI_LIVE_KEY",
+      "model": "gemini-live-duplex-1",
+      "alternative_same_role": "gemini-live-1"
+    },
+    "fallback": {
+      "provider": "groq",
+      "account": "groq-D",
+      "project": "friday-rescue",
+      "credential": "GROQ_FALLBACK_KEY",
+      "model": "openai/gpt-oss-20b"
+    }
+  },
+  "fallback_on": ["timeout_before_output", "429", "502", "503", "504"],
+  "fallback_from": ["chat", "plan"],
+  "fallback_modalities": ["text"],
+  "max_fallbacks": 1,
+  "allow_cross_account_rotation": false,
+  "allow_unattended_media": false
+}
