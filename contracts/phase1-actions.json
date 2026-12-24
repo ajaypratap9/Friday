@@ -1,0 +1,42 @@
+{
+  "contract_version": "1.0.0",
+  "phase": 1,
+  "actions": {
+    "workspace.open_sample": {
+      "input": {
+        "operation": "workspace.open_sample",
+        "fixture_id": "sample.txt",
+        "request_id": "string (required, non-empty)",
+        "dry_run": "boolean (default false)"
+      },
+      "policy": {
+        "allowed_fixture": "fixtures/sample.txt",
+        "require_canonical_match": true,
+        "require_sha256_match": true,
+        "forbid_path_traversal": true,
+        "allow_network": false,
+        "allow_privilege_escalation": false
+      },
+      "failure_states": [
+        "INVALID_OPERATION",
+        "UNAUTHORIZED_TARGET",
+        "FIXTURE_MISSING_OR_CORRUPT",
+        "NO_SESSION_BUS",
+        "NO_DEFAULT_VIEWER",
+        "LAUNCH_FAILED"
+      ],
+      "output_receipt": {
+        "request_id": "string",
+        "operation": "workspace.open_sample",
+        "fixture_path": "string",
+        "sha256": "64-char hex digest",
+        "viewer": "string",
+        "verification": "verified_visible | launched_display_unverified | dry_run_verified",
+        "status_message": "string",
+        "timestamp_ms": "integer (from injectable Clock)",
+        "rollback": "string (remove temporary launcher/close viewer; original fixture unmodified)"
+      }
+    }
+  },
+  "capability_states": ["supported", "denied", "unavailable", "unknown"]
+}

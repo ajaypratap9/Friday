@@ -1,0 +1,3 @@
+project=friday-demo-project
+status=clean-baseline
+version=1

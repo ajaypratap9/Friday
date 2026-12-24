@@ -1,0 +1,15 @@
+{
+  "simulated": true,
+  "task_id": "T17-SIM",
+  "operation": "project.preview",
+  "project": "beunwrapd-fixture",
+  "revision": "demo-r1",
+  "state": "succeeded",
+  "published": false,
+  "measurements": [
+    {"viewport_px": 360, "client_width": 360, "scroll_width": 372, "overflow_px": 12},
+    {"viewport_px": 390, "client_width": 390, "scroll_width": 390, "overflow_px": 0},
+    {"viewport_px": 1440, "client_width": 1440, "scroll_width": 1440, "overflow_px": 0}
+  ],
+  "finding": "Simulated overflow detected at 360px (12px); zero production writes."
+}

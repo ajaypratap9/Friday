@@ -1,0 +1,4 @@
+FRIDAY • Phase 1 Sample Workspace Fixture
+Fixture ID: sample.txt
+Purpose: Verify one reversible desktop action (workspace.open_sample) bound strictly to this local file.
+Status: Safe synthetic fixture — no personal data, credentials, or external side effects.

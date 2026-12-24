@@ -1,0 +1,34 @@
+{
+  "simulated": true,
+  "description": "Phase 1 fake device fixtures for offline continuity and failure-state drills",
+  "devices": [
+    {
+      "device_id": "sim-android-01",
+      "name": "Android Test Phone (Simulated)",
+      "platform": "android",
+      "state": "active",
+      "mode": "active",
+      "last_seen_utc": "2026-12-24T15:20:00Z",
+      "capabilities": ["chat", "notifications", "approvals"]
+    },
+    {
+      "device_id": "sim-linux-02",
+      "name": "Linux Test Desktop (Simulated)",
+      "platform": "linux",
+      "state": "available",
+      "mode": "wake_only",
+      "last_seen_utc": "2026-12-24T15:19:30Z",
+      "capabilities": ["open_sample", "manual_stop"]
+    },
+    {
+      "device_id": "sim-laptop-offline",
+      "name": "Personal Laptop Offline (Simulated)",
+      "platform": "linux",
+      "state": "unreachable",
+      "mode": "wake_only",
+      "last_seen_utc": "2026-12-24T13:10:00Z",
+      "reason": "HEARTBEAT_EXPIRED",
+      "capabilities": ["local_files_unavailable"]
+    }
+  ]
+}
