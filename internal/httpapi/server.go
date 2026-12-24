@@ -16,6 +16,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ajay/friday/internal/auth"
+	"github.com/ajay/friday/internal/devices"
 	"github.com/ajay/friday/internal/store"
 	"github.com/ajay/friday/internal/tasks"
 )
@@ -88,6 +90,8 @@ func ValidateListenAddress(addr string, allowNonLoopback bool, tlsCert, tlsKey s
 type Server struct {
 	store        *store.Store
 	tasks        *tasks.Service
+	authSvc      *auth.Service
+	devices      *devices.Service
 	auth         Authenticator
 	logger       *slog.Logger
 	shuttingDown atomic.Bool
@@ -95,19 +99,21 @@ type Server struct {
 }
 
 // NewServer constructs a configured HTTP handler for fridayd.
-func NewServer(st *store.Store, auth Authenticator, logger *slog.Logger) *Server {
-	if auth == nil {
-		auth = FailClosedAuthenticator{}
+func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger) *Server {
+	if authenticator == nil {
+		authenticator = FailClosedAuthenticator{}
 	}
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 	s := &Server{
-		store:  st,
-		tasks:  tasks.NewService(st),
-		auth:   auth,
-		logger: logger,
-		mux:    http.NewServeMux(),
+		store:   st,
+		tasks:   tasks.NewService(st),
+		authSvc: auth.NewService(st),
+		devices: devices.NewService(st),
+		auth:    authenticator,
+		logger:  logger,
+		mux:     http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -146,7 +152,20 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 
+	// Pairing claim and session refresh authenticate via single-use challenge proof / refresh secret.
+	s.mux.HandleFunc("POST /v1/pairings/{id}/claim", s.handleClaimPairing)
+	s.mux.HandleFunc("POST /v1/sessions/refresh", s.handleRefreshSession)
+
 	s.mux.HandleFunc("GET /v1/diagnostics", s.requireAuth(s.handleDiagnostics))
+	s.mux.HandleFunc("POST /v1/pairings", s.requireAuth(s.handleCreatePairing))
+	s.mux.HandleFunc("POST /v1/pairings/{id}/approve", s.requireAuth(s.handleApprovePairing))
+	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.handleListDevices))
+	s.mux.HandleFunc("PUT /v1/devices/self/capabilities", s.requireAuth(s.handleUpdateCapabilities))
+	s.mux.HandleFunc("POST /v1/devices/self/heartbeat", s.requireAuth(s.handleHeartbeat))
+	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAuth(s.handleRevokeDevice))
+	s.mux.HandleFunc("POST /v1/grants", s.requireAuth(s.handleIssueGrant))
+	s.mux.HandleFunc("POST /v1/decisions", s.requireAuth(s.handleSubmitDecision))
+
 	s.mux.HandleFunc("POST /v1/tasks", s.requireAuth(s.handleCreateTask))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAuth(s.handleGetTask))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.requireAuth(s.handleCancelTask))
@@ -182,7 +201,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	count, err := s.store.MigrationCount(r.Context())
-	if err != nil || count < 2 {
+	if err != nil || count < store.ExpectedMigrationCount() {
 		writeErr(w, http.StatusServiceUnavailable, "STORE_NOT_READY", "database unavailable")
 		return
 	}
@@ -206,6 +225,161 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request, owner
 	})
 }
 
+func (s *Server) handleCreatePairing(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var body struct {
+		DeviceName string `json:"device_name"`
+	}
+	if r.ContentLength > 0 {
+		if !decodeBoundedJSON(w, r, &body) {
+			return
+		}
+	}
+	chal, err := s.authSvc.CreatePairingChallenge(r.Context(), owner, body.DeviceName)
+	if errors.Is(err, auth.ErrRecoveryRequired) {
+		writeErr(w, http.StatusConflict, "RECOVERY_REQUIRED", err.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "PAIRING_CREATE_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, chal)
+}
+
+func (s *Server) handleClaimPairing(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		writeErr(w, http.StatusServiceUnavailable, "SHUTTING_DOWN", "service is shutting down")
+		return
+	}
+	var in auth.ClaimPairingInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.PairingID = r.PathValue("id")
+	res, err := s.authSvc.ClaimPairing(r.Context(), in)
+	if err != nil {
+		s.writeAuthErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleApprovePairing(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var in auth.ApprovePairingInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.Owner = owner
+	in.PairingID = r.PathValue("id")
+	sess, err := s.authSvc.ApprovePairing(r.Context(), in)
+	if err != nil {
+		s.writeAuthErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		writeErr(w, http.StatusServiceUnavailable, "SHUTTING_DOWN", "service is shutting down")
+		return
+	}
+	var body struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if !decodeBoundedJSON(w, r, &body) {
+		return
+	}
+	sess, err := s.authSvc.RefreshSession(r.Context(), body.RefreshToken)
+	if err != nil {
+		s.writeAuthErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	list, err := s.devices.ListDevices(r.Context(), owner)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "DEVICES_QUERY_ERROR", "failed to list devices")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": list})
+}
+
+func (s *Server) handleUpdateCapabilities(w http.ResponseWriter, r *http.Request, owner, device string) {
+	var in devices.CapabilitiesInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	view, err := s.devices.UpdateCapabilities(r.Context(), owner, device, in)
+	if err != nil {
+		s.writeDeviceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, owner, device string) {
+	view, err := s.devices.RecordHeartbeat(r.Context(), owner, device)
+	if err != nil {
+		s.writeDeviceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	targetID := r.PathValue("id")
+	var body struct {
+		Confirm bool   `json:"confirm"`
+		Reason  string `json:"reason"`
+	}
+	if r.ContentLength > 0 {
+		if !decodeBoundedJSON(w, r, &body) {
+			return
+		}
+	}
+	if !body.Confirm && r.URL.Query().Get("confirm") != "true" {
+		writeErr(w, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "device revocation requires owner confirmation")
+		return
+	}
+	rep, err := s.authSvc.RevokeDevice(r.Context(), owner, targetID, body.Reason)
+	if err != nil {
+		s.writeAuthErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleIssueGrant(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var in auth.GrantInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.Owner = owner
+	grant, err := s.authSvc.IssueGrant(r.Context(), in)
+	if err != nil {
+		s.writeAuthErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, grant)
+}
+
+func (s *Server) handleSubmitDecision(w http.ResponseWriter, r *http.Request, owner, device string) {
+	var in auth.DecisionInput
+	if !decodeBoundedJSON(w, r, &in) {
+		return
+	}
+	in.Owner = owner
+	in.Device = device
+	if err := s.authSvc.SubmitDecision(r.Context(), in); err != nil {
+		writeErr(w, http.StatusConflict, "DECISION_CONFLICT", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"decision_id": in.DecisionID, "status": "recorded"})
+}
+
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner, _ string) {
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idemKey == "" {
@@ -218,6 +392,16 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 	}
 	in.Owner = owner
 	in.RequestKey = idemKey
+
+	// Check paired target device readiness so wake-only/stale devices wait cleanly and revoked targets fail closed.
+	if readiness, err := s.devices.CheckDispatchAvailability(r.Context(), owner, in.Target); err == nil && !readiness.Available {
+		if readiness.Reason == "DEVICE_REVOKED" {
+			writeErr(w, http.StatusForbidden, "DEVICE_REVOKED", "target device is revoked")
+			return
+		}
+		in.InitialState = "waiting_device"
+		in.InitialReason = readiness.Reason
+	}
 
 	res, err := s.tasks.CreateTask(r.Context(), in)
 	if err != nil {
@@ -344,6 +528,36 @@ func (s *Server) handleReconcileStep(w http.ResponseWriter, r *http.Request, own
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reconciled"})
+}
+
+func (s *Server) writeAuthErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, auth.ErrPairingNotFound), errors.Is(err, auth.ErrDeviceNotFound):
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+	case errors.Is(err, auth.ErrPairingExpired):
+		writeErr(w, http.StatusGone, "PAIRING_EXPIRED", err.Error())
+	case errors.Is(err, auth.ErrPairingAlreadyUsed):
+		writeErr(w, http.StatusConflict, "PAIRING_ALREADY_USED", err.Error())
+	case errors.Is(err, auth.ErrInvalidProof), errors.Is(err, auth.ErrInvalidShortCode), errors.Is(err, auth.ErrWakeOnlyRestricted):
+		writeErr(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+	case errors.Is(err, auth.ErrDeviceRevoked), errors.Is(err, auth.ErrTokenExpired), errors.Is(err, auth.ErrTokenReused):
+		writeErr(w, http.StatusUnauthorized, "SESSION_INVALID", err.Error())
+	default:
+		writeErr(w, http.StatusBadRequest, "AUTH_ERROR", err.Error())
+	}
+}
+
+func (s *Server) writeDeviceErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, devices.ErrDeviceNotFound):
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+	case errors.Is(err, devices.ErrDeviceRevoked):
+		writeErr(w, http.StatusForbidden, "DEVICE_REVOKED", err.Error())
+	case errors.Is(err, devices.ErrStaleRevision):
+		writeErr(w, http.StatusConflict, "STALE_REVISION", err.Error())
+	default:
+		writeErr(w, http.StatusBadRequest, "INVALID_CAPABILITIES", err.Error())
+	}
 }
 
 func (s *Server) writeTaskErr(w http.ResponseWriter, err error) {

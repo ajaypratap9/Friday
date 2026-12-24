@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/clock"
 	"github.com/ajay/friday/internal/httpapi"
 	"github.com/ajay/friday/internal/store"
@@ -39,6 +40,12 @@ func run(args []string) error {
 	devToken := fs.String("dev-token", "", "local dev bearer token (fallback: FRIDAY_DEV_TOKEN)")
 	shutdownTimeout := fs.Duration("shutdown-timeout", 10*time.Second, "graceful HTTP shutdown deadline")
 	runDrill := fs.Bool("drill", false, "run deterministic Phase 2 drill on an isolated temp DB and exit")
+	runDrillPhase3 := fs.Bool("drill-phase3", false, "run deterministic Phase 3 pairing/revocation drill and exit")
+	bootstrapOwner := fs.String("bootstrap-owner", "", "enroll first owner via trusted local admin session and exit")
+	bootstrapName := fs.String("bootstrap-name", "Owner", "display name for --bootstrap-owner")
+	bootstrapCredID := fs.String("bootstrap-cred-id", "passkey-primary", "passkey credential ID for --bootstrap-owner")
+	bootstrapPubPEM := fs.String("bootstrap-pub-pem", "", "passkey PKIX PEM file path for --bootstrap-owner")
+	bootstrapKind := fs.String("bootstrap-kind", "passkey_ed25519", "passkey kind: passkey_ed25519 or passkey_p256")
 	backupTo := fs.String("backup-to", "", "write consistent online SQLite snapshot to path and exit")
 	restoreVerify := fs.String("restore-verify", "", "restore snapshot into isolated temp path, verify integrity, fence stale leases, and exit")
 	if err := fs.Parse(args); err != nil {
@@ -48,6 +55,9 @@ func run(args []string) error {
 	ctx := context.Background()
 	if *runDrill {
 		return executeDrill(ctx)
+	}
+	if *runDrillPhase3 {
+		return executePhase3Drill(ctx)
 	}
 	if *restoreVerify != "" {
 		return executeRestoreVerify(ctx, *restoreVerify)
@@ -62,6 +72,9 @@ func run(args []string) error {
 	if err := st.Migrate(ctx); err != nil {
 		return err
 	}
+	if *bootstrapOwner != "" {
+		return executeBootstrapOwner(ctx, st, *bootstrapOwner, *bootstrapName, *bootstrapCredID, *bootstrapPubPEM, *bootstrapKind)
+	}
 	if *backupTo != "" {
 		return st.BackupTo(ctx, *backupTo)
 	}
@@ -70,7 +83,8 @@ func run(args []string) error {
 		return err
 	}
 
-	var auth httpapi.Authenticator = httpapi.FailClosedAuthenticator{}
+	authSvc := auth.NewService(st)
+	var devFallback auth.FallbackAuthenticator
 	token := *devToken
 	if token == "" {
 		token = os.Getenv("FRIDAY_DEV_TOKEN")
@@ -82,15 +96,20 @@ func run(args []string) error {
 		if err := st.EnsureOwner(ctx, *devOwner, "Dev Owner"); err != nil {
 			return fmt.Errorf("ensure dev owner: %w", err)
 		}
-		auth = httpapi.DevTokenAuthenticator{
+		devFallback = httpapi.DevTokenAuthenticator{
 			Owner:  *devOwner,
 			Device: "dev-loopback",
 			Token:  token,
 		}
 	}
 
+	authenticator := auth.DeviceSessionAuthenticator{
+		Service:     authSvc,
+		DevFallback: devFallback,
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	api := httpapi.NewServer(st, auth, logger)
+	api := httpapi.NewServer(st, authenticator, logger)
 
 	httpSrv := &http.Server{
 		Addr:              *listen,
@@ -136,6 +155,23 @@ func run(args []string) error {
 	}
 }
 
+func executeBootstrapOwner(ctx context.Context, st *store.Store, owner, name, credID, pubPath, kind string) error {
+	if pubPath == "" {
+		return errors.New("--bootstrap-pub-pem is required")
+	}
+	rawPEM, err := os.ReadFile(pubPath)
+	if err != nil {
+		return fmt.Errorf("read passkey PEM: %w", err)
+	}
+	res, err := auth.NewService(st).BootstrapOwner(ctx, owner, name, credID, string(rawPEM), kind)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(res)
+}
+
 func executeDrill(ctx context.Context) error {
 	tmpDir, err := os.MkdirTemp("", "friday-phase2-drill-*")
 	if err != nil {
@@ -154,6 +190,32 @@ func executeDrill(ctx context.Context) error {
 		return err
 	}
 	rep, err := tasks.RunPhase2Drill(ctx, st, clk, "drill-owner")
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rep)
+}
+
+func executePhase3Drill(ctx context.Context) error {
+	tmpDir, err := os.MkdirTemp("", "friday-phase3-drill-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	clk := clock.NewFakeClock(0)
+	st, err := store.Open(ctx, filepath.Join(tmpDir, "drill-p3.db"), clk, store.DefaultBudgetPolicy())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.Migrate(ctx); err != nil {
+		return err
+	}
+	rep, err := auth.RunPhase3Drill(ctx, st, clk)
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,9 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/clock"
 	"github.com/ajay/friday/internal/httpapi"
 	"github.com/ajay/friday/internal/store"
@@ -28,20 +32,32 @@ func setupHTTPTest(t *testing.T) (*httpapi.Server, *clock.FakeClock, *store.Stor
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if err := st.EnsureOwner(ctx, "test-owner", "Test Owner"); err != nil {
-		t.Fatalf("owner: %v", err)
+	authSvc := auth.NewService(st)
+	ownerPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	ownerPEM, _ := auth.EncodeEd25519PublicKeyPEM(ownerPub)
+	if _, err := authSvc.BootstrapOwner(ctx, "test-owner", "Test Owner", "pk-http", ownerPEM, "passkey_ed25519"); err != nil {
+		t.Fatalf("bootstrap: %v", err)
 	}
-	auth := httpapi.DevTokenAuthenticator{
-		Owner:  "test-owner",
-		Device: "test-dev",
-		Token:  "test-bearer-secret",
+	authenticator := auth.DeviceSessionAuthenticator{
+		Service: authSvc,
+		DevFallback: httpapi.DevTokenAuthenticator{
+			Owner:  "test-owner",
+			Device: "test-dev",
+			Token:  "test-bearer-secret",
+		},
 	}
-	return httpapi.NewServer(st, auth, nil), clk, st
+	return httpapi.NewServer(st, authenticator, nil), clk, st
 }
 
 func authedReq(method, url string, body []byte) *http.Request {
+	return authedWithToken(method, url, body, "test-bearer-secret")
+}
+
+func authedWithToken(method, url string, body []byte, token string) *http.Request {
 	req := httptest.NewRequest(method, url, bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer test-bearer-secret")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	return req
 }
@@ -79,7 +95,6 @@ func TestHTTPFailClosedAndLoopbackValidation(t *testing.T) {
 func TestHTTPEndToEndTaskLifecycleAndBounds(t *testing.T) {
 	srv, clk, _ := setupHTTPTest(t)
 
-	// Health & readiness probes succeed without auth.
 	for _, path := range []string{"/healthz", "/readyz"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
@@ -88,7 +103,6 @@ func TestHTTPEndToEndTaskLifecycleAndBounds(t *testing.T) {
 		}
 	}
 
-	// Oversized request (>64 KiB) returns 413 Payload Too Large.
 	bigBody := []byte(`{"operation":"fixture.echo","target":"cloud-worker","revision":"r1","payload":{"data":"` + strings.Repeat("a", 70*1024) + `"}}`)
 	bigReq := authedReq("POST", "/v1/tasks", bigBody)
 	bigReq.Header.Set("Idempotency-Key", "big-1")
@@ -98,7 +112,6 @@ func TestHTTPEndToEndTaskLifecycleAndBounds(t *testing.T) {
 		t.Fatalf("expected 413 for oversized body, got %d", bigRec.Code)
 	}
 
-	// Valid task creation returns 202 and durable initial event.
 	validBody := []byte(`{"operation":"project.preview","target":"cloud-worker","project":"beunwrapd-fixture","revision":"demo-r1"}`)
 	createReq := authedReq("POST", "/v1/tasks", validBody)
 	createReq.Header.Set("Idempotency-Key", "http-task-1")
@@ -110,7 +123,6 @@ func TestHTTPEndToEndTaskLifecycleAndBounds(t *testing.T) {
 	var created tasks.CreateTaskResult
 	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
 
-	// Claim step.
 	claimRec := httptest.NewRecorder()
 	srv.ServeHTTP(claimRec, authedReq("POST", "/v1/steps/claim", []byte(`{"worker":"w-http"}`)))
 	if claimRec.Code != http.StatusOK {
@@ -119,7 +131,6 @@ func TestHTTPEndToEndTaskLifecycleAndBounds(t *testing.T) {
 	var claimed tasks.ClaimedStep
 	_ = json.Unmarshal(claimRec.Body.Bytes(), &claimed)
 
-	// Expire lease and reclaim generation 2.
 	clk.AdvanceMS(61_000)
 	claim2Rec := httptest.NewRecorder()
 	srv.ServeHTTP(claim2Rec, authedReq("POST", "/v1/steps/claim", []byte(`{"worker":"w-http-2"}`)))
@@ -127,7 +138,6 @@ func TestHTTPEndToEndTaskLifecycleAndBounds(t *testing.T) {
 		t.Fatalf("expected 200 on gen2 claim, got %d", claim2Rec.Code)
 	}
 
-	// Stale generation 1 receipt returns 409 Conflict.
 	staleBody, _ := json.Marshal(map[string]any{
 		"worker":        "w-http",
 		"generation":    claimed.Generation,
@@ -141,11 +151,96 @@ func TestHTTPEndToEndTaskLifecycleAndBounds(t *testing.T) {
 		t.Fatalf("expected 409 for stale generation receipt, got %d (%s)", staleRec.Code, staleRec.Body.String())
 	}
 
-	// Shutdown readiness check flips to 503.
 	srv.BeginShutdown()
 	readyRec := httptest.NewRecorder()
 	srv.ServeHTTP(readyRec, httptest.NewRequest("GET", "/readyz", nil))
 	if readyRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 after BeginShutdown, got %d", readyRec.Code)
+	}
+}
+
+func TestHTTPPhase3PairingPresenceAndRevocation(t *testing.T) {
+	srv, clk, _ := setupHTTPTest(t)
+
+	// 1. Trusted owner issues QR pairing challenge.
+	pairRec := httptest.NewRecorder()
+	srv.ServeHTTP(pairRec, authedReq("POST", "/v1/pairings", []byte(`{"device_name":"Ajay Laptop"}`)))
+	if pairRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on pairing create, got %d (%s)", pairRec.Code, pairRec.Body.String())
+	}
+	var chal auth.PairingChallenge
+	_ = json.Unmarshal(pairRec.Body.Bytes(), &chal)
+
+	// 2. New device claims pairing with Ed25519 signature.
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	pubPEM, _ := auth.EncodeEd25519PublicKeyPEM(pub)
+	sig := base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(chal.PairingID+"|"+chal.Challenge+"|Ajay Laptop")))
+	claimBody, _ := json.Marshal(map[string]any{
+		"challenge":           chal.Challenge,
+		"device_name":         "Ajay Laptop",
+		"platform":            "linux",
+		"public_key_pem":      pubPEM,
+		"challenge_signature": sig,
+		"requested_mode":      "wake_only",
+	})
+	claimRec := httptest.NewRecorder()
+	srv.ServeHTTP(claimRec, authedWithToken("POST", "/v1/pairings/"+chal.PairingID+"/claim", claimBody, ""))
+	if claimRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on claim, got %d (%s)", claimRec.Code, claimRec.Body.String())
+	}
+
+	// 3. Trusted owner approves pairing; second approve on same QR fails 409.
+	appBody, _ := json.Marshal(map[string]any{"short_code": chal.ShortCode, "device_id": "laptop-http", "approved_mode": "wake_only"})
+	appRec := httptest.NewRecorder()
+	srv.ServeHTTP(appRec, authedReq("POST", "/v1/pairings/"+chal.PairingID+"/approve", appBody))
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on approve, got %d (%s)", appRec.Code, appRec.Body.String())
+	}
+	var sess auth.ApprovedSession
+	_ = json.Unmarshal(appRec.Body.Bytes(), &sess)
+
+	dupAppRec := httptest.NewRecorder()
+	srv.ServeHTTP(dupAppRec, authedReq("POST", "/v1/pairings/"+chal.PairingID+"/approve", appBody))
+	if dupAppRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate approve, got %d", dupAppRec.Code)
+	}
+
+	// 4. Targeting wake_only device creates task in waiting_device state with reason DEVICE_WAKE_ONLY.
+	taskReq := authedWithToken("POST", "/v1/tasks", []byte(`{"operation":"workspace.open_sample","target":"laptop-http","revision":"r1"}`), sess.AccessToken)
+	taskReq.Header.Set("Idempotency-Key", "wake-only-task-1")
+	taskRec := httptest.NewRecorder()
+	srv.ServeHTTP(taskRec, taskReq)
+	if taskRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on wake_only task, got %d (%s)", taskRec.Code, taskRec.Body.String())
+	}
+	var tr tasks.CreateTaskResult
+	_ = json.Unmarshal(taskRec.Body.Bytes(), &tr)
+	if tr.State != "waiting_device" || tr.Reason != "DEVICE_WAKE_ONLY" {
+		t.Fatalf("expected waiting_device + DEVICE_WAKE_ONLY, got %+v", tr)
+	}
+
+	// 5. Device upgrades capabilities to remote_ready (rev=2), heartbeat expires past 90s -> last_seen.
+	capRec := httptest.NewRecorder()
+	srv.ServeHTTP(capRec, authedWithToken("PUT", "/v1/devices/self/capabilities", []byte(`{"revision":2,"mode":"remote_ready","capabilities":["open_sample"]}`), sess.AccessToken))
+	if capRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on capability update, got %d (%s)", capRec.Code, capRec.Body.String())
+	}
+	clk.AdvanceMS(95_000)
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, authedWithToken("GET", "/v1/devices", nil, sess.AccessToken))
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"presence_status":"last_seen"`) {
+		t.Fatalf("expected last_seen status past 90s, got %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	// 6. Owner revokes laptop-http -> cached bearer token immediately fails with 401.
+	revRec := httptest.NewRecorder()
+	srv.ServeHTTP(revRec, authedReq("DELETE", "/v1/devices/laptop-http", []byte(`{"confirm":true,"reason":"test-revoke"}`)))
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on revoke, got %d (%s)", revRec.Code, revRec.Body.String())
+	}
+	afterRevRec := httptest.NewRecorder()
+	srv.ServeHTTP(afterRevRec, authedWithToken("GET", "/v1/devices", nil, sess.AccessToken))
+	if afterRevRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after revocation, got %d", afterRevRec.Code)
 	}
 }

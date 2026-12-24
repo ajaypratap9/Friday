@@ -276,6 +276,21 @@ func (s *Store) MigrationCount(ctx context.Context) (int, error) {
 	return count, err
 }
 
+// ExpectedMigrationCount returns the number of embedded SQL migration files.
+func ExpectedMigrationCount() int {
+	entries, err := fs.ReadDir(migrationFiles, "migrations")
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			count++
+		}
+	}
+	return count
+}
+
 // EnsureOwner ensures an owner row exists in owners (used in tests and explicit owner setup).
 func (s *Store) EnsureOwner(ctx context.Context, owner, displayName string) error {
 	now := s.clock.NowUnixMS()

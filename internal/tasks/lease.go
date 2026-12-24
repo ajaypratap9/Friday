@@ -58,6 +58,8 @@ type CreateTaskInput struct {
 	Payload       json.RawMessage `json:"payload,omitempty"`
 	TTLSeconds    int64           `json:"ttl_seconds,omitempty"`
 	StepName      string          `json:"step_name,omitempty"`
+	InitialState  string          `json:"-"`
+	InitialReason string          `json:"-"`
 }
 
 // CreateTaskResult reports the persisted durable task state.
@@ -267,20 +269,27 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (CreateTas
 	taskID := "T-" + uuid.NewString()[:12]
 	opKey := taskID + "." + stepName + ".r0"
 
+	initialState := "queued"
+	if in.InitialState == "waiting_device" || in.InitialState == "waiting_approval" {
+		initialState = in.InitialState
+	}
+
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO tasks(owner, task, request_key, request_digest, state, expires, operation, target, project, input_revision, payload_json, reason, created_utc, updated_utc, version)
-		 VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, '', ?, ?, 1)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
 		in.Owner,
 		taskID,
 		in.RequestKey,
 		digest,
+		initialState,
 		expires,
 		in.Operation,
 		in.Target,
 		in.Project,
 		in.InputRevision,
 		payloadStr,
+		in.InitialReason,
 		now,
 		now,
 	); err != nil {
@@ -337,9 +346,10 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (CreateTas
 
 	return CreateTaskResult{
 		TaskID:       taskID,
-		State:        "queued",
+		State:        initialState,
 		Seq:          seq,
 		Deduplicated: false,
+		Reason:       in.InitialReason,
 	}, nil
 }
 

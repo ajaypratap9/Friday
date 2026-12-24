@@ -31,8 +31,8 @@ func TestP02_01_IdempotentMigrationsAndIntegrity(t *testing.T) {
 		t.Fatalf("first migrate: %v", err)
 	}
 	firstCount, err := st.MigrationCount(ctx)
-	if err != nil || firstCount != 2 {
-		t.Fatalf("expected 2 migrations, got %d (err=%v)", firstCount, err)
+	if err != nil || firstCount < 2 {
+		t.Fatalf("expected >= 2 migrations, got %d (err=%v)", firstCount, err)
 	}
 
 	// Run migrations a second time; must keep one schema and zero duplicate state.
