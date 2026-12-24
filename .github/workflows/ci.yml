@@ -1,0 +1,35 @@
+name: FRIDAY Personal CI
+
+on:
+  push:
+    branches: [main, "phase*"]
+  pull_request:
+
+jobs:
+  linux-rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clients/linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  plan-consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run build-plan offline checks if present
+        run: |
+          if [ -f FRIDAY-Build-Plan/tools/check_plan.py ]; then
+            cd FRIDAY-Build-Plan
+            python3 tools/check_plan.py
+            python3 tools/storage_budget.py
+          else
+            echo "FRIDAY-Build-Plan archive not tracked in this repo; skipping external plan check."
+          fi

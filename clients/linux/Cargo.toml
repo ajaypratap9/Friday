@@ -1,0 +1,18 @@
+[package]
+name = "friday-linux"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+description = "FRIDAY personal Linux client: Phase 1 hardware diagnostics and reversible workspace action"
+publish = false
+
+[lib]
+name = "friday_linux"
+path = "lib.rs"
+
+[[bin]]
+name = "friday-linux"
+path = "main.rs"
+
+[dependencies]
