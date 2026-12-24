@@ -456,6 +456,51 @@ class Phase7AcceptanceTest {
     }
 
     @Test
+    fun teammateSubsequentLoginsDoNotCreateSecondWelcomeChat() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        SessionStore.clearAllForTests(ctx)
+        val (db, dbFile) = openTempRoom("teammate-relogin")
+        try {
+            var authKey by mutableStateOf("tok-1")
+            composeRule.setContent {
+                FridayTheme {
+                    val session = AdminSession(
+                        owner = "team:rahul",
+                        username = "rahul",
+                        displayName = "Rahul Team",
+                        role = "teammate",
+                        accessToken = authKey,
+                        coordinatorUrl = "http://127.0.0.1:18080",
+                        isLiveCoordinator = false,
+                    )
+                    FridayAdminShell(db = db, session = session, isTeammateMode = true, onSignOut = {})
+                }
+            }
+            composeRule.waitUntil(timeoutMillis = 3_000) {
+                runCatching {
+                    composeRule.onNodeWithText(
+                        "I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+                    ).assertIsDisplayed()
+                    true
+                }.getOrDefault(false)
+            }
+            // Simulate sign-out & second login: SessionStore.clear MUST preserve one-time welcome flag.
+            SessionStore.clear(ctx)
+            assertTrue(SessionStore.hasShownTeammateWelcome(ctx))
+            authKey = "tok-2"
+            composeRule.waitForIdle()
+            kotlinx.coroutines.runBlocking {
+                val threads = db.threadDao().listThreadsOnce()
+                assertEquals("Must create exactly one welcome thread ever across logins", 1, threads.size)
+            }
+        } finally {
+            SessionStore.clearAllForTests(ctx)
+            db.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
     fun phase8MemoryEditorShowsFactsWhyAndReminderShift() {
         val (db, dbFile) = openTempRoom("phase8-ui")
         try {

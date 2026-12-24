@@ -333,23 +333,34 @@ fun FridayAdminShell(
         }
     }
 
-    LaunchedEffect(useLiveServer, session.accessToken, isTeammateMode) {
+    LaunchedEffect(isTeammateMode) {
         if (!isTeammateMode) {
             incomingCoordinator.registerTelecomAccount(context)
             incomingSnapshot = incomingCoordinator.snapshot
-        }
-        if (isTeammateMode) {
+        } else {
             if (!NotificationHelper.hasNotificationPermission(context) &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             ) {
                 notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
-            if (!SessionStore.hasShownTeammateWelcome(context, session.username)) {
+            val existingThreads = db.threadDao().listThreadsOnce()
+            val hadLegacyWelcome = existingThreads.any { it.title == "Welcome to FRIDAY" }
+            db.threadDao().deleteLegacyDuplicateWelcomes()
+            db.messageDao().deleteLegacyDuplicateWelcomeMessages()
+            if (hadLegacyWelcome) {
+                SessionStore.markTeammateWelcomeShown(context)
+            } else if (!SessionStore.hasShownTeammateWelcome(context) &&
+                existingThreads.isEmpty() &&
+                db.messageDao().findById("MSG-WELCOME-ONCE") == null
+            ) {
+                SessionStore.markTeammateWelcomeShown(context)
+                val welcomeThreadId = "thread-welcome-once"
                 val now = System.currentTimeMillis()
                 val welcomeBody = "I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+                activeThreadId = welcomeThreadId
                 db.threadDao().upsert(
                     ChatThreadEntity(
-                        threadId = activeThreadId,
+                        threadId = welcomeThreadId,
                         title = "Welcome to FRIDAY",
                         lastPreview = welcomeBody,
                         createdUtc = now,
@@ -359,9 +370,9 @@ fun FridayAdminShell(
                 db.messageDao().upsertAll(
                     listOf(
                         MessageEntity(
-                            messageId = "WELCOME-${session.username}-$now",
-                            threadId = activeThreadId,
-                            clientId = "welcome-$now",
+                            messageId = "MSG-WELCOME-ONCE",
+                            threadId = welcomeThreadId,
+                            clientId = "welcome-once",
                             senderDevice = "friday-ai (onboarding)",
                             body = welcomeBody,
                             seq = now,
@@ -370,9 +381,11 @@ fun FridayAdminShell(
                         )
                     )
                 )
-                SessionStore.markTeammateWelcomeShown(context, session.username)
             }
         }
+    }
+
+    LaunchedEffect(useLiveServer, session.accessToken, isTeammateMode) {
         refreshCoordinatorState()
     }
 

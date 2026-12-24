@@ -45,13 +45,14 @@ class DeviceVerificationTest {
         @BeforeClass
         @JvmStatic
         fun resetSessionBeforeSuite() {
-            SessionStore.clearAllForTests(ApplicationProvider.getApplicationContext())
+            // Clear only active auth token so repeat logins never wipe the one-time welcome flag.
+            SessionStore.clear(ApplicationProvider.getApplicationContext())
         }
 
         @AfterClass
         @JvmStatic
         fun clearTestSessionAfterSuite() {
-            SessionStore.clearAllForTests(ApplicationProvider.getApplicationContext())
+            SessionStore.clear(ApplicationProvider.getApplicationContext())
         }
     }
 
@@ -271,9 +272,11 @@ class DeviceVerificationTest {
 
         if (BuildConfig.IS_TEAMMATE_APP) {
             composeRule.waitUntil(timeoutMillis = 10_000) {
-                composeRule.onAllNodesWithText(
+                val welcomeShown = composeRule.onAllNodesWithText(
                     "I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
                 ).fetchSemanticsNodes().isNotEmpty()
+                val regularGreetingShown = composeRule.onAllNodesWithText("Hii").fetchSemanticsNodes().isNotEmpty()
+                welcomeShown || regularGreetingShown
             }
             composeRule.onAllNodesWithText("Call").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
         } else {

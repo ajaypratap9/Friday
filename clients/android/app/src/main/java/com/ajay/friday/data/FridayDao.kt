@@ -43,6 +43,9 @@ interface MessageDao {
 
     @Query("UPDATE messages SET body = '', deletedUtc = :deletedUtc, seq = :seq, conflictNote = :conflictNote WHERE messageId = :messageId")
     suspend fun markTombstoned(messageId: String, deletedUtc: Long, seq: Long, conflictNote: String?)
+
+    @Query("DELETE FROM messages WHERE clientId LIKE 'welcome-%' AND messageId != 'MSG-WELCOME-ONCE'")
+    suspend fun deleteLegacyDuplicateWelcomeMessages()
 }
 
 @Dao
@@ -97,6 +100,9 @@ interface ThreadDao {
 
     @Query("SELECT * FROM chat_threads ORDER BY updatedUtc DESC")
     suspend fun listThreadsOnce(): List<ChatThreadEntity>
+
+    @Query("DELETE FROM chat_threads WHERE title = 'Welcome to FRIDAY' AND threadId != 'thread-welcome-once'")
+    suspend fun deleteLegacyDuplicateWelcomes()
 }
 
 @Dao

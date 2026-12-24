@@ -17,6 +17,7 @@ data class AdminSession(
  */
 object SessionStore {
     private const val PREFS_NAME = "friday_admin_session"
+    private const val ONBOARDING_PREFS_NAME = "friday_teammate_onboarding"
     private const val KEY_OWNER = "owner"
     private const val KEY_USERNAME = "username"
     private const val KEY_DISPLAY_NAME = "display_name"
@@ -25,6 +26,7 @@ object SessionStore {
     private const val KEY_COORDINATOR_URL = "coordinator_url"
     private const val KEY_LIVE = "is_live_coordinator"
     private const val KEY_TEAMMATE_WELCOME_PREFIX = "teammate_welcome_"
+    private const val KEY_TEAMMATE_WELCOME_ONCE = "teammate_welcome_shown_once"
     const val DEFAULT_COORDINATOR_URL = "http://127.0.0.1:18080"
 
     fun load(context: Context): AdminSession? {
@@ -78,20 +80,32 @@ object SessionStore {
             .apply()
     }
 
-    fun hasShownTeammateWelcome(context: Context, username: String): Boolean {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_TEAMMATE_WELCOME_PREFIX + username.lowercase(), false)
+    fun hasShownTeammateWelcome(context: Context): Boolean {
+        val onboardingPrefs = context.applicationContext.getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE)
+        if (onboardingPrefs.getBoolean(KEY_TEAMMATE_WELCOME_ONCE, false)) {
+            return true
+        }
+        // Migrate legacy per-username flag cleanly so existing logins never re-create a welcome chat.
+        val legacyPrefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val migrated = legacyPrefs.all.keys.any { it.startsWith(KEY_TEAMMATE_WELCOME_PREFIX) }
+        if (migrated) {
+            onboardingPrefs.edit().putBoolean(KEY_TEAMMATE_WELCOME_ONCE, true).commit()
+        }
+        return migrated
     }
 
-    fun markTeammateWelcomeShown(context: Context, username: String) {
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_TEAMMATE_WELCOME_PREFIX + username.lowercase(), true)
-            .apply()
+    fun markTeammateWelcomeShown(context: Context) {
+        context.applicationContext.getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_TEAMMATE_WELCOME_ONCE, true)
+            .commit()
     }
 
     fun clearAllForTests(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .clear()
-            .apply()
+            .commit()
+        context.applicationContext.getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .clear()
+            .commit()
     }
 }
