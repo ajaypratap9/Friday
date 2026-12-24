@@ -715,3 +715,91 @@ func TestHTTPPhase12UtilityCapabilitySyncAndStaleRevision(t *testing.T) {
 		t.Fatalf("expected 409 STALE_REVISION, got %d (%s)", stale.Code, stale.Body.String())
 	}
 }
+
+func TestHTTPPhase13ReviewedToolsAndTeammateForbidden(t *testing.T) {
+	srv, _, st := setupHTTPTest(t)
+	if err := st.EnsureOwner(context.Background(), "team:alice", "Alice Team"); err != nil {
+		t.Fatalf("ensure teammate owner: %v", err)
+	}
+	srv.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
+		Owner:       "team:alice",
+		Username:    "alice",
+		DisplayName: "Alice Team",
+		Role:        "teammate",
+		AccessToken: "team-alice-tok",
+	})
+
+	// Teammate is strictly blocked (403) from tool registry routes.
+	teamList := httptest.NewRecorder()
+	srv.ServeHTTP(teamList, authedWithToken("GET", "/v1/tools", nil, "team-alice-tok"))
+	if teamList.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for teammate GET /v1/tools, got %d", teamList.Code)
+	}
+
+	// Admin proposes a host package after disposable smoke test.
+	propBody := []byte(`{
+		"tool_id":"TOOL-HTTP-1",
+		"name":"libreoffice-calc",
+		"version":"24.2.5",
+		"publisher":"Document Foundation",
+		"license":"MPL-2.0",
+		"arch":"x86_64",
+		"sha256":"` + strings.Repeat("c", 64) + `",
+		"allowed_dirs":["/tmp/friday-jobs"],
+		"timeout_ms":15000,
+		"verify_cmd":"soffice --version",
+		"uninstall_instructions":"apt-get remove -y libreoffice-calc",
+		"install_scope":"host",
+		"smoke_tested":true,
+		"no_host_credentials":true
+	}`)
+	propRes := httptest.NewRecorder()
+	srv.ServeHTTP(propRes, authedReq("POST", "/v1/tools/propose", propBody))
+	if propRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on tool propose, got %d (%s)", propRes.Code, propRes.Body.String())
+	}
+	var proposed struct {
+		ToolID       string `json:"tool_id"`
+		ReviewDigest string `json:"review_digest"`
+		Status       string `json:"status"`
+	}
+	if err := json.Unmarshal(propRes.Body.Bytes(), &proposed); err != nil {
+		t.Fatalf("decode tool propose: %v", err)
+	}
+	if proposed.Status != "pending_review" || proposed.ReviewDigest == "" {
+		t.Fatalf("unexpected propose state: %+v", proposed)
+	}
+
+	// P13-04: Authorizing host execution BEFORE exact owner approval returns 403.
+	preAuth := httptest.NewRecorder()
+	srv.ServeHTTP(preAuth, authedReq("POST", "/v1/tools/TOOL-HTTP-1/authorize", []byte(`{"target_path":"/tmp/friday-jobs/a.xlsx","host_install":true}`)))
+	if preAuth.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 before owner approval, got %d (%s)", preAuth.Code, preAuth.Body.String())
+	}
+
+	// Exact digest approval enables execution strictly within allowed_dirs.
+	appRes := httptest.NewRecorder()
+	srv.ServeHTTP(appRes, authedReq("POST", "/v1/tools/TOOL-HTTP-1/approve", []byte(`{"review_digest":"`+proposed.ReviewDigest+`"}`)))
+	if appRes.Code != http.StatusOK {
+		t.Fatalf("expected 200 on exact approve, got %d (%s)", appRes.Code, appRes.Body.String())
+	}
+
+	okAuth := httptest.NewRecorder()
+	srv.ServeHTTP(okAuth, authedReq("POST", "/v1/tools/TOOL-HTTP-1/authorize", []byte(`{"target_path":"/tmp/friday-jobs/a.xlsx","host_install":true}`)))
+	if okAuth.Code != http.StatusOK {
+		t.Fatalf("expected 200 after exact approve, got %d (%s)", okAuth.Code, okAuth.Body.String())
+	}
+
+	oobAuth := httptest.NewRecorder()
+	srv.ServeHTTP(oobAuth, authedReq("POST", "/v1/tools/TOOL-HTTP-1/authorize", []byte(`{"target_path":"/etc/passwd","host_install":true}`)))
+	if oobAuth.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on out-of-bounds target_path, got %d", oobAuth.Code)
+	}
+
+	// Uninstall / revoke removes execution rights cleanly.
+	delRes := httptest.NewRecorder()
+	srv.ServeHTTP(delRes, authedReq("DELETE", "/v1/tools/TOOL-HTTP-1", nil))
+	if delRes.Code != http.StatusOK || !strings.Contains(delRes.Body.String(), `"status":"revoked"`) {
+		t.Fatalf("expected 200 revoked, got %d (%s)", delRes.Code, delRes.Body.String())
+	}
+}

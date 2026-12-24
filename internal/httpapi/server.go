@@ -29,6 +29,7 @@ import (
 	"github.com/ajay/friday/internal/policy"
 	"github.com/ajay/friday/internal/store"
 	"github.com/ajay/friday/internal/tasks"
+	"github.com/ajay/friday/internal/tools"
 )
 
 // MaxControlMessageBytes caps HTTP control payloads at 64 KiB per reference/vps.md.
@@ -117,6 +118,7 @@ type Server struct {
 	authSvc      *auth.Service
 	chatSvc      *chat.Service
 	devices      *devices.Service
+	tools        *tools.Service
 	router       *models.Router
 	live         *models.LiveSessionService
 	auth         Authenticator
@@ -168,6 +170,7 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		authSvc:   auth.NewService(st),
 		chatSvc: chat.NewService(st),
 		devices: devices.NewService(st),
+		tools:   tools.NewService(st),
 		live:    models.NewLiveSessionService(nil, st.Clock()),
 		auth:    authenticator,
 		logger:  logger,
@@ -275,6 +278,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/renew", s.requireAdmin(s.handleRenewStep))
 	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/receipt", s.requireAdmin(s.handleSubmitReceipt))
 	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/reconcile", s.requireAdmin(s.handleReconcileStep))
+
+	s.mux.HandleFunc("GET /v1/tools", s.requireAdmin(s.handleListTools))
+	s.mux.HandleFunc("POST /v1/tools/propose", s.requireAdmin(s.handleProposeTool))
+	s.mux.HandleFunc("POST /v1/tools/{id}/approve", s.requireAdmin(s.handleApproveTool))
+	s.mux.HandleFunc("POST /v1/tools/{id}/authorize", s.requireAdmin(s.handleAuthorizeTool))
+	s.mux.HandleFunc("DELETE /v1/tools/{id}", s.requireAdmin(s.handleRevokeTool))
 }
 
 func (s *Server) authenticateWithRole(r *http.Request) (owner, device, role string, ok bool) {
