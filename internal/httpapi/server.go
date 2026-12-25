@@ -2,6 +2,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -124,11 +125,17 @@ type Server struct {
 	recipes      *recipes.Service
 	router       *models.Router
 	live         *models.LiveSessionService
+	taskLauncher func(TaskLaunchRequest)
 	auth         Authenticator
 	accounts     []AdminLoginConfig
 	logger       *slog.Logger
 	shuttingDown atomic.Bool
 	mux          *http.ServeMux
+}
+
+// SetTaskLauncher registers an optional local host/worker launcher for chat-triggered tasks.
+func (s *Server) SetTaskLauncher(fn func(TaskLaunchRequest)) {
+	s.taskLauncher = fn
 }
 
 // SetModelRouter attaches a policy-checked AI role router to the HTTP server.
@@ -229,11 +236,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/devices", s.requireAdmin(s.handleListDevices))
 	s.mux.HandleFunc("PUT /v1/devices/self/capabilities", s.requireAdmin(s.handleUpdateCapabilities))
 	s.mux.HandleFunc("POST /v1/devices/self/heartbeat", s.requireAdmin(s.handleHeartbeat))
+	s.mux.HandleFunc("POST /v1/devices/self/telemetry", s.requireAuthWithRole(s.handlePushSelfTelemetry))
+	s.mux.HandleFunc("GET /v1/devices/{id}/telemetry", s.requireAdmin(s.handleGetDeviceTelemetry))
 	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAdmin(s.handleRevokeDevice))
 	s.mux.HandleFunc("POST /v1/grants", s.requireAdmin(s.handleIssueGrant))
 	s.mux.HandleFunc("POST /v1/decisions", s.requireAdmin(s.handleSubmitDecision))
 	s.mux.HandleFunc("GET /v1/models/status", s.requireAdmin(s.handleModelStatus))
 	s.mux.HandleFunc("POST /v1/models/route", s.requireAuthWithRole(s.handleModelRoute))
+	s.mux.HandleFunc("POST /v1/chat/dispatch", s.requireAuthWithRole(s.handleChatDispatch))
+	s.mux.HandleFunc("GET /v1/live/duplex", s.requireAuthWithRole(s.handleLiveDuplexWS))
 	s.mux.HandleFunc("POST /v1/live/sessions", s.requireAdmin(s.handleStartLiveSession))
 	s.mux.HandleFunc("GET /v1/live/sessions/{id}", s.requireAdmin(s.handleGetLiveSession))
 	s.mux.HandleFunc("POST /v1/live/sessions/{id}/turn", s.requireAdmin(s.handleSubmitLiveTurn))
@@ -274,6 +285,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/pause", s.requireAdmin(s.handlePauseTakeover))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/resume", s.requireAdmin(s.handleResumeTakeover))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/stop", s.requireAdmin(s.handleStopTakeover))
+	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover/frame", s.requireAuthWithRole(s.handleGetTakeoverFrame))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/frame", s.requireAuthWithRole(s.handlePostTakeoverFrame))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/input", s.requireAdmin(s.handlePostTakeoverInput))
+	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover/inputs", s.requireAuthWithRole(s.handleConsumeTakeoverInputs))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/worker-status", s.requireAdmin(s.handleWorkerTaskStatus))
 	s.mux.HandleFunc("POST /v1/artifacts", s.requireAdmin(s.handleCreateArtifact))
 	s.mux.HandleFunc("GET /v1/artifacts", s.requireAdmin(s.handleListArtifacts))
 	s.mux.HandleFunc("POST /v1/artifacts/{id}/complete", s.requireAdmin(s.handleCompleteArtifact))
@@ -535,15 +551,6 @@ func (s *Server) handleRefreshSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sess)
-}
-
-func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request, owner, _ string) {
-	list, err := s.devices.ListDevices(r.Context(), owner)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "DEVICES_QUERY_ERROR", "failed to list devices")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"devices": list})
 }
 
 func (s *Server) handleUpdateCapabilities(w http.ResponseWriter, r *http.Request, owner, device string) {
@@ -1130,4 +1137,16 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("underlying ResponseWriter does not implement http.Hijacker")
+	}
+	return h.Hijack()
 }

@@ -171,6 +171,54 @@ data class RemoteSignalOutcome(
     val callInvite: RemoteCallInvite? = null,
 )
 
+data class InlineAttachmentPayload(
+    val name: String,
+    val mimeType: String,
+    val base64Data: String = "",
+    val textExcerpt: String = "",
+)
+
+data class ChatDispatchResult(
+    val requestId: String,
+    val actionType: String,
+    val intentSummary: String,
+    val replyText: String,
+    val model: String,
+    val role: String,
+    val fallbackUsed: Boolean = false,
+    val taskId: String = "",
+    val taskState: String = "",
+    val browserActive: Boolean = false,
+    val originUrl: String = "",
+    val userMessage: RemoteMessage? = null,
+    val aiMessage: RemoteMessage? = null,
+)
+
+data class RemoteTakeoverFrame(
+    val taskId: String,
+    val seq: Long,
+    val currentUrl: String,
+    val statusText: String,
+    val taskState: String,
+    val takeoverState: String,
+    val snapshotSuspended: Boolean,
+    val frameJpegBase64: String = "",
+    val updatedUtc: Long = 0L,
+)
+
+data class RemoteTelemetryCategory(
+    val category: String,
+    val granted: Boolean,
+    val payloadJson: String,
+    val updatedUtc: Long = 0L,
+)
+
+data class RemoteDeviceTelemetryReport(
+    val device: DeviceEntity,
+    val owner: String,
+    val telemetry: List<RemoteTelemetryCategory>,
+)
+
 /**
  * Typed network interface to the Go coordinator (`reference/api.md`).
  * Credentials stay strictly server-side; the Android client never holds raw AI keys.
@@ -329,4 +377,36 @@ interface CoordinatorTransport {
         mode: String = "remote_ready",
         capabilities: List<String>,
     ): Result<DeviceEntity> = Result.failure(UnsupportedOperationException("Device capabilities disabled"))
+
+    suspend fun dispatchChat(
+        threadId: String,
+        threadTitle: String,
+        clientId: String,
+        requestId: String,
+        prompt: String,
+        attachments: List<InlineAttachmentPayload> = emptyList(),
+    ): Result<ChatDispatchResult> = Result.failure(UnsupportedOperationException("Chat dispatch disabled"))
+
+    suspend fun fetchTakeoverFrame(taskId: String): Result<RemoteTakeoverFrame> =
+        Result.failure(UnsupportedOperationException("Live browser frames unavailable"))
+
+    suspend fun sendTakeoverInput(
+        taskId: String,
+        kind: String,
+        xNorm: Float = 0f,
+        yNorm: Float = 0f,
+        textValue: String = "",
+        urlValue: String = "",
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("Takeover input unavailable"))
+
+    suspend fun pushSelfTelemetry(
+        deviceId: String,
+        displayName: String,
+        platform: String,
+        capabilities: List<String>,
+        telemetry: List<RemoteTelemetryCategory>,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException("Telemetry sync unavailable"))
+
+    suspend fun fetchDeviceTelemetry(deviceId: String): Result<RemoteDeviceTelemetryReport> =
+        Result.failure(UnsupportedOperationException("Device telemetry inspect unavailable"))
 }

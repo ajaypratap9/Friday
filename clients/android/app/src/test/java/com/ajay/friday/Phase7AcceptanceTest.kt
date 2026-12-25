@@ -315,13 +315,15 @@ class Phase7AcceptanceTest {
                 }
             }
         }
+        composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+            .performScrollToNode(hasContentDescription("Stop or cancel task T17"))
         composeRule.onNodeWithContentDescription("Stop or cancel task T17")
             .assertIsDisplayed()
             .assertHasClickAction()
 
         showCall = true
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("[CRITICAL INCIDENT CARD]").assertIsDisplayed()
+        composeRule.onNodeWithText("[CRITICAL INCIDENT CARD]").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Emergency Stop and Hang Up")
             .assertIsDisplayed()
             .assertHasClickAction()
@@ -434,7 +436,7 @@ class Phase7AcceptanceTest {
                     true
                 }.getOrDefault(false)
             }
-            composeRule.onAllNodesWithText("Call").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+            composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen").assertIsDisplayed().assertHasClickAction()
 
             composeRule.onNodeWithContentDescription("Open sidebar").performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
@@ -602,10 +604,16 @@ class Phase7AcceptanceTest {
                 }.getOrDefault(false)
             }
 
+            composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                .performScrollToNode(hasContentDescription("Run 360px checkout layout check"))
             composeRule.onNodeWithContentDescription("Run 360px checkout layout check").performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
+                    composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                        .performScrollToNode(hasText("Publish: Disabled", substring = true))
                     composeRule.onNodeWithText("Publish: Disabled", substring = true).assertIsDisplayed()
+                    composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                        .performScrollToNode(hasContentDescription("Pause browser for manual takeover"))
                     composeRule.onNodeWithContentDescription("Pause browser for manual takeover").assertIsDisplayed()
                     true
                 }.getOrDefault(false)
@@ -614,23 +622,33 @@ class Phase7AcceptanceTest {
             composeRule.onNodeWithContentDescription("Pause browser for manual takeover").performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
+                    composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                        .performScrollToNode(hasText("Paused (Safe)"))
                     composeRule.onNodeWithText("Paused (Safe)").assertIsDisplayed()
                     composeRule.onNodeWithText("Snapshots suspended", substring = true).assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }
 
+            composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                .performScrollToNode(hasContentDescription("Resume browser automation"))
             composeRule.onNodeWithContentDescription("Resume browser automation").performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
+                    composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                        .performScrollToNode(hasText("Automation active", substring = true))
                     composeRule.onNodeWithText("Automation active", substring = true).assertIsDisplayed()
                     true
                 }.getOrDefault(false)
             }
 
+            composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                .performScrollToNode(hasContentDescription("Stop browser session"))
             composeRule.onNodeWithContentDescription("Stop browser session").performClick()
             composeRule.waitUntil(timeoutMillis = 3_000) {
                 runCatching {
+                    composeRule.onNodeWithContentDescription("Tasks and browser workspace list")
+                        .performScrollToNode(hasText("Stopped"))
                     composeRule.onNodeWithText("Stopped").assertIsDisplayed()
                     true
                 }.getOrDefault(false)
@@ -720,7 +738,7 @@ class Phase7AcceptanceTest {
                 }.getOrDefault(false)
             }
             composeRule.onNodeWithText("Ready (Muted Default)").assertIsDisplayed()
-            composeRule.onNodeWithText("Camera off (privacy default)").assertIsDisplayed()
+            composeRule.onNodeWithText("Camera off (privacy default)").performScrollTo().assertIsDisplayed()
 
             composeRule.onNodeWithContentDescription("Start live voice call").performClick()
             composeRule.waitUntil(timeoutMillis = 5_000) {
@@ -1024,5 +1042,75 @@ class Phase7AcceptanceTest {
             db.close()
             dbFile.delete()
         }
+    }
+
+    @Test
+    fun richMarkdownCodeFormulaBrowserTakeoverAndDeviceDetailRenderCleanly() {
+        val sampleFrame = com.ajay.friday.sync.RemoteTakeoverFrame(
+            taskId = "TSK-LIVE-1",
+            seq = 2L,
+            currentUrl = "https://www.youtube.com/watch?v=123",
+            statusText = "Playing Marvel trailer",
+            taskState = "running",
+            takeoverState = "automated",
+            snapshotSuspended = false,
+            frameJpegBase64 = "",
+        )
+        var screenState by mutableStateOf(0)
+        var takeoverTapped = false
+        composeRule.setContent {
+            FridayTheme {
+                when (screenState) {
+                    0 -> com.ajay.friday.ui.RichMarkdownContent(
+                        markdown = "## Physics Formula\n\n\$\$E = mc^2\$\$\n\n```kotlin\nfun greet() = \"Hi\"\n```"
+                    )
+                    1 -> com.ajay.friday.ui.LiveBrowserScreen(
+                        taskId = "TSK-LIVE-1",
+                        frame = sampleFrame,
+                        originUrl = sampleFrame.currentUrl,
+                        isTeammateMode = true,
+                        notice = "",
+                        onBackToChat = {},
+                        onPauseTakeover = { takeoverTapped = true },
+                        onResumeTakeover = {},
+                        onStopTakeover = {},
+                        onTapNormalized = { _, _ -> },
+                        onSendType = {},
+                        onScrollDown = {},
+                        onNavigateUrl = {},
+                        onGoBackPage = {},
+                    )
+                    else -> com.ajay.friday.ui.LiveBrowserScreen(
+                        taskId = "TSK-LIVE-1",
+                        frame = sampleFrame,
+                        originUrl = sampleFrame.currentUrl,
+                        isTeammateMode = false,
+                        notice = "",
+                        onBackToChat = {},
+                        onPauseTakeover = { takeoverTapped = true },
+                        onResumeTakeover = {},
+                        onStopTakeover = {},
+                        onTapNormalized = { _, _ -> },
+                        onSendType = {},
+                        onScrollDown = {},
+                        onNavigateUrl = {},
+                        onGoBackPage = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("Physics Formula").assertIsDisplayed()
+        composeRule.onNodeWithText("E = mc²").assertIsDisplayed()
+        composeRule.onNodeWithText("KOTLIN").assertIsDisplayed()
+
+        screenState = 1
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Watch-only mode", substring = true).assertIsDisplayed()
+        composeRule.onAllNodesWithText("Take Over").fetchSemanticsNodes().let { assertTrue(it.isEmpty()) }
+
+        screenState = 2
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Take Over").performClick()
+        assertTrue(takeoverTapped)
     }
 }

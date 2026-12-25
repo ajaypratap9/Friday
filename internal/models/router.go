@@ -248,6 +248,7 @@ func (r *Router) Route(ctx context.Context, raw policy.RawModelRequest) RoutedRe
 		Modality:        norm.Modality,
 		Prompt:          norm.Prompt,
 		RedactedContext: norm.RedactedContext,
+		Attachments:     norm.Attachments,
 		DeadlineMS:      norm.DeadlineMS,
 		StoreDisabled:   norm.Role == policy.RoleLive,
 		ReadOnly:        norm.ReadOnly,

@@ -1,5 +1,7 @@
 package com.ajay.friday.sync
 
+import android.content.Context
+import com.ajay.friday.R
 import com.ajay.friday.data.DeviceEntity
 import com.ajay.friday.data.TaskEntity
 import kotlinx.coroutines.Dispatchers
@@ -11,16 +13,63 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 /**
  * Real HTTP/HTTPS transport to the Go `fridayd` coordinator using standard HttpURLConnection.
- * Used with TLS in staging or `http://127.0.0.1:18080` over `adb reverse` in local USB debug tests.
+ * Trusts system CAs and the bundled local coordinator CA (`res/raw/friday_ca.crt`) cleanly.
  */
 class HttpCoordinatorTransport(
     private val baseUrl: String,
     private val bearerToken: String = "",
+    appContext: Context? = null,
 ) : CoordinatorTransport {
+    private val customSslFactory: SSLSocketFactory? = appContext?.let { buildLocalCaSslFactory(it) }
     override val isSimulated: Boolean = false
+
+    fun sslSocketFactoryOrNull(): SSLSocketFactory? = customSslFactory
+
+    companion object {
+        fun buildLocalCaSslFactory(context: Context): SSLSocketFactory? = runCatching {
+            val cf = CertificateFactory.getInstance("X.509")
+            val caCert = context.resources.openRawResource(R.raw.friday_ca).use { stream ->
+                cf.generateCertificate(stream) as X509Certificate
+            }
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                setCertificateEntry("friday_local_ca", caCert)
+            }
+            val localTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(ks) }
+            val sysTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(null as KeyStore?) }
+            val localTm = localTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+            val sysTm = sysTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+            val combinedTm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
+                    sysTm.checkClientTrusted(chain, authType)
+
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    try {
+                        localTm.checkServerTrusted(chain, authType)
+                    } catch (_: Exception) {
+                        sysTm.checkServerTrusted(chain, authType)
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> =
+                    localTm.acceptedIssuers + sysTm.acceptedIssuers
+            }
+            SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(combinedTm), null)
+            }.socketFactory
+        }.getOrNull()
+    }
 
     override suspend fun postMessage(
         threadId: String,
@@ -690,6 +739,163 @@ class HttpCoordinatorTransport(
         }
     }
 
+    override suspend fun dispatchChat(
+        threadId: String,
+        threadTitle: String,
+        clientId: String,
+        requestId: String,
+        prompt: String,
+        attachments: List<InlineAttachmentPayload>,
+    ): Result<ChatDispatchResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val attArr = JSONArray()
+            for (att in attachments) {
+                attArr.put(
+                    JSONObject().apply {
+                        put("name", att.name)
+                        put("mime_type", att.mimeType)
+                        if (att.base64Data.isNotBlank()) put("base64_data", att.base64Data)
+                        if (att.textExcerpt.isNotBlank()) put("text_excerpt", att.textExcerpt)
+                    }
+                )
+            }
+            val payload = JSONObject().apply {
+                put("thread_id", threadId)
+                put("thread_title", threadTitle)
+                put("client_id", clientId)
+                put("request_id", requestId)
+                put("prompt", prompt)
+                if (attachments.isNotEmpty()) put("attachments", attArr)
+            }
+            val (code, text) = request("POST", "/v1/chat/dispatch", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+            val obj = JSONObject(text)
+            ChatDispatchResult(
+                requestId = obj.optString("request_id", requestId),
+                actionType = obj.optString("action_type", "chat"),
+                intentSummary = obj.optString("intent_summary", ""),
+                replyText = obj.optString("reply_text", ""),
+                model = obj.optString("model", ""),
+                role = obj.optString("role", "chat"),
+                fallbackUsed = obj.optBoolean("fallback_used", false),
+                taskId = obj.optString("task_id", ""),
+                taskState = obj.optString("task_state", ""),
+                browserActive = obj.optBoolean("browser_active", false),
+                originUrl = obj.optString("origin_url", ""),
+                userMessage = obj.optJSONObject("user_message")?.let { parseRemoteMessage(it) },
+                aiMessage = obj.optJSONObject("ai_message")?.let { parseRemoteMessage(it) },
+            )
+        }
+    }
+
+    override suspend fun fetchTakeoverFrame(taskId: String): Result<RemoteTakeoverFrame> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", "/v1/tasks/${URLEncoder.encode(taskId, "UTF-8")}/takeover/frame", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val obj = JSONObject(text)
+            RemoteTakeoverFrame(
+                taskId = obj.optString("task_id", taskId),
+                seq = obj.optLong("seq", 0L),
+                currentUrl = obj.optString("current_url", ""),
+                statusText = obj.optString("status_text", ""),
+                taskState = obj.optString("task_state", "running"),
+                takeoverState = obj.optString("takeover_state", "automated"),
+                snapshotSuspended = obj.optBoolean("snapshot_suspended", false),
+                frameJpegBase64 = obj.optString("frame_jpeg_base64", ""),
+                updatedUtc = obj.optLong("updated_utc", 0L),
+            )
+        }
+    }
+
+    override suspend fun sendTakeoverInput(
+        taskId: String,
+        kind: String,
+        xNorm: Float,
+        yNorm: Float,
+        textValue: String,
+        urlValue: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("kind", kind)
+                put("x_norm", xNorm.toDouble())
+                put("y_norm", yNorm.toDouble())
+                if (textValue.isNotEmpty()) put("text_value", textValue)
+                if (urlValue.isNotEmpty()) put("url_value", urlValue)
+            }
+            val (code, text) = request(
+                "POST",
+                "/v1/tasks/${URLEncoder.encode(taskId, "UTF-8")}/takeover/input",
+                payload.toString(),
+            )
+            if (code !in 200..299) error("HTTP $code: $text")
+        }
+    }
+
+    override suspend fun pushSelfTelemetry(
+        deviceId: String,
+        displayName: String,
+        platform: String,
+        capabilities: List<String>,
+        telemetry: List<RemoteTelemetryCategory>,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val telArr = JSONArray()
+            for (item in telemetry) {
+                val pObj = runCatching { JSONObject(item.payloadJson) }.getOrElse { JSONObject() }
+                telArr.put(
+                    JSONObject().apply {
+                        put("category", item.category)
+                        put("granted", item.granted)
+                        put("payload", pObj)
+                    }
+                )
+            }
+            val payload = JSONObject().apply {
+                put("device_id", deviceId)
+                put("display_name", displayName)
+                put("platform", platform)
+                put("mode", "remote_ready")
+                put("capabilities", JSONArray(capabilities))
+                put("telemetry", telArr)
+            }
+            val (code, text) = request("POST", "/v1/devices/self/telemetry", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+        }
+    }
+
+    override suspend fun fetchDeviceTelemetry(deviceId: String): Result<RemoteDeviceTelemetryReport> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (code, text) = request(
+                    "GET",
+                    "/v1/devices/${URLEncoder.encode(deviceId, "UTF-8")}/telemetry",
+                    null,
+                )
+                if (code !in 200..299) error("HTTP $code: $text")
+                val obj = JSONObject(text)
+                val dev = parseDevice(obj.getJSONObject("device"))
+                val arr = obj.optJSONArray("telemetry") ?: JSONArray()
+                val entries = mutableListOf<RemoteTelemetryCategory>()
+                for (i in 0 until arr.length()) {
+                    val t = arr.getJSONObject(i)
+                    entries.add(
+                        RemoteTelemetryCategory(
+                            category = t.optString("category", ""),
+                            granted = t.optBoolean("granted", false),
+                            payloadJson = t.opt("payload")?.toString() ?: "{}",
+                            updatedUtc = t.optLong("updated_utc", 0L),
+                        )
+                    )
+                }
+                RemoteDeviceTelemetryReport(
+                    device = dev,
+                    owner = obj.optString("owner", ""),
+                    telemetry = entries,
+                )
+            }
+        }
+
     private fun parseCallRecord(obj: JSONObject): RemoteCallInvite {
         val push = obj.optJSONObject("opaque_push")
         val dismissArr = obj.optJSONArray("dismiss_devices")
@@ -800,6 +1006,9 @@ class HttpCoordinatorTransport(
         extraHeaders: Map<String, String> = emptyMap(),
     ): Pair<Int, String> {
         val conn = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
+            if (this is HttpsURLConnection && customSslFactory != null) {
+                sslSocketFactory = customSslFactory
+            }
             requestMethod = method
             connectTimeout = 8_000
             readTimeout = 45_000

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/ajay/friday/internal/auth"
 	"github.com/ajay/friday/internal/clock"
+	"github.com/ajay/friday/internal/devices"
 	"github.com/ajay/friday/internal/httpapi"
 	"github.com/ajay/friday/internal/models"
 	"github.com/ajay/friday/internal/policy"
@@ -35,6 +37,8 @@ func main() {
 func run(args []string) error {
 	fs := flag.NewFlagSet("fridayd", flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:8080", "listen address (loopback default)")
+	loopbackListen := fs.String("loopback-listen", "", "optional companion loopback HTTP listen address (e.g. 127.0.0.1:18080)")
+	enableLocalWorker := fs.Bool("enable-local-worker", false, "enable local desktop-linux presence and live Brave/Playwright worker launcher")
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
 	artifactsDir := fs.String("artifacts-dir", "", "off-database artifact blob directory (defaults near --db)")
 	allowNonLoopback := fs.Bool("allow-non-loopback", false, "permit non-loopback listen address when TLS is configured")
@@ -97,6 +101,11 @@ func run(args []string) error {
 
 	if err := httpapi.ValidateListenAddress(*listen, *allowNonLoopback, *tlsCert, *tlsKey); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*loopbackListen) != "" {
+		if err := httpapi.ValidateListenAddress(*loopbackListen, false, "", ""); err != nil {
+			return fmt.Errorf("--loopback-listen: %w", err)
+		}
 	}
 
 	authSvc := auth.NewService(st)
@@ -196,10 +205,91 @@ func run(args []string) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	var loopSrv *http.Server
+	if loopAddr := strings.TrimSpace(*loopbackListen); loopAddr != "" {
+		loopSrv = &http.Server{
+			Addr:              loopAddr,
+			Handler:           api,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      75 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+	}
+
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 1)
+	if *enableLocalWorker && *devOwner != "" && token != "" {
+		devSvc := devices.NewService(st)
+		_, _ = devSvc.RegisterOrHeartbeatSelf(ctx, *devOwner, "desktop-linux", "Ajay's Linux Laptop", "linux", "remote_ready",
+			[]string{"desktop_brave", "screen_capture", "pointer_keyboard", "browser_agent"})
+		_ = devSvc.SaveTelemetry(ctx, *devOwner, "desktop-linux", []devices.TelemetryEntry{
+			{
+				Category: string(devices.TelemetrySummary),
+				Granted:  true,
+				Payload:  json.RawMessage(`{"os":"linux-wayland","browser":"brave-browser","display":":0","agent_ready":true}`),
+			},
+		})
+		go func() {
+			tk := time.NewTicker(25 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-sigCtx.Done():
+					return
+				case <-tk.C:
+					_, _ = devSvc.RecordHeartbeat(sigCtx, *devOwner, "desktop-linux")
+				}
+			}
+		}()
+		workerCoordURL := "http://" + strings.TrimSpace(*loopbackListen)
+		if strings.TrimSpace(*loopbackListen) == "" {
+			if *tlsCert != "" {
+				workerCoordURL = "https://" + *listen
+			} else {
+				workerCoordURL = "http://" + *listen
+			}
+		}
+		api.SetTaskLauncher(func(req httpapi.TaskLaunchRequest) {
+			go func() {
+				scriptPath := filepath.Join("workers", "jobs", "live_browser_agent.ts")
+				if _, statErr := os.Stat(scriptPath); statErr != nil {
+					logger.Warn("live_browser_agent_missing", "path", scriptPath)
+					return
+				}
+				cmd := exec.Command("node", "--experimental-strip-types", scriptPath,
+					"--coord-url", workerCoordURL,
+					"--task-id", req.TaskID,
+					"--operation", req.Operation,
+					"--prompt", req.Prompt,
+					"--url", req.URL,
+				)
+				cmd.Env = append(os.Environ(), "FRIDAY_WORKER_TOKEN="+token)
+				if req.UseBrave {
+					cmd.Env = append(cmd.Env, "FRIDAY_USE_BRAVE=1")
+				}
+				out, runErr := cmd.CombinedOutput()
+				if runErr != nil {
+					logger.Warn("live_browser_agent_failed", "task_id", req.TaskID, "err", runErr.Error(), "out", strings.TrimSpace(string(out)))
+				} else {
+					logger.Info("live_browser_agent_done", "task_id", req.TaskID)
+				}
+			}()
+		})
+	}
+
+	errCh := make(chan error, 2)
+	if loopSrv != nil {
+		go func() {
+			logger.Info("fridayd_loopback_listening", "addr", loopSrv.Addr)
+			if serveErr := loopSrv.ListenAndServe(); !errors.Is(serveErr, http.ErrServerClosed) {
+				errCh <- serveErr
+				return
+			}
+			errCh <- nil
+		}()
+	}
 	go func() {
 		logger.Info("fridayd_listening", "addr", *listen, "tls", *tlsCert != "")
 		var serveErr error
@@ -223,6 +313,9 @@ func run(args []string) error {
 		api.BeginShutdown()
 		drainCtx, cancel := context.WithTimeout(context.Background(), *shutdownTimeout)
 		defer cancel()
+		if loopSrv != nil {
+			_ = loopSrv.Shutdown(drainCtx)
+		}
 		if err := httpSrv.Shutdown(drainCtx); err != nil {
 			return fmt.Errorf("graceful shutdown: %w", err)
 		}

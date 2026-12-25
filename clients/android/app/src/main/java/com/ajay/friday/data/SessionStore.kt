@@ -27,10 +27,31 @@ object SessionStore {
     private const val KEY_LIVE = "is_live_coordinator"
     private const val KEY_TEAMMATE_WELCOME_PREFIX = "teammate_welcome_"
     private const val KEY_TEAMMATE_WELCOME_ONCE = "teammate_welcome_shown_once"
-    const val DEFAULT_COORDINATOR_URL = "http://127.0.0.1:18080"
+    private const val KEY_DEVICE_ID = "local_device_id"
+    private const val KEY_SESSION_VERSION = "session_schema_version"
+    private const val CURRENT_SESSION_VERSION = 2
+    const val DEFAULT_COORDINATOR_URL = "https://192.168.1.13:18443"
+
+    fun stableDeviceId(context: Context, prefix: String): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty()
+        if (existing.isNotEmpty() && existing.startsWith(prefix)) return existing
+        val model = android.os.Build.MODEL.replace(Regex("[^a-zA-Z0-9_-]"), "").take(14).lowercase().ifEmpty { "android" }
+        val suffix = java.util.UUID.randomUUID().toString().take(6)
+        val generated = "$prefix-$model-$suffix"
+        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+        return generated
+    }
 
     fun load(context: Context): AdminSession? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getInt(KEY_SESSION_VERSION, 1) < CURRENT_SESSION_VERSION) {
+            clear(context)
+            prefs.edit().putString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
+                .putInt(KEY_SESSION_VERSION, CURRENT_SESSION_VERSION)
+                .apply()
+            return null
+        }
         val token = prefs.getString(KEY_TOKEN, "")?.trim().orEmpty()
         val owner = prefs.getString(KEY_OWNER, "")?.trim().orEmpty()
         if (owner.isEmpty() || token.isEmpty()) return null
@@ -48,12 +69,19 @@ object SessionStore {
 
     fun loadCoordinatorUrl(context: Context): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getInt(KEY_SESSION_VERSION, 1) < CURRENT_SESSION_VERSION) {
+            prefs.edit().putString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
+                .putInt(KEY_SESSION_VERSION, CURRENT_SESSION_VERSION)
+                .apply()
+            return DEFAULT_COORDINATOR_URL
+        }
         return prefs.getString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
             ?.trim().orEmpty().ifEmpty { DEFAULT_COORDINATOR_URL }
     }
 
     fun save(context: Context, session: AdminSession) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_SESSION_VERSION, CURRENT_SESSION_VERSION)
             .putString(KEY_OWNER, session.owner)
             .putString(KEY_USERNAME, session.username)
             .putString(KEY_DISPLAY_NAME, session.displayName)
@@ -103,6 +131,7 @@ object SessionStore {
     fun clearAllForTests(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .clear()
+            .putInt(KEY_SESSION_VERSION, CURRENT_SESSION_VERSION)
             .commit()
         context.applicationContext.getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE).edit()
             .clear()

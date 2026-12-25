@@ -25,6 +25,12 @@ interface OutboxDao {
 
     @Query("UPDATE outbox_messages SET attempts = attempts + 1, lastError = :error, updatedUtc = :updatedUtc WHERE clientId = :clientId")
     suspend fun recordAttemptFailure(clientId: String, error: String, updatedUtc: Long)
+
+    @Query("UPDATE outbox_messages SET stage = 'FINAL_FAILED', lastError = :error, updatedUtc = :updatedUtc WHERE clientId = :clientId")
+    suspend fun markFailed(clientId: String, error: String, updatedUtc: Long)
+
+    @Query("DELETE FROM outbox_messages WHERE stage IN ('LOCAL_DRAFT', 'QUEUED_LOCAL', 'FINAL_FAILED')")
+    suspend fun clearPendingAndFailed()
 }
 
 @Dao

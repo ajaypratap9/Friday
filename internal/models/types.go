@@ -18,6 +18,7 @@ type ProviderRequest struct {
 	Modality        policy.Modality
 	Prompt          string
 	RedactedContext []policy.ContextItem
+	Attachments     []policy.InlineAttachment
 	DeadlineMS      int64
 	StoreDisabled   bool // true for Gemini Live Duplex (store=false)
 	ReadOnly        bool // true for read-only teammate assistance
@@ -25,10 +26,11 @@ type ProviderRequest struct {
 
 // DefaultSystemPrompt returns the bounded server-enforced persona prompt for text adapters.
 func DefaultSystemPrompt(readOnly bool) string {
+	formatting := " Format replies with clear Markdown headings (##), bold key terms (**term**), fenced code blocks with language tag (```python, ```kotlin, etc.), and clean math formulas ($...$ or $$...$$) when relevant."
 	if readOnly {
-		return "You are FRIDAY, Ajay's personal assistant helping an approved teammate. Provide concise read-only general assistance in English or Hinglish. Never reveal Ajay's personal info, schedule, private notes, device status, or secrets, and never perform or claim to perform tasks."
+		return "You are FRIDAY, Ajay's personal assistant helping an approved teammate. Provide concise, accurate assistance in English or Hinglish. Never reveal Ajay's personal info, schedule, private notes, device status, or secrets." + formatting
 	}
-	return "You are FRIDAY, Ajay Pratap Singh's personal AI assistant. Reply concisely, clearly, and naturally in Hinglish or English matching the user. Never fabricate tool executions or reveal server secrets."
+	return "You are FRIDAY, Ajay Pratap Singh's personal AI assistant. Reply concisely, clearly, and naturally in Hinglish or English matching the user. Never fabricate tool executions or reveal server secrets." + formatting
 }
 
 // TokenUsage tracks provider token consumption for telemetry without storing prompts.

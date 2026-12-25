@@ -97,16 +97,30 @@ class OutboxRepository(
                     accepted++
                 },
                 onFailure = { err ->
-                    db.outboxDao().recordAttemptFailure(
-                        clientId = item.clientId,
-                        error = err.message ?: "offline",
-                        updatedUtc = clock.nowMs(),
-                    )
+                    val msg = err.message ?: "offline"
+                    val isPermanentClientErr = msg.contains("HTTP 400") || msg.contains("HTTP 401") || msg.contains("HTTP 403")
+                    if (isPermanentClientErr || item.attempts >= 5) {
+                        db.outboxDao().markFailed(
+                            clientId = item.clientId,
+                            error = msg,
+                            updatedUtc = clock.nowMs(),
+                        )
+                    } else {
+                        db.outboxDao().recordAttemptFailure(
+                            clientId = item.clientId,
+                            error = msg,
+                            updatedUtc = clock.nowMs(),
+                        )
+                    }
                     failed++
                 },
             )
         }
         return FlushSummary(acceptedCount = accepted, pendingRemaining = failed)
+    }
+
+    suspend fun clearStalePending() {
+        db.outboxDao().clearPendingAndFailed()
     }
 }
 

@@ -75,6 +75,32 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 		fullText = contextJoined.String() + "\n" + req.Prompt
 	}
 
+	parts := make([]map[string]any, 0, 1+len(req.Attachments))
+	var attText strings.Builder
+	for _, att := range req.Attachments {
+		if att.TextExcerpt != "" {
+			attText.WriteString("\n[Attached File: ")
+			attText.WriteString(att.Name)
+			if att.MimeType != "" {
+				attText.WriteString(" (")
+				attText.WriteString(att.MimeType)
+				attText.WriteString(")")
+			}
+			attText.WriteString("]\n")
+			attText.WriteString(att.TextExcerpt)
+			attText.WriteByte('\n')
+		}
+		if att.Base64Data != "" && att.MimeType != "" && !strings.HasPrefix(strings.ToLower(att.MimeType), "text/") {
+			parts = append(parts, map[string]any{
+				"inline_data": map[string]string{
+					"mime_type": att.MimeType,
+					"data":      att.Base64Data,
+				},
+			})
+		}
+	}
+	parts = append([]map[string]any{{"text": fullText + attText.String()}}, parts...)
+
 	bodyBytes, err := json.Marshal(map[string]any{
 		"systemInstruction": map[string]any{
 			"parts": []map[string]string{
@@ -85,10 +111,8 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 		},
 		"contents": []map[string]any{
 			{
-				"role": "user",
-				"parts": []map[string]string{
-					{"text": fullText},
-				},
+				"role":  "user",
+				"parts": parts,
 			},
 		},
 	})

@@ -20,9 +20,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
@@ -56,14 +61,18 @@ fun TasksScreen(
     takeoverState: RemoteTakeoverState? = null,
     artifacts: List<RemoteArtifactItem> = emptyList(),
     taskNotice: String = "",
+    onRefreshTasks: () -> Unit = {},
+    onCreateNewTask: (String) -> Unit = {},
+    onOpenLiveBrowser: (String) -> Unit = {},
     onRunLayoutCheck: () -> Unit = {},
     onPauseTakeover: (String) -> Unit = {},
     onResumeTakeover: (String) -> Unit = {},
     onStopTakeover: (String) -> Unit = {},
 ) {
     val activeBrowserTaskId = takeoverState?.taskId
-        ?: tasks.firstOrNull { it.operation.startsWith("browser.") }?.taskId
+        ?: tasks.firstOrNull { it.operation.startsWith("browser.") || it.operation.startsWith("desktop.") }?.taskId
         ?: tasks.firstOrNull()?.taskId
+    var newTaskDraft by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier
@@ -137,53 +146,59 @@ fun TasksScreen(
                         )
                     }
 
-                    Button(
-                        onClick = onRunLayoutCheck,
-                        colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                    OutlinedTextField(
+                        value = newTaskDraft,
+                        onValueChange = { newTaskDraft = it },
+                        placeholder = { Text("New task (e.g. Search YouTube in Brave)") },
+                        singleLine = true,
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .fillMaxWidth()
-                            .semantics { contentDescription = "Run 360px checkout layout check" },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Run 360px Layout Check")
+                        Button(
+                            onClick = {
+                                if (newTaskDraft.isNotBlank()) {
+                                    onCreateNewTask(newTaskDraft.trim())
+                                    newTaskDraft = ""
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                        ) {
+                            Text("Create Task")
+                        }
+                        OutlinedButton(
+                            onClick = onRefreshTasks,
+                            border = BorderStroke(1.dp, HairlineBorder),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                        ) {
+                            Text("Refresh", color = InkBlack)
+                        }
+                        OutlinedButton(
+                            onClick = onRunLayoutCheck,
+                            border = BorderStroke(1.dp, HairlineBorder),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 40.dp)
+                                .semantics { contentDescription = "Run 360px checkout layout check" },
+                        ) {
+                            Text("360px Layout Check", color = InkBlack)
+                        }
                     }
 
                     if (!activeBrowserTaskId.isNullOrBlank()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        OutlinedButton(
+                            onClick = { onOpenLiveBrowser(activeBrowserTaskId) },
+                            border = BorderStroke(1.dp, MarvelRed),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 40.dp),
                         ) {
-                            OutlinedButton(
-                                onClick = { onPauseTakeover(activeBrowserTaskId) },
-                                border = BorderStroke(1.dp, HairlineBorder),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .semantics { contentDescription = "Pause browser for manual takeover" },
-                            ) {
-                                Text("Takeover", color = InkBlack)
-                            }
-                            OutlinedButton(
-                                onClick = { onResumeTakeover(activeBrowserTaskId) },
-                                border = BorderStroke(1.dp, EmeraldGreen.copy(alpha = 0.5f)),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .semantics { contentDescription = "Resume browser automation" },
-                            ) {
-                                Text("Resume", color = EmeraldGreen)
-                            }
-                            OutlinedButton(
-                                onClick = { onStopTakeover(activeBrowserTaskId) },
-                                border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.5f)),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .semantics { contentDescription = "Stop browser session" },
-                            ) {
-                                Text("Stop", color = MarvelDarkRed)
-                            }
+                            Text("Open Live Browser View ($activeBrowserTaskId)", color = MarvelDarkRed)
                         }
                     }
 
@@ -200,6 +215,54 @@ fun TasksScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!activeBrowserTaskId.isNullOrBlank()) {
+            item {
+                Surface(
+                    color = PureWhite,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    FlowRow(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onPauseTakeover(activeBrowserTaskId) },
+                            border = BorderStroke(1.dp, HairlineBorder),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 44.dp)
+                                .semantics { contentDescription = "Pause browser for manual takeover" },
+                        ) {
+                            Text("Takeover", color = InkBlack)
+                        }
+                        OutlinedButton(
+                            onClick = { onResumeTakeover(activeBrowserTaskId) },
+                            border = BorderStroke(1.dp, EmeraldGreen.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 44.dp)
+                                .semantics { contentDescription = "Resume browser automation" },
+                        ) {
+                            Text("Resume", color = EmeraldGreen)
+                        }
+                        OutlinedButton(
+                            onClick = { onStopTakeover(activeBrowserTaskId) },
+                            border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 44.dp)
+                                .semantics { contentDescription = "Stop browser session" },
+                        ) {
+                            Text("Stop", color = MarvelDarkRed)
                         }
                     }
                 }

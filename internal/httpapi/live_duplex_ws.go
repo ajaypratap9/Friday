@@ -1,0 +1,469 @@
+package httpapi
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ajay/friday/internal/models"
+)
+
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// handleLiveDuplexWS upgrades an authenticated Admin or Teammate HTTP request to RFC6455
+// WebSocket and bridges real-time 16kHz/24kHz PCM audio + live transcripts to Gemini BidiGenerateContent.
+func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owner, device, role string) {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		writeErr(w, http.StatusUpgradeRequired, "UPGRADE_REQUIRED", "WebSocket upgrade required")
+		return
+	}
+	wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if wsKey == "" {
+		writeErr(w, http.StatusBadRequest, "MISSING_WS_KEY", "Sec-WebSocket-Key is required")
+		return
+	}
+	apiKey := strings.TrimSpace(os.Getenv("GEMINI_LIVE_KEY"))
+	if apiKey == "" {
+		writeErr(w, http.StatusServiceUnavailable, "LIVE_KEY_MISSING", "GEMINI_LIVE_KEY is not configured on coordinator")
+		return
+	}
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "HIJACK_UNSUPPORTED", "server does not support WebSocket hijacking")
+		return
+	}
+	clientConn, clientRW, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	defer func() { _ = clientConn.Close() }()
+	_ = clientConn.SetDeadline(time.Time{})
+
+	accept := wsAcceptKey(wsKey)
+	_, _ = clientRW.WriteString(
+		"HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n\r\n",
+	)
+	_ = clientRW.Flush()
+
+	cConn := &wsConn{
+		conn:   clientConn,
+		reader: clientRW.Reader,
+		isServ: true,
+	}
+
+	upstream, err := dialGeminiBidiWS(apiKey)
+	if err != nil {
+		_ = cConn.writeJSON(map[string]any{
+			"type":    "error",
+			"message": "Unable to connect Gemini Live duplex: " + err.Error(),
+		})
+		_ = cConn.writeClose(1011, "upstream error")
+		return
+	}
+	defer func() { _ = upstream.Close() }()
+
+	bidiModel := strings.TrimSpace(os.Getenv("GEMINI_LIVE_BIDI_MODEL"))
+	if bidiModel == "" {
+		bidiModel = "gemini-2.5-flash-native-audio-latest"
+	}
+	if !strings.HasPrefix(bidiModel, "models/") {
+		bidiModel = "models/" + bidiModel
+	}
+
+	voiceSys := models.DefaultSystemPrompt(role != "admin") +
+		" You are on a real-time phone call. Keep spoken replies concise, warm, conversational, and natural without Markdown formatting or symbols."
+	if role != "admin" {
+		voiceSys = "You are FRIDAY, Ajay's personal assistant on a live voice call with an approved teammate. Be concise, natural, and helpful. Never reveal Ajay's personal info, private notes, device status, or secrets. If asked who you are, say: I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+	}
+
+	setupMsg := map[string]any{
+		"setup": map[string]any{
+			"model": bidiModel,
+			"generationConfig": map[string]any{
+				"responseModalities": []string{"AUDIO"},
+				"speechConfig": map[string]any{
+					"voiceConfig": map[string]any{
+						"prebuiltVoiceConfig": map[string]any{"voiceName": "Kore"},
+					},
+				},
+			},
+			"inputAudioTranscription":  map[string]any{},
+			"outputAudioTranscription": map[string]any{},
+			"systemInstruction": map[string]any{
+				"parts": []map[string]string{{"text": voiceSys}},
+			},
+		},
+	}
+	if err := upstream.writeJSON(setupMsg); err != nil {
+		_ = cConn.writeJSON(map[string]any{"type": "error", "message": "Live setup failed"})
+		return
+	}
+
+	s.logger.Info("live_duplex_connected", "owner", owner, "device", device, "role", role, "model", bidiModel)
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	signalDone := func() { closeOnce.Do(func() { close(done) }) }
+
+	// Upstream Gemini Bidi -> Android Client
+	go func() {
+		defer signalDone()
+		for {
+			op, payload, err := upstream.readMessage()
+			if err != nil {
+				return
+			}
+			if op == 0x8 {
+				_ = cConn.writeClose(1000, "upstream closed")
+				return
+			}
+			var env map[string]any
+			if err := json.Unmarshal(payload, &env); err != nil {
+				continue
+			}
+			if _, ok := env["setupComplete"]; ok {
+				_ = cConn.writeJSON(map[string]any{
+					"type":           "ready",
+					"model":          strings.TrimPrefix(bidiModel, "models/"),
+					"store_disabled": true,
+				})
+				continue
+			}
+			sc, ok := env["serverContent"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if interrupted, _ := sc["interrupted"].(bool); interrupted {
+				_ = cConn.writeJSON(map[string]any{"type": "interrupted"})
+			}
+			if inTx, ok := sc["inputTranscription"].(map[string]any); ok {
+				if txt, _ := inTx["text"].(string); txt != "" {
+					_ = cConn.writeJSON(map[string]any{"type": "user_transcript", "text": txt})
+				}
+			}
+			if outTx, ok := sc["outputTranscription"].(map[string]any); ok {
+				if txt, _ := outTx["text"].(string); txt != "" {
+					_ = cConn.writeJSON(map[string]any{"type": "ai_transcript", "text": txt})
+				}
+			}
+			if modelTurn, ok := sc["modelTurn"].(map[string]any); ok {
+				if parts, ok := modelTurn["parts"].([]any); ok {
+					for _, rawPart := range parts {
+						p, ok := rawPart.(map[string]any)
+						if !ok {
+							continue
+						}
+						if inline, ok := p["inlineData"].(map[string]any); ok {
+							mime, _ := inline["mimeType"].(string)
+							b64, _ := inline["data"].(string)
+							if strings.HasPrefix(strings.ToLower(mime), "audio/pcm") && b64 != "" {
+								if pcm, err := base64.StdEncoding.DecodeString(b64); err == nil && len(pcm) > 0 {
+									_ = cConn.writeFrame(0x2, pcm)
+								}
+							}
+						} else if txt, _ := p["text"].(string); txt != "" {
+							_ = cConn.writeJSON(map[string]any{"type": "ai_text", "text": txt})
+						}
+					}
+				}
+			}
+			if tc, _ := sc["turnComplete"].(bool); tc {
+				_ = cConn.writeJSON(map[string]any{"type": "turn_complete"})
+			}
+		}
+	}()
+
+	// Android Client -> Upstream Gemini Bidi
+	go func() {
+		defer signalDone()
+		for {
+			op, payload, err := cConn.readMessage()
+			if err != nil {
+				return
+			}
+			switch op {
+			case 0x8:
+				_ = upstream.writeClose(1000, "client hangup")
+				return
+			case 0x2:
+				// Binary PCM16 mono 16kHz audio frame
+				if len(payload) == 0 {
+					continue
+				}
+				msg := map[string]any{
+					"realtimeInput": map[string]any{
+						"audio": map[string]string{
+							"mimeType": "audio/pcm;rate=16000",
+							"data":     base64.StdEncoding.EncodeToString(payload),
+						},
+					},
+				}
+				if err := upstream.writeJSON(msg); err != nil {
+					return
+				}
+			case 0x1:
+				var ctrl struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+					Data string `json:"data"`
+				}
+				if err := json.Unmarshal(payload, &ctrl); err != nil {
+					continue
+				}
+				switch ctrl.Type {
+				case "text":
+					if strings.TrimSpace(ctrl.Text) == "" {
+						continue
+					}
+					_ = upstream.writeJSON(map[string]any{
+						"clientContent": map[string]any{
+							"turns": []map[string]any{
+								{"role": "user", "parts": []map[string]string{{"text": ctrl.Text}}},
+							},
+							"turnComplete": true,
+						},
+					})
+				case "audio_stream_end", "end_turn":
+					_ = upstream.writeJSON(map[string]any{
+						"realtimeInput": map[string]any{"audioStreamEnd": true},
+					})
+				case "image_jpeg":
+					if ctrl.Data != "" {
+						_ = upstream.writeJSON(map[string]any{
+							"realtimeInput": map[string]any{
+								"video": map[string]string{
+									"mimeType": "image/jpeg",
+									"data":     ctrl.Data,
+								},
+							},
+						})
+					}
+				}
+			}
+		}
+	}()
+
+	<-done
+}
+
+func dialGeminiBidiWS(apiKey string) (*wsConn, error) {
+	const host = "generativelanguage.googleapis.com:443"
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", host, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: "generativelanguage.googleapis.com",
+	})
+	if err != nil {
+		return nil, err
+	}
+	var keySeed [16]byte
+	_, _ = rand.Read(keySeed[:])
+	wsKey := base64.StdEncoding.EncodeToString(keySeed[:])
+	req := "GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent HTTP/1.1\r\n" +
+		"Host: generativelanguage.googleapis.com\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		"x-goog-api-key: " + apiKey + "\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReaderSize(conn, 64*1024)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if !strings.Contains(statusLine, "101") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream handshake rejected: %s", strings.TrimSpace(statusLine))
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	return &wsConn{conn: conn, reader: br, isServ: false}, nil
+}
+
+func wsAcceptKey(key string) string {
+	h := sha1.New()
+	_, _ = io.WriteString(h, key+wsGUID)
+	return base64.StdEncoding.EncodeToString(h.Sum(nil))
+}
+
+type wsConn struct {
+	conn    net.Conn
+	reader  *bufio.Reader
+	isServ  bool
+	writeMu sync.Mutex
+}
+
+func (c *wsConn) Close() error {
+	return c.conn.Close()
+}
+
+func (c *wsConn) writeJSON(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return c.writeFrame(0x1, raw)
+}
+
+func (c *wsConn) writeClose(code uint16, reason string) error {
+	buf := make([]byte, 2+len(reason))
+	binary.BigEndian.PutUint16(buf[:2], code)
+	copy(buf[2:], reason)
+	return c.writeFrame(0x8, buf)
+}
+
+func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	var hdr [14]byte
+	hdr[0] = 0x80 | (opcode & 0x0F)
+	n := len(payload)
+	idx := 2
+	maskBit := byte(0)
+	if !c.isServ {
+		maskBit = 0x80
+	}
+	switch {
+	case n < 126:
+		hdr[1] = maskBit | byte(n)
+	case n <= 0xFFFF:
+		hdr[1] = maskBit | 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		idx = 4
+	default:
+		hdr[1] = maskBit | 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+		idx = 10
+	}
+
+	if c.isServ {
+		if _, err := c.conn.Write(hdr[:idx]); err != nil {
+			return err
+		}
+		if n > 0 {
+			_, err := c.conn.Write(payload)
+			return err
+		}
+		return nil
+	}
+
+	var mask [4]byte
+	_, _ = rand.Read(mask[:])
+	copy(hdr[idx:idx+4], mask[:])
+	idx += 4
+	masked := make([]byte, n)
+	for i := range payload {
+		masked[i] = payload[i] ^ mask[i%4]
+	}
+	if _, err := c.conn.Write(hdr[:idx]); err != nil {
+		return err
+	}
+	if n > 0 {
+		_, err := c.conn.Write(masked)
+		return err
+	}
+	return nil
+}
+
+func (c *wsConn) readMessage() (byte, []byte, error) {
+	var assembled []byte
+	var msgOp byte
+	for {
+		op, fin, frame, err := c.readFrame()
+		if err != nil {
+			return 0, nil, err
+		}
+		switch op {
+		case 0x9: // ping
+			_ = c.writeFrame(0xA, frame)
+			continue
+		case 0xA: // pong
+			continue
+		case 0x8: // close
+			return 0x8, frame, nil
+		case 0x0: // continuation
+			assembled = append(assembled, frame...)
+		default:
+			msgOp = op
+			assembled = append(assembled, frame...)
+		}
+		if fin {
+			return msgOp, assembled, nil
+		}
+	}
+}
+
+func (c *wsConn) readFrame() (byte, bool, []byte, error) {
+	var h [2]byte
+	if _, err := io.ReadFull(c.reader, h[:]); err != nil {
+		return 0, false, nil, err
+	}
+	fin := (h[0] & 0x80) != 0
+	op := h[0] & 0x0F
+	masked := (h[1] & 0x80) != 0
+	length := uint64(h[1] & 0x7F)
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(c.reader, ext[:]); err != nil {
+			return 0, false, nil, err
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(c.reader, ext[:]); err != nil {
+			return 0, false, nil, err
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+	}
+	if length > 8*1024*1024 {
+		return 0, false, nil, errors.New("websocket frame exceeds 8MiB limit")
+	}
+	var mask [4]byte
+	if masked {
+		if _, err := io.ReadFull(c.reader, mask[:]); err != nil {
+			return 0, false, nil, err
+		}
+	}
+	payload := make([]byte, length)
+	if length > 0 {
+		if _, err := io.ReadFull(c.reader, payload); err != nil {
+			return 0, false, nil, err
+		}
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= mask[i%4]
+		}
+	}
+	return op, fin, payload, nil
+}

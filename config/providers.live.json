@@ -7,22 +7,22 @@
       "account": "google-A",
       "project": "friday-chat-A",
       "credential": "GEMINI_CHAT_KEY",
-      "model": "gemini-3.5-flash-lite"
+      "model": "gemini-3-flash-preview"
     },
     "plan": {
       "provider": "gemini",
       "account": "google-B",
       "project": "friday-plan-B",
       "credential": "GEMINI_PLAN_KEY",
-      "model": "gemini-helium"
+      "model": "gemini-3.1-flash-lite-preview"
     },
     "live": {
       "provider": "gemini",
       "account": "google-C",
       "project": "friday-live-C",
       "credential": "GEMINI_LIVE_KEY",
-      "model": "gemini-live-duplex-1",
-      "alternative_same_role": "gemini-live-1"
+      "model": "gemini-3.5-flash-lite",
+      "alternative_same_role": "gemini-2.5-flash-native-audio-latest"
     },
     "fallback": {
       "provider": "groq",

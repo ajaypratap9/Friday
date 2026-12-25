@@ -5,6 +5,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ fun DeviceScreen(
     devices: List<DeviceEntity>,
     activeDeviceId: String,
     onRefreshDevices: () -> Unit,
+    onOpenDeviceDetail: (DeviceEntity) -> Unit = {},
     onSelectDevice: (String) -> Unit,
     onRevokeDevice: (String) -> Unit,
     capabilities: List<CapabilityEntry> = emptyList(),
@@ -134,6 +136,7 @@ fun DeviceScreen(
                     border = BorderStroke(1.dp, if (isSelected) MarvelRed else HairlineBorder),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .clickable { onOpenDeviceDetail(dev) }
                         .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
                 ) {
                     Column(

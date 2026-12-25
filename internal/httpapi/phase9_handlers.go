@@ -46,7 +46,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, owner, 
 		}
 		limit = v
 	}
-	items, err := s.tasks.ListTasks(r.Context(), owner, limit)
+	items, err := s.tasks.ListWorkspaceTasks(r.Context(), owner, true, limit)
 	if err != nil {
 		s.writeTaskErr(w, err)
 		return
@@ -163,7 +163,12 @@ func (s *Server) handlePauseTakeover(w http.ResponseWriter, r *http.Request, own
 			return
 		}
 	}
-	st, err := s.tasks.PauseForTakeover(r.Context(), owner, taskID, body.OriginURL)
+	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
+	if err != nil {
+		s.writeTaskErr(w, err)
+		return
+	}
+	st, err := s.tasks.PauseForTakeover(r.Context(), taskOwner, taskID, body.OriginURL)
 	if err != nil {
 		s.writeTaskErr(w, err)
 		return
@@ -181,7 +186,12 @@ func (s *Server) handleResumeTakeover(w http.ResponseWriter, r *http.Request, ow
 			return
 		}
 	}
-	st, err := s.tasks.ResumeFromTakeover(r.Context(), owner, taskID, body.OriginURL)
+	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
+	if err != nil {
+		s.writeTaskErr(w, err)
+		return
+	}
+	st, err := s.tasks.ResumeFromTakeover(r.Context(), taskOwner, taskID, body.OriginURL)
 	if err != nil {
 		s.writeTaskErr(w, err)
 		return
@@ -191,7 +201,12 @@ func (s *Server) handleResumeTakeover(w http.ResponseWriter, r *http.Request, ow
 
 func (s *Server) handleStopTakeover(w http.ResponseWriter, r *http.Request, owner, _ string) {
 	taskID := r.PathValue("id")
-	st, err := s.tasks.StopTakeoverSession(r.Context(), owner, taskID)
+	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
+	if err != nil {
+		s.writeTaskErr(w, err)
+		return
+	}
+	st, err := s.tasks.StopTakeoverSession(r.Context(), taskOwner, taskID)
 	if err != nil {
 		s.writeTaskErr(w, err)
 		return
@@ -201,7 +216,12 @@ func (s *Server) handleStopTakeover(w http.ResponseWriter, r *http.Request, owne
 
 func (s *Server) handleGetTakeover(w http.ResponseWriter, r *http.Request, owner, _ string) {
 	taskID := r.PathValue("id")
-	st, err := s.tasks.GetTakeoverState(r.Context(), owner, taskID)
+	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
+	if err != nil {
+		s.writeTaskErr(w, err)
+		return
+	}
+	st, err := s.tasks.GetTakeoverState(r.Context(), taskOwner, taskID)
 	if err != nil {
 		s.writeTaskErr(w, err)
 		return

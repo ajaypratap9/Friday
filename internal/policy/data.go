@@ -119,38 +119,48 @@ type ContextItem struct {
 	SourceRef  string    `json:"source_ref,omitempty"`
 }
 
+// InlineAttachment holds an uploaded binary/text excerpt attached to a model inference turn.
+type InlineAttachment struct {
+	Name        string `json:"name"`
+	MimeType    string `json:"mime_type"`
+	Base64Data  string `json:"base64_data,omitempty"`
+	TextExcerpt string `json:"text_excerpt,omitempty"`
+}
+
 // RawModelRequest is the unvalidated input received from internal coordinator components.
 type RawModelRequest struct {
-	RequestID         string        `json:"request_id"`
-	Owner             string        `json:"owner"`
-	Purpose           Purpose       `json:"purpose"`
-	Modality          Modality      `json:"modality"`
-	Sensitivity       DataClass     `json:"sensitivity"`
-	ProviderGrant     bool          `json:"provider_grant"`
-	LiveSessionActive bool          `json:"live_session_active"`
-	LiveMediaEnabled  bool          `json:"live_media_enabled"` // disabled until Phase 10
-	PreferredRole     RoleName      `json:"preferred_role,omitempty"`
-	DeadlineMS        int64         `json:"deadline_ms,omitempty"`
-	ReadOnly          bool          `json:"-"` // derived strictly server-side from role
-	Prompt            string        `json:"prompt"`
-	ContextItems      []ContextItem `json:"context_items,omitempty"`
+	RequestID         string             `json:"request_id"`
+	Owner             string             `json:"owner"`
+	Purpose           Purpose            `json:"purpose"`
+	Modality          Modality           `json:"modality"`
+	Sensitivity       DataClass          `json:"sensitivity"`
+	ProviderGrant     bool               `json:"provider_grant"`
+	LiveSessionActive bool               `json:"live_session_active"`
+	LiveMediaEnabled  bool               `json:"live_media_enabled"` // disabled until Phase 10
+	PreferredRole     RoleName           `json:"preferred_role,omitempty"`
+	DeadlineMS        int64              `json:"deadline_ms,omitempty"`
+	ReadOnly          bool               `json:"-"` // derived strictly server-side from role
+	Prompt            string             `json:"prompt"`
+	ContextItems      []ContextItem      `json:"context_items,omitempty"`
+	Attachments       []InlineAttachment `json:"attachments,omitempty"`
 }
 
 // NormalizedRequest is a redacted, bounded, policy-checked request ready for model routing.
 type NormalizedRequest struct {
-	RequestID         string        `json:"request_id"`
-	Owner             string        `json:"owner"`
-	Role              RoleName      `json:"role"`
-	Purpose           Purpose       `json:"purpose"`
-	Modality          Modality      `json:"modality"`
-	EffectiveClass    DataClass     `json:"effective_class"`
-	ProviderGrant     bool          `json:"provider_grant"`
-	LiveSessionActive bool          `json:"live_session_active"`
-	DeadlineMS        int64         `json:"deadline_ms"`
-	ReadOnly          bool          `json:"-"`
-	Prompt            string        `json:"prompt"`
-	RedactedContext   []ContextItem `json:"redacted_context"`
-	DroppedItems      int           `json:"dropped_items"`
+	RequestID         string             `json:"request_id"`
+	Owner             string             `json:"owner"`
+	Role              RoleName           `json:"role"`
+	Purpose           Purpose            `json:"purpose"`
+	Modality          Modality           `json:"modality"`
+	EffectiveClass    DataClass          `json:"effective_class"`
+	ProviderGrant     bool               `json:"provider_grant"`
+	LiveSessionActive bool               `json:"live_session_active"`
+	DeadlineMS        int64              `json:"deadline_ms"`
+	ReadOnly          bool               `json:"-"`
+	Prompt            string             `json:"prompt"`
+	RedactedContext   []ContextItem      `json:"redacted_context"`
+	Attachments       []InlineAttachment `json:"attachments,omitempty"`
+	DroppedItems      int                `json:"dropped_items"`
 }
 
 // ProposedAction represents an unexecuted model suggestion requiring independent policy verification.
@@ -394,8 +404,29 @@ func NormalizeRequest(raw RawModelRequest) (NormalizedRequest, error) {
 		ReadOnly:          raw.ReadOnly,
 		Prompt:            strings.TrimSpace(raw.Prompt),
 		RedactedContext:   kept,
+		Attachments:       sanitizeAttachments(raw.Attachments),
 		DroppedItems:      dropped,
 	}, nil
+}
+
+func sanitizeAttachments(in []InlineAttachment) []InlineAttachment {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]InlineAttachment, 0, len(in))
+	for _, a := range in {
+		if ContainsPotentialSecret(a.TextExcerpt) || ContainsPotentialSecret(a.Name) {
+			continue
+		}
+		if len(a.Base64Data) > 4*1024*1024 {
+			continue
+		}
+		out = append(out, a)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
 }
 
 func selectRole(raw RawModelRequest) RoleName {
