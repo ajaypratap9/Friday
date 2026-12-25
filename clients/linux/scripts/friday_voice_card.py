@@ -138,13 +138,13 @@ class FridayVoiceCardWindow(Gtk.Window):
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
         self.set_accept_focus(False)
-        self.set_default_size(224, 294)
+        self.set_default_size(144, 188)
 
         css = b"""
         window.friday-card {
             background-color: #0E1016;
-            border-radius: 22px;
-            border: 3px solid #D32F2F;
+            border-radius: 18px;
+            border: 2.5px solid #D32F2F;
         }
         """
         prov = Gtk.CssProvider()
@@ -188,8 +188,8 @@ class FridayVoiceCardWindow(Gtk.Window):
             geom = mon.get_geometry()
             w, h = self.get_size()
             if w <= 1:
-                w, h = 224, 294
-            self.move(geom.x + geom.width - w - 20, geom.y + geom.height - h - 24)
+                w, h = 144, 188
+            self.move(geom.x + geom.width - w - 16, geom.y + geom.height - h - 20)
         except Exception:
             pass
 
@@ -232,13 +232,46 @@ class FridayVoiceCardWindow(Gtk.Window):
                 stderr=subprocess.DEVNULL,
             )
 
+            # Greet Ajay immediately when wake card opens
+            try:
+                greet_msg = json.dumps({
+                    "type": "text",
+                    "text": "Ajay Sir just said Hey Friday and opened the laptop voice card. Greet him briefly and warmly right now in 1 short sentence.",
+                }).encode("utf-8")
+                ws_send_frame(self.sock, self.write_lock, 0x1, greet_msg)
+            except Exception:
+                pass
+
             def mic_loop():
+                import math
+                import struct as st
+                noise_floor = 180.0
+                speaking = False
+                silent_chunks = 0
+                speech_chunks = 0
                 while self.running and self.rec_proc and self.rec_proc.stdout:
                     chunk = self.rec_proc.stdout.read(640)  # 20ms @ 16kHz mono PCM16
                     if not chunk:
                         break
                     try:
                         ws_send_frame(self.sock, self.write_lock, 0x2, chunk)
+                        samples = st.unpack("<" + "h" * (len(chunk) // 2), chunk)
+                        rms = math.sqrt(sum(s * s for s in samples) / max(1, len(samples)))
+                        thresh = max(420.0, noise_floor * 2.4)
+                        if rms >= thresh:
+                            speaking = True
+                            speech_chunks += 1
+                            silent_chunks = 0
+                        else:
+                            if not speaking:
+                                noise_floor = (noise_floor * 0.94) + (rms * 0.06)
+                            else:
+                                silent_chunks += 1
+                                if silent_chunks >= 16 and speech_chunks >= 4:  # 320ms post-speech pause -> flush turn immediately
+                                    speaking = False
+                                    silent_chunks = 0
+                                    speech_chunks = 0
+                                    ws_send_frame(self.sock, self.write_lock, 0x1, b'{"type":"audio_stream_end"}')
                     except Exception:
                         break
 
@@ -271,9 +304,15 @@ class FridayVoiceCardWindow(Gtk.Window):
                     if t == "interrupted":
                         self._flush_player()
                     elif t == "user_transcript":
-                        low = str(ev.get("text", "")).lower()
-                        if any(k in low for k in ("bye friday", "goodbye friday", "close friday", "band karo", "stop listening")):
-                            GLib.timeout_add(1600, self.shutdown)
+                        import re as _re
+                        low = _re.sub(r"[^a-z0-9\s]", " ", str(ev.get("text", "")).lower())
+                        low = " ".join(low.split())
+                        if any(k in low for k in (
+                            "bye friday", "by friday", "goodbye friday", "friday bye",
+                            "friday call end", "call end", "end call", "end the call",
+                            "close card", "close friday", "band kar", "band karo", "stop listening",
+                        )):
+                            GLib.timeout_add(300, self.shutdown)
         except Exception:
             pass
         finally:

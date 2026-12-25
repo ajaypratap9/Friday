@@ -463,10 +463,9 @@ fun FridayAdminShell(
         }
     }
 
-    LaunchedEffect(activeBrowserTaskId, activeScreen, useLiveServer, offlineMode) {
+    LaunchedEffect(activeBrowserTaskId, activeScreen, takeoverState?.state, useLiveServer, offlineMode) {
         if (activeBrowserTaskId.isBlank() || !useLiveServer || offlineMode) return@LaunchedEffect
         var idleTicks = 0
-        val pollDelayMs = if (activeScreen == FridayScreen.BROWSER_LIVE) 450L else 750L
         while (idleTicks < 60 && activeBrowserTaskId.isNotBlank()) {
             activeTransport.fetchTakeoverFrame(activeBrowserTaskId).onSuccess { fr ->
                 activeBrowserFrame = fr
@@ -477,7 +476,32 @@ fun FridayAdminShell(
                     idleTicks = 0
                 }
             }
+            val pollDelayMs = when {
+                activeScreen == FridayScreen.BROWSER_LIVE &&
+                    (takeoverState?.state == "takeover_paused" || activeBrowserFrame?.takeoverState == "takeover_paused") -> 160L
+                activeScreen == FridayScreen.BROWSER_LIVE -> 320L
+                else -> 650L
+            }
             delay(pollDelayMs)
+        }
+    }
+
+    fun sendBrowserInputImmediate(
+        kind: String,
+        xNorm: Float = 0f,
+        yNorm: Float = 0f,
+        textValue: String = "",
+        urlValue: String = "",
+    ) {
+        val tid = activeBrowserTaskId
+        if (tid.isBlank()) return
+        scope.launch {
+            activeTransport.sendTakeoverInput(tid, kind, xNorm = xNorm, yNorm = yNorm, textValue = textValue, urlValue = urlValue)
+            delay(110L)
+            activeTransport.fetchTakeoverFrame(tid).onSuccess { fr ->
+                activeBrowserFrame = fr
+                if (fr.currentUrl.isNotBlank()) activeBrowserOriginUrl = fr.currentUrl
+            }
         }
     }
 
@@ -782,7 +806,7 @@ fun FridayAdminShell(
         val devPrefix = if (isTeammateMode) "team" else "admin"
         val myDevId = SessionStore.stableDeviceId(context, devPrefix)
         while (true) {
-            delay(10_000L)
+            delay(3_000L)
             eventSync.syncOnce()
             if (liveScopes.canProactiveNotify) {
                 activeTransport.fetchPendingCalls().onSuccess { pendingCalls ->
@@ -1640,28 +1664,28 @@ fun FridayAdminShell(
                                     }
                                 },
                                 onTapNormalized = { x, y ->
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "tap", xNorm = x, yNorm = y) }
+                                    sendBrowserInputImmediate("tap", xNorm = x, yNorm = y)
                                 },
                                 onSendType = { txt ->
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "type", textValue = txt) }
+                                    sendBrowserInputImmediate("type", textValue = txt)
                                 },
                                 onScrollDown = {
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "scroll", yNorm = 0.6f) }
+                                    sendBrowserInputImmediate("scroll", yNorm = 0.6f)
                                 },
                                 onScrollUp = {
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "scroll_up", yNorm = 0.6f) }
+                                    sendBrowserInputImmediate("scroll_up", yNorm = 0.6f)
                                 },
                                 onSendKey = { keyName ->
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "key", textValue = keyName) }
+                                    sendBrowserInputImmediate("key", textValue = keyName)
                                 },
                                 onNavigateUrl = { url ->
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "navigate", urlValue = url) }
+                                    sendBrowserInputImmediate("navigate", urlValue = url)
                                 },
                                 onGoBackPage = {
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "back") }
+                                    sendBrowserInputImmediate("back")
                                 },
                                 onRefreshPage = {
-                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "refresh") }
+                                    sendBrowserInputImmediate("refresh")
                                 },
                                 onStartInteractiveBrowser = {
                                     startInteractiveBrowserSession(activeBrowserOriginUrl.ifBlank { "https://duckduckgo.com" })

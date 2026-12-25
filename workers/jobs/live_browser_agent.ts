@@ -187,6 +187,24 @@ async function clickVisualCursor(page: Page, x: number, y: number): Promise<void
   await page.waitForTimeout(200);
 }
 
+async function instantHumanTap(page: Page, x: number, y: number): Promise<void> {
+  await ensureVisualCursor(page);
+  await page.mouse.click(x, y);
+  try {
+    await page.evaluate(
+      ({ px, py }) => {
+        const ptr = document.getElementById("friday-ai-pointer");
+        const b = document.getElementById("friday-ai-badge");
+        if (b) b.textContent = "YOU";
+        if (ptr) ptr.style.transform = `translate3d(${px}px,${py}px,0)`;
+      },
+      { px: x, py: y }
+    );
+  } catch {
+    // Ignore
+  }
+}
+
 async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> {
   try {
     return await page.evaluate(() => {
@@ -277,11 +295,17 @@ async function isEditableFocused(page: Page): Promise<boolean> {
   }
 }
 
-async function pushFrame(args: AgentLaunchArgs, page: Page, statusText: string, activeInputOverride?: boolean): Promise<string> {
+async function pushFrame(
+  args: AgentLaunchArgs,
+  page: Page,
+  statusText: string,
+  activeInputOverride?: boolean,
+  quality = 62
+): Promise<string> {
   try {
     await ensureVisualCursor(page);
     const activeInput = activeInputOverride ?? (await isEditableFocused(page));
-    const shot = await page.screenshot({ type: "jpeg", quality: 68, fullPage: false });
+    const shot = await page.screenshot({ type: "jpeg", quality, fullPage: false });
     const b64 = shot.toString("base64");
     await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover/frame`, {
       current_url: page.url(),
@@ -295,12 +319,16 @@ async function pushFrame(args: AgentLaunchArgs, page: Page, statusText: string, 
   }
 }
 
-async function applyRemoteInputs(args: AgentLaunchArgs, page: Page): Promise<"automated" | "paused" | "stopped"> {
+async function applyRemoteInputs(
+  args: AgentLaunchArgs,
+  page: Page
+): Promise<{ mode: "automated" | "paused" | "stopped"; applied: number }> {
   let takeoverMode: "automated" | "paused" | "stopped" = "automated";
+  let applied = 0;
   const stRes = await coordFetch(args, "GET", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover`);
   if (stRes && stRes.ok) {
     const st = (await stRes.json()) as { state?: string };
-    if (st.state === "stopped") return "stopped";
+    if (st.state === "stopped") return { mode: "stopped", applied };
     if (st.state === "takeover_paused") takeoverMode = "paused";
   }
 
@@ -317,42 +345,54 @@ async function applyRemoteInputs(args: AgentLaunchArgs, page: Page): Promise<"au
     };
     const vp = page.viewportSize() ?? { width: 1280, height: 760 };
     for (const ev of data.inputs ?? []) {
+      applied++;
       try {
         switch (ev.kind) {
           case "tap": {
             const x = Math.max(2, Math.min(vp.width - 2, Math.round(ev.x_norm * vp.width)));
             const y = Math.max(2, Math.min(vp.height - 2, Math.round(ev.y_norm * vp.height)));
-            await clickVisualCursor(page, x, y);
+            await instantHumanTap(page, x, y);
             const focusedEditable = await isEditableFocused(page);
-            await pushFrame(args, page, focusedEditable ? "Input active — type on your keyboard" : "Tapped", focusedEditable);
+            await pushFrame(
+              args,
+              page,
+              focusedEditable ? "Input active — type on your keyboard" : "Your Control",
+              focusedEditable,
+              48
+            );
             break;
           }
           case "type":
             if (ev.text_value !== undefined && ev.text_value !== "") {
               const sendEnter = ev.text_value.endsWith("\n");
               const clean = ev.text_value.replace(/\n+$/, "");
-              if (clean) await page.keyboard.type(clean, { delay: 14 });
+              if (clean) await page.keyboard.insertText(clean);
               if (sendEnter) await page.keyboard.press("Enter");
-              await pushFrame(args, page, "Typed");
+              await pushFrame(args, page, "Typed", undefined, 48);
             }
             break;
           case "scroll":
             await page.mouse.wheel(0, Math.round((ev.y_norm || 0.45) * 620));
+            await pushFrame(args, page, "Scrolled", undefined, 48);
             break;
           case "scroll_up":
             await page.mouse.wheel(0, -Math.round(Math.abs(ev.y_norm || 0.45) * 620));
+            await pushFrame(args, page, "Scrolled up", undefined, 48);
             break;
           case "navigate":
             if (ev.url_value) {
               const target = assertAllowedDestination(ev.url_value);
               await page.goto(target.toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
+              await pushFrame(args, page, "Navigated", undefined, 50);
             }
             break;
           case "back":
             await page.goBack();
+            await pushFrame(args, page, "Back", undefined, 50);
             break;
           case "refresh":
             await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 });
+            await pushFrame(args, page, "Refreshed", undefined, 50);
             break;
           case "key":
             if (ev.text_value === "F5" || ev.text_value === "Refresh") {
@@ -360,6 +400,7 @@ async function applyRemoteInputs(args: AgentLaunchArgs, page: Page): Promise<"au
             } else if (ev.text_value) {
               await page.keyboard.press(ev.text_value);
             }
+            await pushFrame(args, page, "Your Control", undefined, 48);
             break;
         }
       } catch {
@@ -367,8 +408,10 @@ async function applyRemoteInputs(args: AgentLaunchArgs, page: Page): Promise<"au
       }
     }
   }
-  return takeoverMode;
+  return { mode: takeoverMode, applied };
 }
+
+const visionCooldown = new Map<string, number>();
 
 async function askGeminiBrowserVision(
   apiKey: string,
@@ -378,7 +421,8 @@ async function askGeminiBrowserVision(
   jpegBase64: string,
   domNodes: InteractiveDomNode[],
   history: string[],
-  step: number
+  step: number,
+  signal?: AbortSignal
 ): Promise<VisionBrowserStep> {
   const domTable = domNodes
     .map((n) => `[${n.id}] <${n.tag} role=${n.role}> "${n.label}"${n.value ? ` val="${n.value}"` : ""} @(${n.cx},${n.cy})`)
@@ -421,42 +465,55 @@ async function askGeminiBrowserVision(
     generationConfig: { temperature: 0.1, responseMimeType: "application/json" },
   };
 
-  const models = Array.from(new Set([model, "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"].map((s) => s.trim()).filter(Boolean)));
+  const models = Array.from(
+    new Set([model, "gemini-flash-lite-latest", "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview"].map((s) => s.trim()).filter(Boolean))
+  );
   const keys = Array.from(
     new Set(
-      [process.env.GEMINI_PLAN_KEY ?? "", apiKey, process.env.GEMINI_CHAT_KEY ?? "", process.env.GEMINI_LIVE_KEY ?? ""]
+      [process.env.GEMINI_CHAT_KEY ?? "", process.env.GEMINI_PLAN_KEY ?? "", apiKey, process.env.GEMINI_LIVE_KEY ?? ""]
         .map((s) => s.trim())
         .filter(Boolean)
     )
   );
-  let lastErr: Error | null = null;
+  const nowMs = Date.now();
+  const activePairs: Array<[string, string]> = [];
+  const coolingPairs: Array<[string, string]> = [];
   for (const m of models) {
     for (const k of keys) {
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": k },
-        body: JSON.stringify(payload),
-      });
-      if (resp.ok) {
-        const d = (await resp.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        let raw = d.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "{}";
-        raw = raw.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
-        return JSON.parse(raw) as VisionBrowserStep;
-      }
-      lastErr = new Error(`Vision API HTTP ${resp.status} (${m})`);
-      if (![404, 429, 500, 502, 503, 504].includes(resp.status)) {
-        throw lastErr;
-      }
+      const ck = `${m}:${k}`;
+      if ((visionCooldown.get(ck) ?? 0) > nowMs) coolingPairs.push([m, k]);
+      else activePairs.push([m, k]);
     }
+  }
+  let lastErr: Error | null = null;
+  for (const [m, k] of [...activePairs, ...coolingPairs]) {
+    const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": k },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (resp.ok) {
+      const d = (await resp.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      let raw = d.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "{}";
+      raw = raw.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
+      return JSON.parse(raw) as VisionBrowserStep;
+    }
+    lastErr = new Error(`Vision API HTTP ${resp.status} (${m})`);
+    if ([404, 429, 500, 502, 503, 504].includes(resp.status)) {
+      visionCooldown.set(`${m}:${k}`, Date.now() + 90_000);
+      continue;
+    }
+    throw lastErr;
   }
   throw lastErr ?? new Error("All browser vision keys/models failed");
 }
 
 export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> {
-  const apiKey = (process.env.GEMINI_PLAN_KEY ?? process.env.GEMINI_CHAT_KEY ?? process.env.GEMINI_LIVE_KEY ?? "").trim();
-  const visionModel = (process.env.FRIDAY_VISION_MODEL ?? "gemini-3-flash-preview").trim();
+  const apiKey = (process.env.GEMINI_CHAT_KEY ?? process.env.GEMINI_PLAN_KEY ?? process.env.GEMINI_LIVE_KEY ?? "").trim();
+  const visionModel = (process.env.FRIDAY_VISION_MODEL ?? "gemini-flash-lite-latest").trim();
   const brave = args.useBrave && existsSync("/usr/bin/brave-browser") ? "/usr/bin/brave-browser" : undefined;
   const executablePath = brave ?? resolveChromiumExecutable();
 
@@ -509,40 +566,65 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
       }
     });
     await page.goto(assertAllowedDestination(startUrl).toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
-    await page.waitForTimeout(900);
+    if (!interactiveOnly) {
+      await page.waitForTimeout(450);
+    }
     await ensureVisualCursor(page);
 
     const vp = page.viewportSize() ?? { width: 1280, height: 760 };
     const history: string[] = [];
+    let lastPausedFrameAt = 0;
 
     for (let step = 1; step <= 22 && !stopped; step++) {
-      // Honor takeover pause / stop / remote inputs
+      // Honor takeover pause / stop / remote inputs with real-time 70ms input pump
       while (!stopped) {
-        const mode = await applyRemoteInputs(args, page);
+        const { mode, applied } = await applyRemoteInputs(args, page);
         if (mode === "stopped") {
           await updateStatus(args, "cancelled", "Stopped by owner");
           return;
         }
-        const b64 = await pushFrame(
-          args,
-          page,
-          mode === "paused" ? "Your Control (Tap, Zoom, Type, Scroll)" : `Step ${step}: Observing DOM & viewport...`
-        );
-        if (mode !== "paused") {
-          if (interactiveOnly) {
-            await page.waitForTimeout(220);
-            continue;
+        if (mode === "paused") {
+          const now = Date.now();
+          if (lastPausedFrameAt === 0 || (applied === 0 && now - lastPausedFrameAt >= 480)) {
+            await pushFrame(args, page, "Your Control (Tap, Zoom, Type, Scroll)", undefined, 50);
+            lastPausedFrameAt = Date.now();
+          } else if (applied > 0) {
+            lastPausedFrameAt = Date.now();
           }
-          if (!apiKey) {
-            await page.waitForTimeout(4000);
-            await updateStatus(args, "succeeded", `Loaded ${page.url()}`);
-            return;
-          }
+          await page.waitForTimeout(70);
+          continue;
+        }
+        lastPausedFrameAt = 0;
+        const b64 = await pushFrame(args, page, `Step ${step}: Observing DOM & viewport...`);
+        if (interactiveOnly) {
+          await page.waitForTimeout(220);
+          continue;
+        }
+        if (!apiKey) {
+          await page.waitForTimeout(4000);
+          await updateStatus(args, "succeeded", `Loaded ${page.url()}`);
+          return;
+        }
+        try {
+          const domNodes = await collectInteractiveDom(page);
+          const aiAbort = new AbortController();
+          const abortTimer = setInterval(() => {
+            void coordFetch(args, "GET", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover`).then(async (res) => {
+              if (!res?.ok) return;
+              const st = (await res.json()) as { state?: string };
+              if (st.state === "takeover_paused" || st.state === "stopped") {
+                aiAbort.abort();
+              }
+            });
+          }, 250);
+          let action: VisionBrowserStep;
           try {
-            const domNodes = await collectInteractiveDom(page);
-            const action = await askGeminiBrowserVision(apiKey, visionModel, args.prompt, page.url(), b64, domNodes, history, step);
-            const desc = (action.status ?? action.thought ?? action.action).slice(0, 140);
-            await pushFrame(args, page, desc);
+            action = await askGeminiBrowserVision(apiKey, visionModel, args.prompt, page.url(), b64, domNodes, history, step, aiAbort.signal);
+          } finally {
+            clearInterval(abortTimer);
+          }
+          const desc = (action.status ?? action.thought ?? action.action).slice(0, 140);
+          await pushFrame(args, page, desc);
 
             if (action.action === "done") {
               const ev = (action.verification_evidence ?? "").trim();
@@ -649,13 +731,15 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
               await page.waitForTimeout(Math.min(5000, Math.max(800, (action.seconds ?? 1.5) * 1000)));
             }
           } catch (err) {
+            if ((err as { name?: string })?.name === "AbortError") {
+              history.push(`Step ${step}: yielded immediately to owner Take Over`);
+              continue;
+            }
             history.push(`Step ${step} retry: ${err instanceof Error ? err.message : String(err)}`);
             await page.waitForTimeout(900);
           }
           break;
         }
-        await page.waitForTimeout(160);
-      }
     }
 
     await pushFrame(args, page, "Step limit reached");

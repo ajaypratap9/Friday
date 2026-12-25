@@ -10,6 +10,7 @@ Works identically whether Coordinator runs on a remote VPS OR locally on this ma
 """
 
 import argparse
+import glob
 import io
 import json
 import os
@@ -219,6 +220,10 @@ class FridayPcAgent:
         env.setdefault("DISPLAY", ":0")
         env.setdefault("WAYLAND_DISPLAY", "wayland-0")
         env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        if not env.get("XAUTHORITY"):
+            cands = sorted(glob.glob(f"/run/user/{os.getuid()}/.mutter-Xwaylandauth.*"))
+            if cands:
+                env["XAUTHORITY"] = cands[0]
 
         proc = subprocess.Popen(
             ["python3", agent_script, "--coord-url", self.coord_url, "--task-id", task_id, "--prompt", prompt],
@@ -314,7 +319,7 @@ class FridayPcAgent:
 
             samples = np.frombuffer(b"".join(ring_chunks[-14:]), dtype=np.int16)
             rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) if len(samples) else 0.0
-            if rms < 480.0:
+            if rms < 900.0:
                 continue
 
             # Transcribe recent 1.4s speech window locally offline via cached tiny Whisper
@@ -333,6 +338,8 @@ class FridayPcAgent:
                     cooldown_until = time.monotonic() + 6.0
                     ring_chunks.clear()
                     self.launch_voice_card()
+                else:
+                    cooldown_until = time.monotonic() + 1.0
             except Exception:
                 cooldown_until = time.monotonic() + 2.0
 

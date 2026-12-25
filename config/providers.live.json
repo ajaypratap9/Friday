@@ -7,14 +7,14 @@
       "account": "google-A",
       "project": "friday-chat-A",
       "credential": "GEMINI_CHAT_KEY",
-      "model": "gemini-3-flash-preview"
+      "model": "gemini-flash-lite-latest"
     },
     "plan": {
       "provider": "gemini",
       "account": "google-B",
       "project": "friday-plan-B",
       "credential": "GEMINI_PLAN_KEY",
-      "model": "gemini-3.1-flash-lite-preview"
+      "model": "gemini-flash-lite-latest"
     },
     "live": {
       "provider": "gemini",

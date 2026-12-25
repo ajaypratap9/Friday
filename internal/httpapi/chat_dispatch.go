@@ -474,7 +474,7 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 	forceTask := strings.EqualFold(explicitPurpose, "task_dispatch")
 
 	// Fast proactive call cue
-	if containsAny(lower, "call me right now", "call me now", "mujhe call karo", "phone me now") {
+	if containsAny(lower, "call me right now", "call me now", "mujhe call karo", "phone me now", "mobile par call", "phone par call", "call my mobile", "call my phone", "call on my mobile", "call on my phone") {
 		return intentDecision{Route: "proactive_call", Goal: prompt}
 	}
 	// Explicit memory save cue
