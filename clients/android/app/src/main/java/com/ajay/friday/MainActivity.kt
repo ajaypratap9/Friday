@@ -2,6 +2,7 @@ package com.ajay.friday
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
@@ -28,6 +29,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +41,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -49,6 +52,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +62,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -137,6 +142,7 @@ import com.ajay.friday.sync.RemoteTakeoverFrame
 import com.ajay.friday.sync.RemoteTakeoverState
 import com.ajay.friday.sync.RemoteUserScopeEntry
 import com.ajay.friday.theme.CanvasOffWhite
+import com.ajay.friday.theme.EmeraldGreen
 import com.ajay.friday.theme.FridayTheme
 import com.ajay.friday.theme.HairlineBorder
 import com.ajay.friday.theme.InkBlack
@@ -175,6 +181,16 @@ enum class FridayScreen(val title: String) {
 }
 
 class MainActivity : ComponentActivity() {
+    private var pendingNotifCallAction by mutableStateOf<Pair<String, String>?>(null)
+
+    private fun extractNotifCallAction(intent: Intent?) {
+        val act = intent?.getStringExtra("friday_call_action").orEmpty().trim()
+        val cid = intent?.getStringExtra("friday_call_id").orEmpty().trim()
+        if (act.isNotEmpty() && cid.isNotEmpty()) {
+            pendingNotifCallAction = act to cid
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE),
@@ -182,22 +198,34 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         val openCallOnStart = intent?.getBooleanExtra(FridayCallForegroundService.EXTRA_OPEN_CALL, false) == true
+        extractNotifCallAction(intent)
         val db = FridayDatabase.openPersistent(applicationContext)
         setContent {
             FridayTheme {
-                FridayRoot(db = db, openCallInitially = openCallOnStart)
+                FridayRoot(
+                    db = db,
+                    openCallInitially = openCallOnStart,
+                    notifCallAction = pendingNotifCallAction,
+                    onConsumeNotifCallAction = { pendingNotifCallAction = null },
+                )
             }
         }
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        extractNotifCallAction(intent)
     }
 }
 
 @Composable
-fun FridayRoot(db: FridayDatabase, openCallInitially: Boolean = false) {
+fun FridayRoot(
+    db: FridayDatabase,
+    openCallInitially: Boolean = false,
+    notifCallAction: Pair<String, String>? = null,
+    onConsumeNotifCallAction: () -> Unit = {},
+) {
     val context = LocalContext.current
     val rootView = LocalView.current
     val scope = rememberCoroutineScope()
@@ -259,6 +287,8 @@ fun FridayRoot(db: FridayDatabase, openCallInitially: Boolean = false) {
                     session = activeSession,
                     isTeammateMode = BuildConfig.IS_TEAMMATE_APP || activeSession.role == "teammate",
                     openCallInitially = openCallInitially,
+                    notifCallAction = notifCallAction,
+                    onConsumeNotifCallAction = onConsumeNotifCallAction,
                     onSignOut = {
                         SessionStore.clear(context)
                         session = null
@@ -283,6 +313,8 @@ fun FridayAdminShell(
     session: AdminSession,
     isTeammateMode: Boolean = false,
     openCallInitially: Boolean = false,
+    notifCallAction: Pair<String, String>? = null,
+    onConsumeNotifCallAction: () -> Unit = {},
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -364,26 +396,32 @@ fun FridayAdminShell(
     var attachmentName by remember { mutableStateOf<String?>(null) }
     var attachmentPreview by remember { mutableStateOf<AttachmentDraft?>(null) }
     val sentThumbs = remember { mutableStateMapOf<String, ImageBitmap>() }
+    val myDeviceId = remember(isTeammateMode) {
+        SessionStore.stableDeviceId(context, if (isTeammateMode) "team" else "admin")
+    }
 
     fun pushDeviceTelemetry() {
-        val devPrefix = if (isTeammateMode) "team" else "admin"
-        val devId = SessionStore.stableDeviceId(context, devPrefix)
         scope.launch {
+            val label = if (isTeammateMode && session.displayName.isNotBlank()) {
+                "${Build.MANUFACTURER} ${Build.MODEL} (${session.displayName})"
+            } else {
+                "${Build.MANUFACTURER} ${Build.MODEL}"
+            }
             val (caps, entries) = TelemetryCollector.collectPermittedTelemetry(context)
             activeTransport.pushSelfTelemetry(
-                deviceId = devId,
-                displayName = "${Build.MANUFACTURER} ${Build.MODEL}",
+                deviceId = myDeviceId,
+                displayName = label,
                 platform = "android",
                 capabilities = caps,
                 telemetry = entries,
             )
             val (totalPhotos, recent30) = TelemetryCollector.collectGalleryPage(context, offset = 0, limit = 30)
             if (recent30.isNotEmpty() || totalPhotos > 0) {
-                activeTransport.pushSelfGallery(devId, totalPhotos, recent30)
+                activeTransport.pushSelfGallery(myDeviceId, totalPhotos, recent30)
                 if (totalPhotos > 30) {
                     val (t2, next30) = TelemetryCollector.collectGalleryPage(context, offset = 30, limit = 30)
                     if (next30.isNotEmpty()) {
-                        activeTransport.pushSelfGallery(devId, t2, next30)
+                        activeTransport.pushSelfGallery(myDeviceId, t2, next30)
                     }
                 }
             }
@@ -813,11 +851,55 @@ fun FridayAdminShell(
         onDispose { CallRingtoneController.stopRinging(context) }
     }
 
+    fun acceptIncomingCall(cid: String) {
+        scope.launch {
+            activeTransport.acceptCallInvite(cid, myDeviceId, videoConsent = false)
+                .onSuccess { claimed ->
+                    NotificationHelper.cancelCallInviteNotification(context)
+                    incomingSnapshot = incomingCoordinator.onAnswerAccepted(
+                        claimedBy = claimed.claimedBy.ifBlank { myDeviceId },
+                        mediaTicket = claimed.mediaTicket,
+                    )
+                    activeScreen = FridayScreen.CALL
+                    startRealVoiceCall()
+                }
+                .onFailure { err ->
+                    NotificationHelper.cancelCallInviteNotification(context)
+                    incomingSnapshot = incomingCoordinator.onAnswerLostToSiblingDevice(
+                        err.message ?: "Already claimed",
+                    )
+                    statusNotice = "Call unavailable: ${err.message ?: "Already claimed"}"
+                }
+        }
+    }
+
+    fun declineIncomingCall(cid: String) {
+        scope.launch {
+            activeTransport.declineCallInvite(cid, "owner_declined")
+            NotificationHelper.cancelCallInviteNotification(context)
+            incomingSnapshot = incomingCoordinator.onDeclinedOrMissed(
+                reason = "owner_declined",
+                facts = "User declined call invite $cid",
+                nextAction = "Inspect alerts or chat",
+                nowMs = System.currentTimeMillis(),
+            )
+        }
+    }
+
+    LaunchedEffect(notifCallAction, session.accessToken) {
+        val pending = notifCallAction ?: return@LaunchedEffect
+        val (act, cid) = pending
+        onConsumeNotifCallAction()
+        if (act == "answer") {
+            acceptIncomingCall(cid)
+        } else if (act == "decline") {
+            declineIncomingCall(cid)
+        }
+    }
+
     // Background foreground-active loop for proactive FRIDAY messages, incoming call invites, and remote utility commands
     LaunchedEffect(useLiveServer, offlineMode, session.accessToken) {
         if (!useLiveServer || offlineMode) return@LaunchedEffect
-        val devPrefix = if (isTeammateMode) "team" else "admin"
-        val myDevId = SessionStore.stableDeviceId(context, devPrefix)
         while (true) {
             delay(3_000L)
             eventSync.syncOnce()
@@ -839,15 +921,15 @@ fun FridayAdminShell(
                             postSystemNotification = true,
                         )
                         incomingSnapshot = incomingCoordinator.onIncomingInviteOffered(push, System.currentTimeMillis())
-                        if (activeScreen != FridayScreen.CALL) {
-                            statusNotice = "Incoming FRIDAY Call: ${fresh.reason}"
+                        if (activeScreen != FridayScreen.CALL && callAudioSnapshot.lifecycle != CallLifecycleState.ACTIVE) {
+                            activeScreen = FridayScreen.CALL
                         }
                     }
                 }
             }
-            activeTransport.pollSelfCommands(myDevId).onSuccess { cmds ->
+            activeTransport.pollSelfCommands(myDeviceId).onSuccess { cmds ->
                 cmds.forEach { cmd ->
-                    executeRemoteUtilityCommand(myDevId, cmd.id, cmd.command)
+                    executeRemoteUtilityCommand(myDeviceId, cmd.id, cmd.command)
                 }
             }
         }
@@ -1812,37 +1894,8 @@ fun FridayAdminShell(
                                                 }
                                         }
                                     },
-                                    onAnswerIncomingInvite = { cid ->
-                                        scope.launch {
-                                            activeTransport.acceptCallInvite(cid, selectedDevice, videoConsent = false)
-                                                .onSuccess { claimed ->
-                                                    NotificationHelper.cancelCallInviteNotification(context)
-                                                    incomingSnapshot = incomingCoordinator.onAnswerAccepted(
-                                                        claimedBy = claimed.claimedBy.ifBlank { selectedDevice },
-                                                        mediaTicket = claimed.mediaTicket,
-                                                    )
-                                                    startRealVoiceCall()
-                                                }
-                                                .onFailure { err ->
-                                                    NotificationHelper.cancelCallInviteNotification(context)
-                                                    incomingSnapshot = incomingCoordinator.onAnswerLostToSiblingDevice(
-                                                        err.message ?: "Already claimed",
-                                                    )
-                                                }
-                                        }
-                                    },
-                                    onDeclineIncomingInvite = { cid ->
-                                        scope.launch {
-                                            activeTransport.declineCallInvite(cid, "owner_declined")
-                                            NotificationHelper.cancelCallInviteNotification(context)
-                                            incomingSnapshot = incomingCoordinator.onDeclinedOrMissed(
-                                                reason = "owner_declined",
-                                                facts = "Owner declined call invite $cid",
-                                                nextAction = "Inspect incident details in Chat or Alerts",
-                                                nowMs = System.currentTimeMillis(),
-                                            )
-                                        }
-                                    },
+                                    onAnswerIncomingInvite = { cid -> acceptIncomingCall(cid) },
+                                    onDeclineIncomingInvite = { cid -> declineIncomingCall(cid) },
                                     onEnableSeparateVideo = {
                                         incomingSnapshot = incomingCoordinator.grantSeparateVideoConsent()
                                     },
@@ -1874,6 +1927,58 @@ fun FridayAdminShell(
                                         }
                                     },
                                 )
+                            }
+                        }
+                    }
+
+                    if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING &&
+                        incomingSnapshot.activeInvite != null &&
+                        effectiveScreen != FridayScreen.CALL
+                    ) {
+                        val ringInv = incomingSnapshot.activeInvite!!
+                        Surface(
+                            color = PureWhite,
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.5.dp, MarvelRed),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(ringInv.privacySafeTitle, color = InkBlack, style = MaterialTheme.typography.titleSmall)
+                                    Text("Tap Pick Up to talk live with FRIDAY", color = MarvelDarkRed, style = MaterialTheme.typography.bodySmall)
+                                }
+                                Button(
+                                    onClick = {
+                                        FridayHaptics.confirm(rootView)
+                                        acceptIncomingCall(ringInv.callId)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = PureWhite),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Pick Up")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        FridayHaptics.warning(rootView)
+                                        declineIncomingCall(ringInv.callId)
+                                    },
+                                    border = BorderStroke(1.dp, MarvelRed),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Rounded.CallEnd, contentDescription = "Decline", tint = MarvelDarkRed, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
                     }

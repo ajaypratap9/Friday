@@ -156,6 +156,52 @@ func run(args []string) error {
 			AccessToken: token,
 		})
 	}
+	registeredTeam := map[string]bool{}
+	registerTeammate := func(u, name, pass, tok string) error {
+		u = strings.TrimSpace(u)
+		tok = strings.TrimSpace(tok)
+		if u == "" || tok == "" {
+			return nil
+		}
+		key := strings.ToLower(u)
+		if registeredTeam[key] {
+			return nil
+		}
+		registeredTeam[key] = true
+		teamOwner := "team:" + key
+		if strings.TrimSpace(name) == "" {
+			name = u
+		}
+		if err := st.EnsureOwner(ctx, teamOwner, name); err != nil {
+			return fmt.Errorf("ensure teammate owner: %w", err)
+		}
+		api.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
+			Owner:       teamOwner,
+			DisplayName: strings.TrimSpace(name),
+			Username:    u,
+			Password:    pass,
+			Role:        "teammate",
+			AccessToken: tok,
+		})
+		return nil
+	}
+	if rawTeamList := strings.TrimSpace(os.Getenv("FRIDAY_TEAMMATES_JSON")); rawTeamList != "" {
+		var entries []struct {
+			Username    string `json:"username"`
+			DisplayName string `json:"display_name"`
+			Password    string `json:"password"`
+			Token       string `json:"token"`
+		}
+		if err := json.Unmarshal([]byte(rawTeamList), &entries); err == nil {
+			for _, e := range entries {
+				if err := registerTeammate(e.Username, e.DisplayName, e.Password, e.Token); err != nil {
+					return err
+				}
+			}
+		} else {
+			logger.Warn("invalid_friday_teammates_json", "err", err)
+		}
+	}
 	teamUser := strings.TrimSpace(os.Getenv("FRIDAY_TEAMMATE_USER"))
 	teamToken := strings.TrimSpace(*devTeammateToken)
 	if teamToken == "" {
@@ -164,23 +210,8 @@ func run(args []string) error {
 	if teamToken != "" && teamUser == "" {
 		teamUser = "teammate"
 	}
-	if teamUser != "" && teamToken != "" {
-		teamOwner := "team:" + strings.ToLower(teamUser)
-		teamName := strings.TrimSpace(os.Getenv("FRIDAY_TEAMMATE_NAME"))
-		if teamName == "" {
-			teamName = teamUser
-		}
-		if err := st.EnsureOwner(ctx, teamOwner, teamName); err != nil {
-			return fmt.Errorf("ensure teammate owner: %w", err)
-		}
-		api.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
-			Owner:       teamOwner,
-			DisplayName: teamName,
-			Username:    teamUser,
-			Password:    os.Getenv("FRIDAY_TEAMMATE_PASS"),
-			Role:        "teammate",
-			AccessToken: teamToken,
-		})
+	if err := registerTeammate(teamUser, os.Getenv("FRIDAY_TEAMMATE_NAME"), os.Getenv("FRIDAY_TEAMMATE_PASS"), teamToken); err != nil {
+		return err
 	}
 
 	if cfg, err := loadProvidersConfig(*providersConfigPath); err == nil {

@@ -90,12 +90,34 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request, owner, 
 }
 
 func (s *Server) handleCreateCallInvite(w http.ResponseWriter, r *http.Request, owner, _ string) {
-	var in calls.CreateInviteInput
-	if !decodeBoundedJSON(w, r, &in) {
+	var body struct {
+		IncidentID     string `json:"incident_id,omitempty"`
+		Reason         string `json:"reason"`
+		RequestedMedia string `json:"media,omitempty"`
+		TTLSeconds     int64  `json:"ttl_seconds,omitempty"`
+		VerifiedFacts  string `json:"verified_facts,omitempty"`
+		NextAction     string `json:"next_action,omitempty"`
+		TargetOwner    string `json:"target_owner,omitempty"`
+		TargetUsername string `json:"target_username,omitempty"`
+	}
+	if !decodeBoundedJSON(w, r, &body) {
 		return
 	}
-	in.Owner = owner
-	rec, err := s.calls.CreateInvite(r.Context(), in)
+	dstOwner := owner
+	if strings.TrimSpace(body.TargetOwner) != "" {
+		dstOwner = strings.TrimSpace(body.TargetOwner)
+	} else if strings.TrimSpace(body.TargetUsername) != "" {
+		dstOwner, _ = s.resolveCallRecipient(owner, "admin", body.TargetUsername)
+	}
+	rec, err := s.calls.CreateInvite(r.Context(), calls.CreateInviteInput{
+		Owner:          dstOwner,
+		IncidentID:     body.IncidentID,
+		Reason:         body.Reason,
+		RequestedMedia: body.RequestedMedia,
+		TTLSeconds:     body.TTLSeconds,
+		VerifiedFacts:  body.VerifiedFacts,
+		NextAction:     body.NextAction,
+	})
 	if err != nil {
 		s.writeCallErr(w, err)
 		return

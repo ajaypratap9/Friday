@@ -426,6 +426,49 @@ fun CallScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
+            if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING && incomingSnapshot.activeInvite != null) {
+                val inv = incomingSnapshot.activeInvite
+                Surface(
+                    color = PureWhite,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.5.dp, MarvelRed),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(inv.privacySafeTitle, color = InkBlack, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text("Call ${inv.callId} • Voice claim only until video consented", color = InkMuted, style = MaterialTheme.typography.bodySmall)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    FridayHaptics.confirm(view)
+                                    onAnswerIncomingInvite(inv.callId)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = PureWhite),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Answer incoming priority call" },
+                            ) {
+                                Text("Pick Up")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    FridayHaptics.warning(view)
+                                    onDeclineIncomingInvite(inv.callId)
+                                },
+                                border = BorderStroke(1.dp, MarvelRed),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .semantics { contentDescription = "Decline incoming priority call" },
+                            ) {
+                                Text("Decline", color = MarvelDarkRed)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
             Box(contentAlignment = Alignment.Center) {
                 Box(
                     modifier = Modifier
@@ -502,49 +545,7 @@ fun CallScreen(
                 Text(cameraSelection.statusLabel, color = MarvelDarkRed, style = MaterialTheme.typography.labelMedium)
             }
 
-            if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING && incomingSnapshot.activeInvite != null) {
-                Spacer(Modifier.height(16.dp))
-                val inv = incomingSnapshot.activeInvite
-                Surface(
-                    color = PureWhite,
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, MarvelRed),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(inv.privacySafeTitle, color = InkBlack, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                        Text("Call ${inv.callId} • Voice claim only until video consented", color = InkMuted, style = MaterialTheme.typography.bodySmall)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    FridayHaptics.confirm(view)
-                                    onAnswerIncomingInvite(inv.callId)
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .semantics { contentDescription = "Answer incoming priority call" },
-                            ) {
-                                Text("Answer")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    FridayHaptics.warning(view)
-                                    onDeclineIncomingInvite(inv.callId)
-                                },
-                                border = BorderStroke(1.dp, HairlineBorder),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .semantics { contentDescription = "Decline incoming priority call" },
-                            ) {
-                                Text("Decline", color = InkBlack)
-                            }
-                        }
-                    }
-                }
-            } else if (incomingSnapshot.telecomState == TelecomCallState.CLAIMED_ACTIVE) {
+            if (incomingSnapshot.telecomState == TelecomCallState.CLAIMED_ACTIVE) {
                 Spacer(Modifier.height(14.dp))
                 Surface(color = EmeraldSoft, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

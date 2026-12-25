@@ -124,18 +124,52 @@ func (s *Server) handleProactiveTick(w http.ResponseWriter, r *http.Request, _ s
 	writeJSON(w, http.StatusOK, map[string]any{"ticked": true})
 }
 
+// resolveCallRecipient matches an explicit target user (admin or teammate) from natural speech/text
+// when called by an Admin, or falls back cleanly to the caller's own owner scope.
+func (s *Server) resolveCallRecipient(callerOwner, callerRole, hint string) (targetOwner, targetLabel string) {
+	if callerRole == "admin" && strings.TrimSpace(hint) != "" {
+		low := strings.ToLower(hint)
+		for _, acc := range s.accounts {
+			if acc.Owner == "" {
+				continue
+			}
+			u := strings.ToLower(strings.TrimSpace(acc.Username))
+			d := strings.ToLower(strings.TrimSpace(acc.DisplayName))
+			first := ""
+			if fields := strings.Fields(d); len(fields) > 0 && len(fields[0]) >= 3 {
+				first = fields[0]
+			}
+			matched := (u != "" && strings.Contains(low, u)) ||
+				(d != "" && strings.Contains(low, d)) ||
+				(first != "" && strings.Contains(low, first))
+			if matched && acc.Owner != callerOwner {
+				lbl := strings.TrimSpace(acc.DisplayName)
+				if lbl == "" {
+					lbl = acc.Username
+				}
+				return acc.Owner, lbl
+			}
+		}
+	}
+	return callerOwner, ""
+}
+
 func (s *Server) handleProactiveTrigger(w http.ResponseWriter, r *http.Request, owner, _ string) {
 	var body struct {
-		TargetOwner  string `json:"target_owner"`
-		ThreadID     string `json:"thread_id"`
-		Message      string `json:"message"`
-		InitiateCall bool   `json:"initiate_call"`
-		CallReason   string `json:"call_reason"`
+		TargetOwner    string `json:"target_owner"`
+		TargetUsername string `json:"target_username"`
+		ThreadID       string `json:"thread_id"`
+		Message        string `json:"message"`
+		InitiateCall   bool   `json:"initiate_call"`
+		CallReason     string `json:"call_reason"`
 	}
 	if !decodeBoundedJSON(w, r, &body) {
 		return
 	}
 	dstOwner := strings.TrimSpace(body.TargetOwner)
+	if dstOwner == "" && strings.TrimSpace(body.TargetUsername) != "" {
+		dstOwner, _ = s.resolveCallRecipient(owner, "admin", body.TargetUsername)
+	}
 	if dstOwner == "" {
 		dstOwner = owner
 	}

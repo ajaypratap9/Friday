@@ -76,6 +76,18 @@ func buildLiveToolDeclarations(scopes UserScopes, isAdmin bool) []map[string]any
 					"required": []string{"device_id", "command"},
 				},
 			},
+			map[string]any{
+				"name":        "call_user",
+				"description": "Initiate a live incoming FRIDAY phone call to Ajay or a teammate (devkumar, akshaypratap).",
+				"parameters": map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"recipient": map[string]any{"type": "STRING", "description": "Username or name like 'ajay', 'devkumar', or 'akshaypratap'."},
+						"reason":    map[string]any{"type": "STRING", "description": "Short reason shown on the call notice."},
+					},
+					"required": []string{"recipient"},
+				},
+			},
 		)
 	}
 
@@ -108,6 +120,18 @@ func buildLiveToolDeclarations(scopes UserScopes, isAdmin bool) []map[string]any
 						"project": map[string]any{"type": "STRING"},
 					},
 					"required": []string{"fact"},
+				},
+			},
+			map[string]any{
+				"name":        "call_user",
+				"description": "Initiate a live incoming FRIDAY phone call to Ajay or a teammate (devkumar, akshaypratap).",
+				"parameters": map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"recipient": map[string]any{"type": "STRING", "description": "Username or name like 'ajay', 'devkumar', or 'akshaypratap'."},
+						"reason":    map[string]any{"type": "STRING", "description": "Short reason shown on the call notice."},
+					},
+					"required": []string{"recipient"},
 				},
 			},
 		)
@@ -313,6 +337,19 @@ func (s *Server) ExecuteLiveToolCall(
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
 		return map[string]any{"ok": true, "memory": rec}
+
+	case "call_user":
+		if !isAdmin || !scopes.CanCall {
+			return map[string]any{"ok": false, "error": "scope_denied"}
+		}
+		recp := strArg("recipient")
+		reason := strArg("reason")
+		if reason == "" {
+			reason = "Live FRIDAY priority call"
+		}
+		targetOwner, targetLabel := s.resolveCallRecipient(owner, role, recp)
+		res := s.InitiateProactiveOutreach(ctx, targetOwner, "thread-proactive", reason, true, reason)
+		return map[string]any{"ok": true, "target_owner": targetOwner, "target_label": targetLabel, "call_invite": res["call_invite"]}
 
 	default:
 		return map[string]any{"ok": false, "error": "unknown tool: " + name}

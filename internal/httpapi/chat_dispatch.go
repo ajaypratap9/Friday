@@ -143,15 +143,28 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		})
 	}
 
-	// Self-initiated proactive call requested via chat ("call me ..." / "abhi call karo")
+	// Self-initiated proactive call or admin-initiated call to self / teammate ("call me" / "devkumar ko call karo")
 	if decided.Route == "proactive_call" && scopes.CanCall {
-		res := s.InitiateProactiveOutreach(r.Context(), owner, threadID,
-			"Initiating a live voice call with you now.", true, prompt)
+		targetOwner, targetLabel := s.resolveCallRecipient(owner, role, prompt)
+		outThread := threadID
+		if targetOwner != owner {
+			outThread = "thread-proactive"
+		}
+		outMsg := "Initiating a live voice call with you now."
 		reply := "Calling your phone now..."
+		if targetOwner != owner && targetLabel != "" {
+			outMsg = "FRIDAY is calling " + targetLabel + " now."
+			reply = "Calling " + targetLabel + "'s phone now..."
+		}
+		res := s.InitiateProactiveOutreach(r.Context(), targetOwner, outThread, outMsg, true, prompt)
+		if targetOwner != owner {
+			_ = s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-proactive", reply)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"request_id":     reqID,
 			"action_type":    "proactive_call",
 			"intent_summary": "proactive_call",
+			"target_owner":   targetOwner,
 			"reply_text":     reply,
 			"model":          "friday-proactive",
 			"role":           role,
@@ -473,8 +486,8 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 	}
 	forceTask := strings.EqualFold(explicitPurpose, "task_dispatch")
 
-	// Fast proactive call cue
-	if containsAny(lower, "call me right now", "call me now", "mujhe call karo", "phone me now", "mobile par call", "phone par call", "call my mobile", "call my phone", "call on my mobile", "call on my phone") {
+	// Fast proactive call cue (self or teammate call request)
+	if containsAny(lower, "call me right now", "call me now", "mujhe call", "teammate ko call", "devkumar ko call", "dev kumar ko call", "dev ko call", "akshay ko call", "akshaypratap ko call", "call dev", "call akshay", "phone me now", "mobile par call", "phone par call", "call my mobile", "call my phone", "call on my mobile", "call on my phone", "ring my phone") {
 		return intentDecision{Route: "proactive_call", Goal: prompt}
 	}
 	// Explicit memory save cue

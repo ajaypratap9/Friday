@@ -60,7 +60,7 @@ object SessionStore {
     private const val KEY_SCOPES_JSON = "scopes_json"
     private const val KEY_PRIVATE_SESSION = "private_session_enabled"
     private const val KEY_SESSION_VERSION = "session_schema_version"
-    private const val CURRENT_SESSION_VERSION = 3
+    private const val CURRENT_SESSION_VERSION = 4
     const val DEFAULT_COORDINATOR_URL = "https://43.204.217.190:18443"
 
     fun stableDeviceId(context: Context, prefix: String): String {
