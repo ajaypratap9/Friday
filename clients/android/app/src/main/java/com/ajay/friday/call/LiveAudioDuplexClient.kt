@@ -32,6 +32,7 @@ data class LiveDuplexCallbacks(
     val onAudioLevel: (Float) -> Unit,
     val onError: (String) -> Unit,
     val onClosed: () -> Unit,
+    val onTaskStarted: (taskId: String, originUrl: String) -> Unit = { _, _ -> },
 )
 
 /**
@@ -138,7 +139,10 @@ class LiveAudioDuplexClient(
         val uri = URI(baseUrl.trimEnd('/') + "/v1/live/duplex")
         val isTls = uri.scheme.equals("https", true) || uri.scheme.equals("wss", true)
         val port = if (uri.port > 0) uri.port else if (isTls) 443 else 80
-        val rawSocket = Socket().apply { connect(InetSocketAddress(uri.host, port), 10_000) }
+        val rawSocket = Socket().apply {
+            tcpNoDelay = true
+            connect(InetSocketAddress(uri.host, port), 10_000)
+        }
         val conn = if (isTls) {
             val f = sslFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
             (f.createSocket(rawSocket, uri.host, port, true) as SSLSocket).apply { startHandshake() }
@@ -175,13 +179,13 @@ class LiveAudioDuplexClient(
             if (line.isEmpty()) break
         }
 
-        // Prepare AudioTrack (24kHz PCM 16-bit mono from Gemini Native Audio)
+        // Prepare AudioTrack (24kHz PCM 16-bit mono from Gemini Native Audio) with low latency
         setSpeakerphone(false)
         val minPlayBuf = AudioTrack.getMinBufferSize(
             24000,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(4800)
+        ).coerceAtLeast(3840)
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -196,18 +200,19 @@ class LiveAudioDuplexClient(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minPlayBuf * 2)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setBufferSizeInBytes(minPlayBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         track.play()
         audioTrack = track
 
-        // Prepare AudioRecord (16kHz PCM 16-bit mono for Gemini Native Audio)
+        // Prepare AudioRecord (16kHz PCM 16-bit mono) streaming 20ms frames for rapid VAD response
         val minRecBuf = AudioRecord.getMinBufferSize(
             16000,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(3200)
+        ).coerceAtLeast(1280)
         val rec = AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             16000,
@@ -222,7 +227,7 @@ class LiveAudioDuplexClient(
             audioRecord = rec
             rec.startRecording()
             Thread {
-                val frame = ByteArray(1280) // 40ms @ 16kHz mono 16-bit
+                val frame = ByteArray(640) // 20ms @ 16kHz mono 16-bit
                 while (running.get()) {
                     val n = rec.read(frame, 0, frame.size)
                     if (n > 0) {
@@ -263,7 +268,11 @@ class LiveAudioDuplexClient(
         when (obj.optString("type")) {
             "ready" -> callbacks.onReady(obj.optString("model", "gemini-live"))
             "user_transcript" -> callbacks.onUserTranscript(obj.optString("text"))
-            "ai_transcript", "ai_text" -> callbacks.onAiTranscript(obj.optString("text"))
+            "ai_transcript" -> callbacks.onAiTranscript(obj.optString("text"))
+            "task_started" -> callbacks.onTaskStarted(
+                obj.optString("task_id", ""),
+                obj.optString("origin_url", ""),
+            )
             "turn_complete" -> callbacks.onTurnComplete()
             "interrupted" -> callbacks.onInterrupted()
             "error" -> callbacks.onError(obj.optString("message", "Live error"))

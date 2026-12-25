@@ -5,7 +5,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -738,7 +740,6 @@ class Phase7AcceptanceTest {
                 }.getOrDefault(false)
             }
             composeRule.onNodeWithText("Ready (Muted Default)").assertIsDisplayed()
-            composeRule.onNodeWithText("Camera off (privacy default)").performScrollTo().assertIsDisplayed()
 
             composeRule.onNodeWithContentDescription("Start live voice call").performClick()
             composeRule.waitUntil(timeoutMillis = 5_000) {
@@ -757,24 +758,8 @@ class Phase7AcceptanceTest {
                 }.getOrDefault(false)
             }
 
-            composeRule.onNodeWithContentDescription("Send voice turn").performScrollTo().performClick()
-            composeRule.waitUntil(timeoutMillis = 5_000) {
-                runCatching {
-                    composeRule.onNodeWithText("Target: Presentation • Gen 1").performScrollTo().assertIsDisplayed()
-                    true
-                }.getOrDefault(false)
-            }
-
-            composeRule.onNodeWithContentDescription("Interrupt playback and pivot target").performScrollTo().performClick()
-            composeRule.waitUntil(timeoutMillis = 5_000) {
-                runCatching {
-                    composeRule.onNodeWithText("Target: BeUnwrapd • Gen 2").performScrollTo().assertIsDisplayed()
-                    true
-                }.getOrDefault(false)
-            }
-
-            // Dual camera request with denied Robolectric permission must NOT crash & must keep audio live.
-            composeRule.onNodeWithContentDescription("Request Dual Camera").performScrollTo().performClick()
+            // Video camera request with denied Robolectric permission keeps voice audio live.
+            composeRule.onNodeWithContentDescription("Toggle call camera").performClick()
             composeRule.waitUntil(timeoutMillis = 5_000) {
                 runCatching {
                     composeRule.onNodeWithText("Camera denied — voice audio active with camera off")
@@ -840,67 +825,66 @@ class Phase7AcceptanceTest {
 
     @Test
     fun phase11CallScreenIncomingInviteAnswerVideoConsentAndDeclineWork() {
-        val (db, dbFile) = openTempRoom("phase11-ui")
-        try {
-            val session = AdminSession(
-                owner = "ajay",
-                username = "ajay",
-                displayName = "Ajay Pratap Singh",
-                role = "admin",
-                accessToken = "p11-test-tok",
-                coordinatorUrl = "http://127.0.0.1:18080",
-                isLiveCoordinator = false,
-            )
-            composeRule.setContent {
-                FridayTheme {
-                    FridayAdminShell(db = db, session = session, isTeammateMode = false, onSignOut = {})
-                }
-            }
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val coord = IncomingCallCoordinator()
+        val invite = OpaquePushInvite(
+            callId = "CALL-P11-UI",
+            expiresUtc = System.currentTimeMillis() + 35_000L,
+            ttlSeconds = 35,
+            privacySafeTitle = "FRIDAY Priority Call",
+        )
+        var snapshot by mutableStateOf(coord.onIncomingInviteOffered(invite, System.currentTimeMillis()))
 
-            composeRule.onNodeWithContentDescription("Open Call and Emergency Stop screen").performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
-                runCatching {
-                    composeRule.onNodeWithText("FRIDAY Live Call").assertIsDisplayed()
-                    true
-                }.getOrDefault(false)
+        composeRule.setContent {
+            FridayTheme {
+                com.ajay.friday.ui.CallScreen(
+                    criticalIncidentText = "Confirmed production checkout incident",
+                    incomingSnapshot = snapshot,
+                    onAnswerIncomingInvite = {
+                        snapshot = coord.onAnswerAccepted(
+                            claimedBy = "android-cph2613",
+                            mediaTicket = "ticket-p11",
+                        )
+                    },
+                    onEnableSeparateVideo = {
+                        snapshot = coord.grantSeparateVideoConsent()
+                    },
+                    onDeclineIncomingInvite = {
+                        snapshot = coord.onDeclinedOrMissed(
+                            reason = "declined",
+                            facts = "Declined",
+                            nextAction = "Review",
+                            nowMs = System.currentTimeMillis(),
+                        )
+                    },
+                    onEmergencyStop = {},
+                )
             }
+        }
 
-            composeRule.onNodeWithContentDescription("Simulate priority incident call invite")
-                .performScrollTo()
-                .performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
-                runCatching {
-                    composeRule.onNodeWithText("FRIDAY Priority Call").performScrollTo().assertIsDisplayed()
-                    true
-                }.getOrDefault(false)
-            }
+        composeRule.onNodeWithText("FRIDAY Priority Call").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Answer incoming priority call")
+            .performScrollTo()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            runCatching {
+                composeRule.onNodeWithText("Video: Off (separate consent)", substring = true)
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
 
-            composeRule.onNodeWithContentDescription("Answer incoming priority call")
-                .performScrollTo()
-                .performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
-                runCatching {
-                    composeRule.onNodeWithText("Video: Off (separate consent)", substring = true)
-                        .performScrollTo()
-                        .assertIsDisplayed()
-                    true
-                }.getOrDefault(false)
-            }
-
-            composeRule.onNodeWithContentDescription("Grant separate video consent")
-                .performScrollTo()
-                .performClick()
-            composeRule.waitUntil(timeoutMillis = 3_000) {
-                runCatching {
-                    composeRule.onNodeWithText("Video: Enabled", substring = true)
-                        .performScrollTo()
-                        .assertIsDisplayed()
-                    true
-                }.getOrDefault(false)
-            }
-        } finally {
-            db.close()
-            dbFile.delete()
+        composeRule.onNodeWithContentDescription("Grant separate video consent")
+            .performScrollTo()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            runCatching {
+                composeRule.onNodeWithText("Video: Enabled", substring = true)
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                true
+            }.getOrDefault(false)
         }
     }
 
@@ -1224,5 +1208,83 @@ class Phase7AcceptanceTest {
 
         composeRule.onNodeWithText("Location").performClick()
         composeRule.onNodeWithText("Open in Maps").assertIsDisplayed()
+    }
+
+    @Test
+    fun phase17BrowserZoomTapMappingDedupeMessageAndDeviceReplaceAll() {
+        val mapped = com.ajay.friday.ui.mapZoomedTapToNormalized(
+            tap = Offset(500f, 300f),
+            containerSize = IntSize(1000, 600),
+            zoomScale = 2f,
+            panOffset = Offset(0f, 0f),
+        )
+        assertEquals(0.5f, mapped!!.first, 0.001f)
+        assertEquals(0.5f, mapped.second, 0.001f)
+
+        val rightQuarter = com.ajay.friday.ui.mapZoomedTapToNormalized(
+            tap = Offset(1000f, 300f),
+            containerSize = IntSize(1000, 600),
+            zoomScale = 2f,
+            panOffset = Offset.Zero,
+        )
+        assertEquals(0.75f, rightQuarter!!.first, 0.001f)
+
+        kotlinx.coroutines.runBlocking {
+            val (db, dbFile) = openTempRoom("phase17-dedupe")
+            try {
+                db.messageDao().upsertAll(
+                    listOf(
+                        MessageEntity(
+                            messageId = "LOCAL-c1",
+                            threadId = "th-1",
+                            clientId = "c1",
+                            senderDevice = "desktop-linux",
+                            body = "hello",
+                            seq = 1L,
+                            createdUtc = 1L,
+                        )
+                    )
+                )
+                db.messageDao().deleteLocalPlaceholder("c1")
+                db.messageDao().upsertAll(
+                    listOf(
+                        MessageEntity(
+                            messageId = "MSG-srv-1",
+                            threadId = "th-1",
+                            clientId = "c1",
+                            senderDevice = "desktop-linux",
+                            body = "hello",
+                            seq = 2L,
+                            createdUtc = 1L,
+                        )
+                    )
+                )
+                val activeMsgs = db.messageDao().listActiveOnce()
+                assertEquals(1, activeMsgs.size)
+                assertEquals("MSG-srv-1", activeMsgs.first().messageId)
+
+                val staleDev = com.ajay.friday.data.DeviceEntity(
+                    deviceId = "stale-1",
+                    displayName = "Stale",
+                    platform = "android",
+                    presenceStatus = "standby",
+                    mode = "remote_ready",
+                    accessRevision = 1L,
+                    lastConfirmedCapability = "notifications",
+                    permissionOrigin = "android",
+                    remoteReady = true,
+                    lastSeenAgoLabel = "10m ago",
+                )
+                val realDev = staleDev.copy(deviceId = "real-1", displayName = "Real", presenceStatus = "connected")
+                db.deviceDao().upsertAll(listOf(staleDev, realDev))
+                db.deviceDao().replaceAll(listOf(realDev))
+                val devs = db.deviceDao().listDevicesOnce()
+                assertEquals(1, devs.size)
+                assertEquals("real-1", devs.first().deviceId)
+            } finally {
+                db.close()
+                dbFile.delete()
+            }
+        }
     }
 }

@@ -763,6 +763,7 @@ class HttpCoordinatorTransport(
         requestId: String,
         prompt: String,
         attachments: List<InlineAttachmentPayload>,
+        privateSession: Boolean,
     ): Result<ChatDispatchResult> = withContext(Dispatchers.IO) {
         runCatching {
             val attArr = JSONArray()
@@ -782,6 +783,7 @@ class HttpCoordinatorTransport(
                 put("client_id", clientId)
                 put("request_id", requestId)
                 put("prompt", prompt)
+                if (privateSession) put("private_session", true)
                 if (attachments.isNotEmpty()) put("attachments", attArr)
             }
             val (code, text) = request("POST", "/v1/chat/dispatch", payload.toString())

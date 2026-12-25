@@ -405,14 +405,14 @@ fun CallScreen(
                 .fillMaxWidth()
                 .clipToBounds()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 8.dp),
+                .padding(horizontal = 24.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.Center,
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Box(
                     modifier = Modifier
-                        .size(96.dp)
+                        .size(164.dp)
                         .scale(orbScale)
                         .alpha(if (isActive) pulseAlpha * 0.28f else 0.10f)
                         .clip(CircleShape)
@@ -420,28 +420,31 @@ fun CallScreen(
                 )
                 LoopingVideoAvatar(
                     rawResId = R.raw.friday_live,
-                    size = 76.dp,
+                    size = 138.dp,
                     contentDescriptionText = "FRIDAY Voice Avatar",
                 )
             }
 
+            Spacer(Modifier.height(22.dp))
             Text(
                 text = "FRIDAY Live Call",
                 color = InkBlack,
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
             )
+            Spacer(Modifier.height(6.dp))
             Text(
-                text = if (isActive) {
-                    duplexModel.ifBlank { audioSnapshot.statusBanner }
-                } else {
-                    audioSnapshot.statusBanner
+                text = when {
+                    isActive && duplexConnected -> timerLabel
+                    isActive -> audioSnapshot.statusBanner
+                    else -> audioSnapshot.statusBanner
                 },
                 color = InkMuted,
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodyMedium,
             )
 
             if (criticalIncidentText.isNotBlank()) {
+                Spacer(Modifier.height(14.dp))
                 Surface(
                     color = MarvelSoftRed,
                     shape = RoundedCornerShape(16.dp),
@@ -455,7 +458,8 @@ fun CallScreen(
                 }
             }
 
-            if (liveUserTranscript.isNotBlank() || liveAiTranscript.isNotBlank() || audioSnapshot.lastReplyText.isNotBlank() || audioSnapshot.pendingActionTarget.isNotBlank()) {
+            if (liveUserTranscript.isNotBlank() || liveAiTranscript.isNotBlank() || audioSnapshot.lastReplyText.isNotBlank()) {
+                Spacer(Modifier.height(18.dp))
                 Surface(
                     color = PureWhite,
                     shape = RoundedCornerShape(18.dp),
@@ -463,13 +467,6 @@ fun CallScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (audioSnapshot.pendingActionTarget.isNotBlank()) {
-                            Text(
-                                text = "Target: ${audioSnapshot.pendingActionTarget} • Gen ${audioSnapshot.turnGeneration}",
-                                color = MarvelDarkRed,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
                         if (liveUserTranscript.isNotBlank()) {
                             Text("You: $liveUserTranscript", color = InkMuted, style = MaterialTheme.typography.bodySmall)
                         }
@@ -481,123 +478,15 @@ fun CallScreen(
                 }
             }
 
-            Text(cameraSelection.statusLabel, color = InkMuted, style = MaterialTheme.typography.labelMedium)
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            if (cameraSelection.statusLabel.isNotBlank() &&
+                cameraSelection.statusLabel != "Camera off (privacy default)"
             ) {
-                OutlinedButton(
-                    onClick = { onSelectCamera(CameraFeedMode.DUAL_COMPOSITE) },
-                    border = BorderStroke(1.dp, HairlineBorder),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 38.dp)
-                        .semantics { contentDescription = "Request Dual Camera" },
-                ) {
-                    Text("Dual Cam", color = InkBlack, style = MaterialTheme.typography.labelMedium)
-                }
-                if (cameraSelection.flipControlOffered) {
-                    OutlinedButton(
-                        onClick = onFlipCamera,
-                        border = BorderStroke(1.dp, HairlineBorder),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 38.dp)
-                            .semantics { contentDescription = "Flip Camera" },
-                    ) {
-                        Text("Flip Cam", color = InkBlack, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                if (audioSnapshot.offerTextFallback) {
-                    OutlinedButton(
-                        onClick = onOpenTextChat,
-                        border = BorderStroke(1.dp, MarvelRed),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 38.dp)
-                            .semantics { contentDescription = "Continue in text chat" },
-                    ) {
-                        Text("Continue in Text Chat", color = MarvelDarkRed, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                if (incomingSnapshot.telecomState != TelecomCallState.OFFERED_RINGING &&
-                    incomingSnapshot.telecomState != TelecomCallState.CLAIMED_ACTIVE
-                ) {
-                    OutlinedButton(
-                        onClick = onTriggerDemoInvite,
-                        border = BorderStroke(1.dp, HairlineBorder),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 38.dp)
-                            .semantics { contentDescription = "Simulate priority incident call invite" },
-                    ) {
-                        Text("Test Incoming Call Invite", color = InkMuted, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                if (isActive) {
-                    OutlinedButton(
-                        onClick = { showCallTools = !showCallTools },
-                        border = BorderStroke(1.dp, HairlineBorder),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.defaultMinSize(minHeight = 38.dp),
-                    ) {
-                        Text(if (showCallTools) "Hide Keyboard" else "Type Turn", color = InkMuted, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-
-            if (isActive) {
-                Surface(
-                    color = PureWhite,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, HairlineBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = turnDraft,
-                            onValueChange = { turnDraft = it },
-                            placeholder = { Text("Speak live or type a voice turn", color = InkMuted) },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .semantics { contentDescription = "Live voice transcript input" },
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Button(
-                                onClick = {
-                                    val text = turnDraft.trim().ifBlank { "Check Presentation status" }
-                                    turnDraft = ""
-                                    onSendVoiceTurn(text)
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 40.dp)
-                                    .semantics { contentDescription = "Send voice turn" },
-                            ) {
-                                Text("Speak Turn")
-                            }
-                            OutlinedButton(
-                                onClick = { onInterruptAndPivot("BeUnwrapd") },
-                                border = BorderStroke(1.dp, MarvelRed.copy(alpha = 0.55f)),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 40.dp)
-                                    .semantics { contentDescription = "Interrupt playback and pivot target" },
-                            ) {
-                                Text("Interrupt & Pivot", color = MarvelDarkRed)
-                            }
-                        }
-                    }
-                }
+                Spacer(Modifier.height(10.dp))
+                Text(cameraSelection.statusLabel, color = MarvelDarkRed, style = MaterialTheme.typography.labelMedium)
             }
 
             if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING && incomingSnapshot.activeInvite != null) {
+                Spacer(Modifier.height(16.dp))
                 val inv = incomingSnapshot.activeInvite
                 Surface(
                     color = PureWhite,
@@ -633,6 +522,7 @@ fun CallScreen(
                     }
                 }
             } else if (incomingSnapshot.telecomState == TelecomCallState.CLAIMED_ACTIVE) {
+                Spacer(Modifier.height(14.dp))
                 Surface(color = EmeraldSoft, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
@@ -657,6 +547,7 @@ fun CallScreen(
             }
 
             if (incomingSnapshot.missedInbox.isNotEmpty()) {
+                Spacer(Modifier.height(14.dp))
                 val latestMissed = incomingSnapshot.missedInbox.first()
                 Surface(color = AmberBg, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

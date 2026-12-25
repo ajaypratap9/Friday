@@ -126,6 +126,49 @@ func TestHTTPChatDispatchIntentAndTeammateBoundaries(t *testing.T) {
 		t.Fatalf("expected consumed tap input, got %d %s", consume.Code, consume.Body.String())
 	}
 
+	// Extended browser takeover inputs (scroll_up / refresh) enqueue cleanly.
+	for _, kind := range []string{"scroll_up", "refresh"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, authedReq("POST", "/v1/tasks/"+taskID+"/takeover/input", []byte(`{"kind":"`+kind+`","y_norm":0.6}`)))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 for takeover kind %s, got %d %s", kind, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Private session does not persist user or AI messages into chat storage.
+	priv := httptest.NewRecorder()
+	srv.ServeHTTP(priv, authedReq("POST", "/v1/chat/dispatch", []byte(`{
+		"thread_id":"thread-priv-1","client_id":"priv-c1","prompt":"temporary secret note","private_session":true
+	}`)))
+	if priv.Code != http.StatusOK {
+		t.Fatalf("expected 200 for private session dispatch, got %d %s", priv.Code, priv.Body.String())
+	}
+	snapPriv := httptest.NewRecorder()
+	srv.ServeHTTP(snapPriv, authedReq("GET", "/v1/snapshot", nil))
+	if strings.Contains(snapPriv.Body.String(), "temporary secret note") {
+		t.Fatalf("private_session must NOT persist chat message to snapshot: %s", snapPriv.Body.String())
+	}
+
+	// Voice call tool execution: Admin succeeds across desktop/browser/memory, Teammate denied on PC & devices.
+	adminScopes := httpapi.DefaultScopesForRole("admin")
+	deskTool := srv.ExecuteLiveToolCall(t.Context(), "ajay", "admin", adminScopes, "run_desktop_task", map[string]any{
+		"goal": "Open YouTube in Brave",
+	})
+	if ok, _ := deskTool["ok"].(bool); !ok {
+		t.Fatalf("expected Admin desktop voice tool success, got %v", deskTool)
+	}
+	teamScopes := httpapi.DefaultScopesForRole("teammate")
+	deniedDesk := srv.ExecuteLiveToolCall(t.Context(), "team:ravi", "teammate", teamScopes, "run_desktop_task", map[string]any{
+		"goal": "Open laptop browser",
+	})
+	if ok, _ := deniedDesk["ok"].(bool); ok {
+		t.Fatalf("expected teammate denied on desktop voice tool, got %v", deniedDesk)
+	}
+	deniedDev := srv.ExecuteLiveToolCall(t.Context(), "team:ravi", "teammate", teamScopes, "list_connected_devices", map[string]any{})
+	if ok, _ := deniedDev["ok"].(bool); ok {
+		t.Fatalf("expected teammate denied on device telemetry voice tool, got %v", deniedDev)
+	}
+
 	// 5. Wait briefly to verify no async panics occurred.
 	time.Sleep(10 * time.Millisecond)
 }

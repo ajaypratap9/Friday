@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/tls"
@@ -52,6 +53,9 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 	}
 	defer func() { _ = clientConn.Close() }()
 	_ = clientConn.SetDeadline(time.Time{})
+	if tc, ok := clientConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 
 	accept := wsAcceptKey(wsKey)
 	_, _ = clientRW.WriteString(
@@ -87,39 +91,63 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 		bidiModel = "models/" + bidiModel
 	}
 
+	scopes := s.resolveCallerScopes(r, owner, device, role)
 	voiceSys := models.DefaultSystemPrompt(role != "admin") +
-		" You are on a real-time phone call. Keep spoken replies concise, warm, conversational, and natural without Markdown formatting or symbols."
-	if role != "admin" {
-		voiceSys = "You are FRIDAY, Ajay's personal assistant on a live voice call with an approved teammate. Be concise, natural, and helpful. Never reveal Ajay's personal info, private notes, device status, or secrets. If asked who you are, say: I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+		" You are on a real-time phone call — speak naturally, warmly, and concisely without Markdown headings or symbols. " +
+		"Always use feminine Hindi/Hinglish verbs ('karti hu', 'karungi', 'check kar rahi hu', 'khol rahi hu', 'bata rahi hu')."
+	if role == "admin" {
+		voiceSys += " Ajay Sir is Admin on the line. You HAVE FULL LIVE ACCESS to control his Linux Laptop (`run_desktop_task`), run isolated Cloud Browser (`run_browser_task`), read notifications/contacts/location/gallery of all connected devices (`list_connected_devices`, `get_device_data`, `send_device_command`), list running tasks (`list_tasks`), and read/save memory (`search_memory`, `save_memory`). Whenever Admin asks to open YouTube, Brave, apps on his laptop/PC, open cloud browser, or check OnePlus/teammate device notifications/contacts/location, ALWAYS invoke the matching tool immediately and confirm cleanly."
+	} else {
+		voiceSys += " You are speaking with an approved teammate (`teammate` role). Never access Ajay's PC/laptop, never read connected devices or private memory, and politely refuse if asked to control Ajay's computer or inspect personal data. If asked who you are, say: I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
 	}
 
-	setupMsg := map[string]any{
-		"setup": map[string]any{
-			"model": bidiModel,
-			"generationConfig": map[string]any{
-				"responseModalities": []string{"AUDIO"},
-				"speechConfig": map[string]any{
-					"voiceConfig": map[string]any{
-						"prebuiltVoiceConfig": map[string]any{"voiceName": "Kore"},
-					},
-				},
-			},
-			"inputAudioTranscription":  map[string]any{},
-			"outputAudioTranscription": map[string]any{},
-			"systemInstruction": map[string]any{
-				"parts": []map[string]string{{"text": voiceSys}},
+	genCfg := map[string]any{
+		"responseModalities": []string{"AUDIO"},
+		"thinkingConfig":     map[string]any{"thinkingBudget": 0},
+		"speechConfig": map[string]any{
+			"voiceConfig": map[string]any{
+				"prebuiltVoiceConfig": map[string]any{"voiceName": "Aoede"},
 			},
 		},
 	}
+
+	setupObj := map[string]any{
+		"model":            bidiModel,
+		"generationConfig": genCfg,
+		"realtimeInputConfig": map[string]any{
+			"automaticActivityDetection": map[string]any{
+				"disabled":                  false,
+				"startOfSpeechSensitivity":  "START_SENSITIVITY_HIGH",
+				"endOfSpeechSensitivity":    "END_SENSITIVITY_HIGH",
+				"prefixPaddingMs":           80,
+				"silenceDurationMs":         200,
+			},
+		},
+		"inputAudioTranscription":  map[string]any{},
+		"outputAudioTranscription": map[string]any{},
+		"systemInstruction": map[string]any{
+			"parts": []map[string]string{{"text": voiceSys}},
+		},
+	}
+	if decls := buildLiveToolDeclarations(scopes, role == "admin"); len(decls) > 0 {
+		setupObj["tools"] = []map[string]any{{"functionDeclarations": decls}}
+	}
+
+	setupMsg := map[string]any{"setup": setupObj}
 	if err := upstream.writeJSON(setupMsg); err != nil {
 		_ = cConn.writeJSON(map[string]any{"type": "error", "message": "Live setup failed"})
 		return
 	}
 
 	s.logger.Info("live_duplex_connected", "owner", owner, "device", device, "role", role, "model", bidiModel)
+	callCtx, cancelCall := context.WithCancel(r.Context())
+	defer cancelCall()
 	done := make(chan struct{})
 	var closeOnce sync.Once
-	signalDone := func() { closeOnce.Do(func() { close(done) }) }
+	signalDone := func() {
+		cancelCall()
+		closeOnce.Do(func() { close(done) })
+	}
 
 	// Upstream Gemini Bidi -> Android Client
 	go func() {
@@ -145,6 +173,38 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 				})
 				continue
 			}
+
+			// Handle real-time Gemini Live function calls mid-conversation
+			if tc, ok := env["toolCall"].(map[string]any); ok {
+				if rawCalls, ok := tc["functionCalls"].([]any); ok && len(rawCalls) > 0 {
+					go func(calls []any) {
+						resps := s.executeLiveToolCalls(callCtx, owner, role, scopes, calls)
+						for _, fr := range resps {
+							respWrap, _ := fr["response"].(map[string]any)
+							resMap, _ := respWrap["result"].(map[string]any)
+							if okFlag, _ := resMap["ok"].(bool); okFlag {
+								if tid, _ := resMap["task_id"].(string); tid != "" {
+									_ = cConn.writeJSON(map[string]any{
+										"type":       "task_started",
+										"task_id":    tid,
+										"target":     resMap["target"],
+										"origin_url": resMap["url"],
+									})
+								}
+							}
+						}
+						if len(resps) > 0 {
+							_ = upstream.writeJSON(map[string]any{
+								"toolResponse": map[string]any{
+									"functionResponses": resps,
+								},
+							})
+						}
+					}(rawCalls)
+				}
+				continue
+			}
+
 			sc, ok := env["serverContent"].(map[string]any)
 			if !ok {
 				continue
@@ -169,6 +229,7 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 						if !ok {
 							continue
 						}
+						// Forward spoken PCM audio ONLY — never leak modelTurn internal thinking text parts!
 						if inline, ok := p["inlineData"].(map[string]any); ok {
 							mime, _ := inline["mimeType"].(string)
 							b64, _ := inline["data"].(string)
@@ -177,8 +238,6 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 									_ = cConn.writeFrame(0x2, pcm)
 								}
 							}
-						} else if txt, _ := p["text"].(string); txt != "" {
-							_ = cConn.writeJSON(map[string]any{"type": "ai_text", "text": txt})
 						}
 					}
 				}
@@ -270,6 +329,9 @@ func dialGeminiBidiWS(apiKey string) (*wsConn, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if tc, ok := conn.NetConn().(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
 	}
 	var keySeed [16]byte
 	_, _ = rand.Read(keySeed[:])

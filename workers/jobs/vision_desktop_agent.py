@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 FRIDAY True Vision-Guided Computer-Use Agent ("Screen Dekh Ke Kaam Kare").
-- Captures real desktop frames via XDG Desktop Portal (`org.freedesktop.portal.Screenshot`)
+- Silent live PipeWire capture + Wayland cursor/input via GNOME Mutter
+  ScreenCast + RemoteDesktop (zero shutter sound, zero white flash, pixel-accurate cursor)
+- Falls back cleanly to XDG Desktop Portal + calibrated `/dev/uinput` on non-Mutter compositors
 - Decides next concrete action using Gemini Vision (`GEMINI_CHAT_KEY` / `GEMINI_PLAN_KEY`)
-- Executes real pointer moves, clicks, hotkeys, and typing via Linux `/dev/uinput`
 - Streams live desktop frames and executes Admin Takeover remote inputs via coordinator API
 """
 
@@ -19,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -33,11 +35,13 @@ SYN_REPORT = 0
 ABS_X, ABS_Y = 0x00, 0x01
 REL_WHEEL = 0x08
 BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+INPUT_PROP_DIRECT = 0x01
 
 UI_SET_EVBIT = 0x40045564
 UI_SET_KEYBIT = 0x40045565
 UI_SET_RELBIT = 0x40045566
 UI_SET_ABSBIT = 0x40045567
+UI_SET_PROPBIT = 0x4004556E
 UI_DEV_CREATE = 0x5501
 UI_DEV_DESTROY = 0x5502
 UI_DEV_SETUP = 0x405C5503
@@ -95,60 +99,307 @@ SPECIAL_KEYS = {
 }
 
 
-class VirtualDesktopInput:
-    """Real Linux kernel uinput pointer + keyboard compatible with Wayland GNOME & XWayland."""
+KEYSYM_MAP = {
+    "enter": 0xFF0D, "return": 0xFF0D, "tab": 0xFF09, "esc": 0xFF1B, "escape": 0xFF1B,
+    "space": 0x0020, "backspace": 0xFF08, "delete": 0xFFFF,
+    "ctrl": 0xFFE3, "control": 0xFFE3, "alt": 0xFFE9, "shift": 0xFFE1,
+    "super": 0xFFEB, "meta": 0xFFEB, "win": 0xFFEB,
+    "up": 0xFF52, "down": 0xFF54, "left": 0xFF51, "right": 0xFF53,
+    "pageup": 0xFF55, "pagedown": 0xFF56, "home": 0xFF50, "end": 0xFF57,
+}
+
+
+def _ease_out_cubic(t: float) -> float:
+    return 1.0 - (1.0 - t) ** 3
+
+
+def _encode_jpeg_resized(img: Image.Image, max_w: int = 1440, quality: int = 72) -> tuple[bytes, int, int]:
+    orig_w, orig_h = img.size
+    if orig_w > max_w:
+        scale = max_w / float(orig_w)
+        img = img.resize((max_w, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue(), orig_w, orig_h
+
+
+class MutterDesktopController:
+    """Silent PipeWire ScreenCast + pixel-exact RemoteDesktop cursor/keyboard controller on GNOME Wayland."""
 
     def __init__(self):
+        import dbus
+        from dbus.mainloop.glib import DBusGMainLoop
+        import gi
+        gi.require_version("Gst", "1.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, GLib, Gst
+
+        self._dbus = dbus
+        self._Gdk = Gdk
+        self._GLib = GLib
+        self._Gst = Gst
+
+        DBusGMainLoop(set_as_default=True)
+        Gst.init(None)
+        self.bus = dbus.SessionBus()
+
+        # Select primary monitor from Mutter DisplayConfig
+        self.monitor_connector = "eDP-1"
+        self.frame_w = 1920
+        self.frame_h = 1080
+        try:
+            dc = self.bus.get_object("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig")
+            _, monitors, logical_monitors, _ = dbus.Interface(dc, "org.gnome.Mutter.DisplayConfig").GetCurrentState()
+            primary_mon = None
+            for lm in logical_monitors:
+                if int(lm[4]) == 1 and lm[5]:
+                    primary_mon = str(lm[5][0][0])
+                    break
+            if not primary_mon and logical_monitors and logical_monitors[0][5]:
+                primary_mon = str(logical_monitors[0][5][0][0])
+            if primary_mon:
+                self.monitor_connector = primary_mon
+            for mon in monitors:
+                if str(mon[0][0]) == self.monitor_connector:
+                    for md in mon[1]:
+                        if md[6].get("is-current"):
+                            self.frame_w = int(md[1])
+                            self.frame_h = int(md[2])
+                            break
+        except Exception:
+            pass
+
+        rd = self.bus.get_object("org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop")
+        rd_sess_path = dbus.Interface(rd, "org.gnome.Mutter.RemoteDesktop").CreateSession()
+        rd_obj = self.bus.get_object("org.gnome.Mutter.RemoteDesktop", rd_sess_path)
+        self.rd_iface = dbus.Interface(rd_obj, "org.gnome.Mutter.RemoteDesktop.Session")
+        rd_id = dbus.Interface(rd_obj, "org.freedesktop.DBus.Properties").Get(
+            "org.gnome.Mutter.RemoteDesktop.Session", "SessionId"
+        )
+
+        sc = self.bus.get_object("org.gnome.Mutter.ScreenCast", "/org/gnome/Mutter/ScreenCast")
+        sc_sess_path = dbus.Interface(sc, "org.gnome.Mutter.ScreenCast").CreateSession(
+            {"remote-desktop-session-id": rd_id}
+        )
+        sc_sess = dbus.Interface(
+            self.bus.get_object("org.gnome.Mutter.ScreenCast", sc_sess_path),
+            "org.gnome.Mutter.ScreenCast.Session",
+        )
+        # cursor-mode=1 embeds the live GNOME cursor sprite directly into captured frames
+        self.stream_path = sc_sess.RecordMonitor(self.monitor_connector, {"cursor-mode": dbus.UInt32(1)})
+        nid = {"id": None}
+        stream_obj = self.bus.get_object("org.gnome.Mutter.ScreenCast", self.stream_path)
+        dbus.Interface(stream_obj, "org.gnome.Mutter.ScreenCast.Stream").connect_to_signal(
+            "PipeWireStreamAdded", lambda node_id: nid.__setitem__("id", int(node_id))
+        )
+        self.rd_iface.Start()
+
+        loop = GLib.MainLoop()
+        GLib.timeout_add(1200, loop.quit)
+        while nid["id"] is None:
+            loop.get_context().iteration(True)
+            if nid["id"] is not None:
+                break
+        if nid["id"] is None:
+            self.close()
+            raise RuntimeError("PipeWireStreamAdded timed out")
+
+        pipe_str = (
+            f"pipewiresrc path={nid['id']} do-timestamp=true ! "
+            "videoconvert ! video/x-raw,format=RGB ! "
+            "appsink name=sink emit-signals=false max-buffers=1 drop=true"
+        )
+        self.pipe = Gst.parse_launch(pipe_str)
+        self.sink = self.pipe.get_by_name("sink")
+        self.pipe.set_state(Gst.State.PLAYING)
+
+        self.cur_x = 0.5
+        self.cur_y = 0.5
+        # Place cursor visibly near primary monitor center so user & GNOME focus align
+        self.move_norm(0.5, 0.5, steps=6)
+
+    def close(self):
+        try:
+            if getattr(self, "pipe", None) is not None:
+                self.pipe.set_state(self._Gst.State.NULL)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "rd_iface", None) is not None:
+                self.rd_iface.Stop()
+        except Exception:
+            pass
+
+    def capture_frame(self) -> tuple[bytes, int, int]:
+        # Drain any queued frame so we always capture the freshest post-action frame
+        latest = None
+        for _ in range(4):
+            s = self.sink.emit("try-pull-sample", 15 * self._Gst.MSECOND)
+            if s is None:
+                break
+            latest = s
+        if latest is None:
+            latest = self.sink.emit("try-pull-sample", 2 * self._Gst.SECOND)
+        if latest is None:
+            raise RuntimeError("No PipeWire video frame received from Mutter ScreenCast")
+        buf = latest.get_buffer()
+        caps = latest.get_caps().get_structure(0)
+        _, w = caps.get_int("width")
+        _, h = caps.get_int("height")
+        self.frame_w, self.frame_h = int(w), int(h)
+        ok, mapinfo = buf.map(self._Gst.MapFlags.READ)
+        if not ok:
+            raise RuntimeError("Failed to map PipeWire frame buffer")
+        try:
+            img = Image.frombytes("RGB", (self.frame_w, self.frame_h), bytes(mapinfo.data))
+        finally:
+            buf.unmap(mapinfo)
+        return _encode_jpeg_resized(img)
+
+    def move_norm(self, nx: float, ny: float, steps: int = 20):
+        nx = max(0.0, min(1.0, nx))
+        ny = max(0.0, min(1.0, ny))
+        sx, sy = self.cur_x, self.cur_y
+        steps = max(1, steps)
+        for i in range(1, steps + 1):
+            t = _ease_out_cubic(i / steps)
+            px = (sx + (nx - sx) * t) * float(self.frame_w)
+            py = (sy + (ny - sy) * t) * float(self.frame_h)
+            self.rd_iface.NotifyPointerMotionAbsolute(self.stream_path, float(px), float(py))
+            time.sleep(0.012)
+        self.cur_x, self.cur_y = nx, ny
+
+    def click_norm(self, nx: float, ny: float, button: int = BTN_LEFT, clicks: int = 1):
+        self.move_norm(nx, ny, steps=20)
+        time.sleep(0.07)
+        for _ in range(clicks):
+            self.rd_iface.NotifyPointerButton(self._dbus.Int32(button), self._dbus.Boolean(True))
+            time.sleep(0.045)
+            self.rd_iface.NotifyPointerButton(self._dbus.Int32(button), self._dbus.Boolean(False))
+            time.sleep(0.08)
+
+    def _keysym_for_name(self, name: str) -> int | None:
+        kl = name.strip().lower()
+        if kl in KEYSYM_MAP:
+            return KEYSYM_MAP[kl]
+        if len(name) == 1:
+            kv = self._Gdk.unicode_to_keyval(ord(name))
+            return int(kv) if kv else None
+        kv = self._Gdk.keyval_from_name(name)
+        return int(kv) if kv and kv != 0xFFFFFF else None
+
+    def press_key(self, name: str):
+        ks = self._keysym_for_name(name)
+        if ks is None:
+            return
+        self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(True))
+        time.sleep(0.035)
+        self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(False))
+
+    def hotkey(self, keys: list[str]):
+        syms = [ks for ks in (self._keysym_for_name(k) for k in keys) if ks is not None]
+        for ks in syms:
+            self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(True))
+            time.sleep(0.025)
+        for ks in reversed(syms):
+            self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(False))
+            time.sleep(0.02)
+
+    def type_text(self, text: str, press_enter: bool = False):
+        for ch in text:
+            if ch == "\n":
+                self.press_key("enter")
+            elif ch == "\t":
+                self.press_key("tab")
+            else:
+                ks = self._Gdk.unicode_to_keyval(ord(ch))
+                if ks:
+                    self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(int(ks)), self._dbus.Boolean(True))
+                    time.sleep(0.015)
+                    self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(int(ks)), self._dbus.Boolean(False))
+            time.sleep(0.012)
+        if press_enter:
+            self.press_key("enter")
+
+    def scroll(self, nx: float, ny: float, delta: int):
+        self.move_norm(nx, ny, steps=12)
+        time.sleep(0.04)
+        ticks = max(-10, min(10, int(delta)))
+        # Mutter vertical discrete axis: positive steps = scroll DOWN, negative = scroll UP
+        step_dir = -1 if ticks > 0 else 1
+        for _ in range(abs(ticks)):
+            self.rd_iface.NotifyPointerAxisDiscrete(self._dbus.UInt32(0), self._dbus.Int32(step_dir))
+            time.sleep(0.04)
+
+
+class VirtualDesktopInput:
+    """Fallback kernel uinput pointer + keyboard when GNOME Mutter RemoteDesktop is unavailable."""
+
+    def __init__(self):
+        self.fd_kbd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd_kbd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd_kbd, UI_SET_EVBIT, EV_REL)
+        fcntl.ioctl(self.fd_kbd, UI_SET_RELBIT, REL_WHEEL)
+        all_keys = {k for k, _ in CHAR_MAP.values()} | set(SPECIAL_KEYS.values())
+        for code in all_keys:
+            fcntl.ioctl(self.fd_kbd, UI_SET_KEYBIT, code)
+        fcntl.ioctl(self.fd_kbd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x03, 0x1D50, 0xF001, 1, b"FRIDAY Virtual Keyboard", 0))
+        fcntl.ioctl(self.fd_kbd, UI_DEV_CREATE)
+
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
-        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_REL)
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_ABS)
-        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_WHEEL)
         fcntl.ioctl(self.fd, UI_SET_ABSBIT, ABS_X)
         fcntl.ioctl(self.fd, UI_SET_ABSBIT, ABS_Y)
-
-        all_keys = set([BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]) | {k for k, _ in CHAR_MAP.values()} | set(SPECIAL_KEYS.values())
-        for code in all_keys:
-            fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
-
-        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("H6i", ABS_X, 0, 0, 32767, 0, 0, 1))
-        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("H6i", ABS_Y, 0, 0, 32767, 0, 0, 1))
-        setup = struct.pack("HHHH80sI", 0x03, 0x1D50, 0xF001, 1, b"FRIDAY Virtual Desktop Input", 0)
-        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_LEFT)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_RIGHT)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_MIDDLE)
+        fcntl.ioctl(self.fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT)
+        # uinput_abs_setup requires 28 bytes ("HH6i": code, 2-byte pad, value, min, max, fuzz, flat, res)
+        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("HH6i", ABS_X, 0, 0, 0, 32767, 0, 0, 0))
+        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("HH6i", ABS_Y, 0, 0, 0, 32767, 0, 0, 0))
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x03, 0x1D50, 0xF002, 1, b"FRIDAY Virtual Pointer", 0))
         fcntl.ioctl(self.fd, UI_DEV_CREATE)
         time.sleep(0.35)
         self.cur_x = 0.5
         self.cur_y = 0.5
 
     def close(self):
-        try:
-            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
-        except Exception:
-            pass
-        try:
-            os.close(self.fd)
-        except Exception:
-            pass
+        for fd in (getattr(self, "fd", None), getattr(self, "fd_kbd", None)):
+            if fd is None:
+                continue
+            try:
+                fcntl.ioctl(fd, UI_DEV_DESTROY)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+    def _emit_fd(self, fd: int, etype: int, code: int, val: int):
+        t = time.time()
+        os.write(fd, struct.pack("qqHHi", int(t), int((t - int(t)) * 1_000_000), etype, code, val))
 
     def _emit(self, etype: int, code: int, val: int):
-        os.write(self.fd, struct.pack("llHHi", 0, 0, etype, code, val))
+        self._emit_fd(self.fd, etype, code, val)
 
-    def move_norm(self, nx: float, ny: float, steps: int = 16):
+    def move_norm(self, nx: float, ny: float, steps: int = 18):
         nx = max(0.0, min(1.0, nx))
         ny = max(0.0, min(1.0, ny))
         sx, sy = self.cur_x, self.cur_y
         for i in range(1, steps + 1):
-            t = i / steps
+            t = _ease_out_cubic(i / steps)
             ix = sx + (nx - sx) * t
             iy = sy + (ny - sy) * t
             self._emit(EV_ABS, ABS_X, int(ix * 32767))
             self._emit(EV_ABS, ABS_Y, int(iy * 32767))
             self._emit(EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.014)
+            time.sleep(0.012)
         self.cur_x, self.cur_y = nx, ny
 
     def click_norm(self, nx: float, ny: float, button: int = BTN_LEFT, clicks: int = 1):
-        self.move_norm(nx, ny, steps=16)
+        self.move_norm(nx, ny, steps=18)
         time.sleep(0.06)
         for _ in range(clicks):
             self._emit(EV_KEY, button, 1)
@@ -165,11 +416,11 @@ class VirtualDesktopInput:
             code = pair[0] if pair else None
         if code is None:
             return
-        self._emit(EV_KEY, code, 1)
-        self._emit(EV_SYN, SYN_REPORT, 0)
+        self._emit_fd(self.fd_kbd, EV_KEY, code, 1)
+        self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
         time.sleep(0.04)
-        self._emit(EV_KEY, code, 0)
-        self._emit(EV_SYN, SYN_REPORT, 0)
+        self._emit_fd(self.fd_kbd, EV_KEY, code, 0)
+        self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
 
     def hotkey(self, keys: list[str]):
         codes = []
@@ -179,12 +430,12 @@ class VirtualDesktopInput:
             if code is not None:
                 codes.append(code)
         for c in codes:
-            self._emit(EV_KEY, c, 1)
-            self._emit(EV_SYN, SYN_REPORT, 0)
+            self._emit_fd(self.fd_kbd, EV_KEY, c, 1)
+            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
             time.sleep(0.03)
         for c in reversed(codes):
-            self._emit(EV_KEY, c, 0)
-            self._emit(EV_SYN, SYN_REPORT, 0)
+            self._emit_fd(self.fd_kbd, EV_KEY, c, 0)
+            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
             time.sleep(0.025)
 
     def type_text(self, text: str, press_enter: bool = False):
@@ -194,28 +445,31 @@ class VirtualDesktopInput:
                 continue
             code, need_shift = spec
             if need_shift:
-                self._emit(EV_KEY, KEY_LEFTSHIFT, 1)
-                self._emit(EV_SYN, SYN_REPORT, 0)
-            self._emit(EV_KEY, code, 1)
-            self._emit(EV_SYN, SYN_REPORT, 0)
+                self._emit_fd(self.fd_kbd, EV_KEY, KEY_LEFTSHIFT, 1)
+                self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
+            self._emit_fd(self.fd_kbd, EV_KEY, code, 1)
+            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
             time.sleep(0.02)
-            self._emit(EV_KEY, code, 0)
-            self._emit(EV_SYN, SYN_REPORT, 0)
+            self._emit_fd(self.fd_kbd, EV_KEY, code, 0)
+            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
             if need_shift:
-                self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
-                self._emit(EV_SYN, SYN_REPORT, 0)
+                self._emit_fd(self.fd_kbd, EV_KEY, KEY_LEFTSHIFT, 0)
+                self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
             time.sleep(0.015)
         if press_enter:
             self.press_key("enter")
 
     def scroll(self, nx: float, ny: float, delta: int):
-        self.move_norm(nx, ny, steps=6)
+        self.move_norm(nx, ny, steps=8)
         ticks = max(-8, min(8, int(delta)))
         step_dir = 1 if ticks > 0 else -1
         for _ in range(abs(ticks)):
-            self._emit(EV_REL, REL_WHEEL, step_dir)
-            self._emit(EV_SYN, SYN_REPORT, 0)
+            self._emit_fd(self.fd_kbd, EV_REL, REL_WHEEL, step_dir)
+            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
             time.sleep(0.04)
+
+    def capture_frame(self) -> tuple[bytes, int, int]:
+        return capture_portal_desktop()
 
 
 def capture_portal_desktop() -> tuple[bytes, int, int]:
@@ -281,26 +535,35 @@ def coord_request(coord_url: str, token: str, method: str, path: str, body: dict
         return json.loads(raw) if raw else {}
 
 
+def create_desktop_backend():
+    """Creates silent Mutter PipeWire + RemoteDesktop controller, falling back cleanly if unavailable."""
+    try:
+        return MutterDesktopController()
+    except Exception:
+        return VirtualDesktopInput()
+
+
 def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, history: list[str], step: int, orig_w: int, orig_h: int) -> dict:
     sys_prompt = (
         "You are FRIDAY Desktop Computer-Use Vision Agent controlling Ajay's Linux GNOME desktop visually (just like Skydive). "
         "Examine the live desktop screenshot carefully and output ONLY a single raw JSON object (no markdown fences) for the next atomic action.\n"
-        f"Desktop resolution shown in screenshot: {orig_w}x{orig_h} across monitors.\n"
-        "Normalized coordinate space for x and y is 0..1000 (where x=0 is left edge, x=1000 is right edge, y=0 is top edge, y=1000 is bottom edge).\n"
+        f"Desktop resolution shown in screenshot: {orig_w}x{orig_h} (primary monitor).\n"
+        "Normalized coordinate space for x and y is 0..1000 (x=0 left edge, x=1000 right edge, y=0 top edge, y=1000 bottom edge).\n"
         "Allowed actions:\n"
         '1) {"thought":"...","action":"open_app","app":"brave-browser | google-chrome | code | nautilus | gnome-calculator | gnome-terminal","url":"optional https://...","status":"..."}\n'
-        '2) {"thought":"...","action":"click","x":500,"y":500,"button":"left|right|double","status":"..."}\n'
-        '3) {"thought":"...","action":"type","x":500,"y":500,"text":"...","press_enter":true,"status":"..."} (x,y optional if field is already focused)\n'
-        '4) {"thought":"...","action":"hotkey","keys":["ctrl","l"],"status":"..."}\n'
-        '5) {"thought":"...","action":"key","key":"enter|escape|tab|super|backspace|space|up|down","status":"..."}\n'
-        '6) {"thought":"...","action":"scroll","x":500,"y":500,"delta":-4,"status":"..."} (negative scrolls down, positive up)\n'
-        '7) {"thought":"...","action":"wait","seconds":2,"status":"..."}\n'
-        '8) {"thought":"...","action":"done","summary":"Exact verified observation of completion","status":"Completed"}\n'
-        '9) {"thought":"...","action":"error","summary":"Reason why task cannot proceed"}\n'
+        '2) {"thought":"...","action":"move","x":500,"y":500,"status":"..."} (smoothly move visible pointer to hover/highlight an element)\n'
+        '3) {"thought":"...","action":"click","x":500,"y":500,"button":"left|right|double","status":"..."}\n'
+        '4) {"thought":"...","action":"type","x":500,"y":500,"text":"...","press_enter":true,"status":"..."} (x,y optional if field is already focused)\n'
+        '5) {"thought":"...","action":"hotkey","keys":["ctrl","l"],"status":"..."}\n'
+        '6) {"thought":"...","action":"key","key":"enter|escape|tab|super|backspace|space|up|down","status":"..."}\n'
+        '7) {"thought":"...","action":"scroll","x":500,"y":500,"delta":-4,"status":"..."} (negative scrolls down, positive up)\n'
+        '8) {"thought":"...","action":"wait","seconds":2,"status":"..."}\n'
+        '9) {"thought":"...","action":"done","summary":"Exact verified observation of completion","status":"Completed"}\n'
+        '10) {"thought":"...","action":"error","summary":"Reason why task cannot proceed"}\n'
         "Rules:\n"
         "- Never claim done until the screenshot actually shows the requested result.\n"
-        "- Prefer direct visual clicking, keyboard typing, and shortcuts on screen cleanly.\n"
-        "- If asked to open any site/app, use open_app OR click the app/browser address bar cleanly."
+        "- Always click real visible UI elements (buttons, search bars, links, thumbnails) cleanly using exact normalized center coordinates.\n"
+        "- If a browser or app opens on another monitor or isn't visible yet, launch it once with open_app; afterwards control it visibly via click/type/scroll/hotkey."
     )
     hist_text = "\n".join(history[-8:]) if history else "None yet."
     user_text = f"Goal: {goal}\nStep: {step}/22\nRecent actions:\n{hist_text}\nLook at the current screenshot and return JSON:"
@@ -378,7 +641,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
         return
 
     coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "running", "receipt": f"Starting desktop vision agent ({model})"})
-    vdev = VirtualDesktopInput()
+    vdev = create_desktop_backend()
     history: list[str] = []
     last_url = "desktop://linux"
 
@@ -405,6 +668,14 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                             vdev.type_text(txt.rstrip("\n"), press_enter=txt.endswith("\n"))
                         elif k == "scroll":
                             vdev.scroll(0.5, 0.5, -int(round(float(ev.get("y_norm", 0.4)) * 6)))
+                        elif k == "scroll_up":
+                            vdev.scroll(0.5, 0.5, int(round(float(ev.get("y_norm", 0.4)) * 6)))
+                        elif k == "key" and ev.get("text_value"):
+                            kv = str(ev["text_value"])
+                            if kv.lower() in ("f5", "refresh"):
+                                vdev.hotkey(["ctrl", "r"])
+                            else:
+                                vdev.press_key(kv)
                         elif k == "navigate" and ev.get("url_value"):
                             safe_launch_app("brave-browser", ev["url_value"])
                         elif k == "back":
@@ -413,9 +684,9 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                     pass
                 if t_state != "takeover_paused":
                     break
-                # Stream frame while paused in human takeover
+                # Stream frame silently while paused in human takeover
                 try:
-                    shot, _, _ = capture_portal_desktop()
+                    shot, _, _ = vdev.capture_frame()
                     coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
                         "current_url": last_url,
                         "status_text": "Takeover active (your control)",
@@ -423,10 +694,10 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                     })
                 except Exception:
                     pass
-                time.sleep(0.75)
+                time.sleep(0.55)
 
-            # 2. Capture live desktop screenshot & stream to mobile
-            jpeg_bytes, orig_w, orig_h = capture_portal_desktop()
+            # 2. Capture silent desktop frame & stream to mobile
+            jpeg_bytes, orig_w, orig_h = vdev.capture_frame()
             coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
                 "current_url": last_url,
                 "status_text": f"Step {step}: Inspecting screen...",
@@ -452,7 +723,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
             if act == "done":
                 summary = str(plan.get("summary") or "Completed desktop goal.")
                 try:
-                    final_shot, _, _ = capture_portal_desktop()
+                    final_shot, _, _ = vdev.capture_frame()
                     Path("/tmp/friday-desktop-final.jpg").write_bytes(final_shot)
                     coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
                         "current_url": last_url,
@@ -473,9 +744,17 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                 opt_url = str(plan.get("url") or "")
                 if opt_url:
                     last_url = opt_url
+                # Move cursor to center of captured primary monitor so new windows spawn here
+                vdev.move_norm(0.5, 0.5, steps=8)
                 safe_launch_app(app, opt_url)
                 history.append(f"Step {step}: opened app {app} {opt_url}".strip())
                 time.sleep(2.4)
+            elif act == "move":
+                nx = float(plan.get("x", 500)) / 1000.0
+                ny = float(plan.get("y", 500)) / 1000.0
+                vdev.move_norm(nx, ny, steps=22)
+                history.append(f"Step {step}: moved pointer to ({plan.get('x')},{plan.get('y')}) - {status_txt}")
+                time.sleep(0.45)
             elif act == "click":
                 nx = float(plan.get("x", 500)) / 1000.0
                 ny = float(plan.get("y", 500)) / 1000.0

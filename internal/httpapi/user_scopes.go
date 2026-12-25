@@ -22,6 +22,11 @@ type UserScopes struct {
 }
 
 func defaultScopesForRole(role string) UserScopes {
+	return DefaultScopesForRole(role)
+}
+
+// DefaultScopesForRole returns the baseline capabilities allowed for a role.
+func DefaultScopesForRole(role string) UserScopes {
 	if role == "admin" {
 		return UserScopes{
 			CanChat:            true,

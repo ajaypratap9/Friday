@@ -70,8 +70,14 @@ fun TasksScreen(
     onStopTakeover: (String) -> Unit = {},
 ) {
     val activeBrowserTaskId = takeoverState?.taskId
-        ?: tasks.firstOrNull { it.operation.startsWith("browser.") || it.operation.startsWith("desktop.") }?.taskId
-        ?: tasks.firstOrNull()?.taskId
+        ?: tasks.firstOrNull {
+            (it.operation.startsWith("browser.") || it.operation.startsWith("desktop.")) &&
+                (it.state.equals("running", ignoreCase = true) || it.state.equals("queued", ignoreCase = true))
+        }?.taskId
+        ?: tasks.firstOrNull {
+            (it.operation.startsWith("browser.") || it.operation.startsWith("desktop.")) &&
+                !it.state.equals("cancelled", ignoreCase = true)
+        }?.taskId
     var newTaskDraft by remember { mutableStateOf("") }
 
     LazyColumn(
@@ -191,15 +197,26 @@ fun TasksScreen(
                         }
                     }
 
-                    if (!activeBrowserTaskId.isNullOrBlank()) {
-                        OutlinedButton(
-                            onClick = { onOpenLiveBrowser(activeBrowserTaskId) },
-                            border = BorderStroke(1.dp, MarvelRed),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 40.dp),
-                        ) {
-                            Text("Open Live Browser View ($activeBrowserTaskId)", color = MarvelDarkRed)
-                        }
+                    OutlinedButton(
+                        onClick = {
+                            if (!activeBrowserTaskId.isNullOrBlank()) {
+                                onOpenLiveBrowser(activeBrowserTaskId)
+                            } else {
+                                onOpenLiveBrowser("__start_interactive__")
+                            }
+                        },
+                        border = BorderStroke(1.dp, MarvelRed),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 42.dp),
+                    ) {
+                        Text(
+                            text = if (!activeBrowserTaskId.isNullOrBlank()) {
+                                "Open Live Browser ($activeBrowserTaskId)"
+                            } else {
+                                "Open Interactive Browser"
+                            },
+                            color = MarvelDarkRed,
+                        )
                     }
 
                     if (artifacts.isNotEmpty()) {
@@ -407,17 +424,35 @@ fun TasksScreen(
                             color = InkMuted,
                             style = MaterialTheme.typography.bodyMedium,
                         )
-                        if (!isCancelled) {
-                            Button(
-                                onClick = { onCancelTask(task.taskId) },
-                                colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .fillMaxWidth()
-                                    .semantics { contentDescription = "Stop or cancel task ${task.taskId}" },
+                        val isVisualTask = task.operation.startsWith("browser.") || task.operation.startsWith("desktop.")
+                        if (!isCancelled || isVisualTask) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text("Stop Task")
+                                if (isVisualTask && !isCancelled) {
+                                    OutlinedButton(
+                                        onClick = { onOpenLiveBrowser(task.taskId) },
+                                        border = BorderStroke(1.dp, MarvelRed),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                                    ) {
+                                        Text("Open Browser", color = MarvelDarkRed)
+                                    }
+                                }
+                                if (!isCancelled) {
+                                    Button(
+                                        onClick = { onCancelTask(task.taskId) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 44.dp)
+                                            .semantics { contentDescription = "Stop or cancel task ${task.taskId}" },
+                                    ) {
+                                        Text("Stop Task")
+                                    }
+                                }
                             }
                         }
                     }

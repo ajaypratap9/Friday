@@ -85,10 +85,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.ajay.friday.call.CallForegroundCoordinator
+import com.ajay.friday.call.CallLifecycleState
 import com.ajay.friday.call.CameraChooser
 import com.ajay.friday.call.CameraFeedMode
 import com.ajay.friday.call.CameraHardwareCaps
 import com.ajay.friday.call.CameraSelectionState
+import com.ajay.friday.call.FridayCallForegroundService
 import com.ajay.friday.call.IncomingCallCoordinator
 import com.ajay.friday.call.LiveAudioDuplexClient
 import com.ajay.friday.call.LiveDuplexCallbacks
@@ -173,17 +176,23 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE),
         )
         super.onCreate(savedInstanceState)
+        val openCallOnStart = intent?.getBooleanExtra(FridayCallForegroundService.EXTRA_OPEN_CALL, false) == true
         val db = FridayDatabase.openPersistent(applicationContext)
         setContent {
             FridayTheme {
-                FridayRoot(db = db)
+                FridayRoot(db = db, openCallInitially = openCallOnStart)
             }
         }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
     }
 }
 
 @Composable
-fun FridayRoot(db: FridayDatabase) {
+fun FridayRoot(db: FridayDatabase, openCallInitially: Boolean = false) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showSplash by remember { mutableStateOf(true) }
@@ -243,6 +252,7 @@ fun FridayRoot(db: FridayDatabase) {
                     db = db,
                     session = activeSession,
                     isTeammateMode = BuildConfig.IS_TEAMMATE_APP || activeSession.role == "teammate",
+                    openCallInitially = openCallInitially,
                     onSignOut = {
                         SessionStore.clear(context)
                         session = null
@@ -266,6 +276,7 @@ fun FridayAdminShell(
     db: FridayDatabase,
     session: AdminSession,
     isTeammateMode: Boolean = false,
+    openCallInitially: Boolean = false,
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -284,7 +295,11 @@ fun FridayAdminShell(
     val eventSync = remember(db, activeTransport) { EventSync(db, activeTransport, SystemClock) }
     val decisionGuard = remember(db, activeTransport) { DecisionGuard(db, activeTransport, SystemClock) }
 
-    var activeScreen by remember { mutableStateOf(FridayScreen.CHAT) }
+    var activeScreen by remember {
+        mutableStateOf(
+            if (openCallInitially || CallForegroundCoordinator.callActive.value) FridayScreen.CALL else FridayScreen.CHAT
+        )
+    }
     var activeThreadId by remember { mutableStateOf("thread-${UUID.randomUUID().toString().take(8)}") }
     var selectedDevice by remember { mutableStateOf("desktop-linux") }
     var statusNotice by remember { mutableStateOf("") }
@@ -319,11 +334,12 @@ fun FridayAdminShell(
     var cameraSelection by remember { mutableStateOf(CameraSelectionState()) }
     val incomingCoordinator = remember { IncomingCallCoordinator() }
     var incomingSnapshot by remember { mutableStateOf(incomingCoordinator.snapshot) }
-    var duplexClient by remember { mutableStateOf<LiveAudioDuplexClient?>(null) }
-    var duplexConnected by remember { mutableStateOf(false) }
+    var duplexClient by remember { mutableStateOf<LiveAudioDuplexClient?>(CallForegroundCoordinator.activeClient) }
+    val serviceCallActive by CallForegroundCoordinator.callActive.collectAsState()
+    var duplexConnected by remember { mutableStateOf(CallForegroundCoordinator.callActive.value) }
     var duplexModel by remember { mutableStateOf("") }
     var duplexAudioLevel by remember { mutableFloatStateOf(0f) }
-    var speakerOn by remember { mutableStateOf(false) }
+    var speakerOn by remember { mutableStateOf(CallForegroundCoordinator.speakerOn) }
     var liveUserTranscript by remember { mutableStateOf("") }
     var liveAiTranscript by remember { mutableStateOf("") }
 
@@ -334,7 +350,8 @@ fun FridayAdminShell(
     var disambiguationChoices by remember { mutableStateOf<List<ContactCandidate>>(emptyList()) }
     var memoryNotice by remember { mutableStateOf("") }
     var isReplying by remember { mutableStateOf(false) }
-    var privateSession by remember { mutableStateOf(false) }
+    var privateSession by remember { mutableStateOf(SessionStore.loadPrivateSession(context)) }
+    var privateMessages by remember { mutableStateOf<List<MessageEntity>>(emptyList()) }
     var attachmentName by remember { mutableStateOf<String?>(null) }
     var attachmentPreview by remember { mutableStateOf<AttachmentDraft?>(null) }
     val sentThumbs = remember { mutableStateMapOf<String, ImageBitmap>() }
@@ -427,15 +444,22 @@ fun FridayAdminShell(
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            duplexClient?.stop()
+    // Keep background foreground-service call active when MainActivity goes off-screen;
+    // only sync UI reset if the notification's Hang Up action ended the call.
+    LaunchedEffect(serviceCallActive) {
+        if (!serviceCallActive && callAudioSnapshot.lifecycle == CallLifecycleState.ACTIVE) {
+            duplexClient = null
+            duplexConnected = false
+            speakerOn = false
+            callAudioSnapshot = callController.hangUp()
+            cameraSelection = CameraSelectionState()
         }
     }
 
-    LaunchedEffect(activeBrowserTaskId, useLiveServer, offlineMode) {
+    LaunchedEffect(activeBrowserTaskId, activeScreen, useLiveServer, offlineMode) {
         if (activeBrowserTaskId.isBlank() || !useLiveServer || offlineMode) return@LaunchedEffect
         var idleTicks = 0
+        val pollDelayMs = if (activeScreen == FridayScreen.BROWSER_LIVE) 450L else 750L
         while (idleTicks < 60 && activeBrowserTaskId.isNotBlank()) {
             activeTransport.fetchTakeoverFrame(activeBrowserTaskId).onSuccess { fr ->
                 activeBrowserFrame = fr
@@ -446,7 +470,39 @@ fun FridayAdminShell(
                     idleTicks = 0
                 }
             }
-            delay(750L)
+            delay(pollDelayMs)
+        }
+    }
+
+    fun startInteractiveBrowserSession(initialUrl: String = "https://duckduckgo.com") {
+        activeScreen = FridayScreen.BROWSER_LIVE
+        browserNotice = "Starting interactive browser..."
+        scope.launch {
+            activeTransport.dispatchChat(
+                threadId = activeThreadId,
+                threadTitle = "Interactive Browser",
+                clientId = "",
+                requestId = "ib-${System.nanoTime()}",
+                prompt = "__interactive__",
+                privateSession = true,
+            ).onSuccess { res ->
+                if (res.taskId.isNotBlank()) {
+                    activeBrowserTaskId = res.taskId
+                    activeBrowserOriginUrl = res.originUrl.ifBlank { initialUrl }
+                    activeBrowserFrame = RemoteTakeoverFrame(
+                        taskId = res.taskId,
+                        seq = 0L,
+                        currentUrl = activeBrowserOriginUrl,
+                        statusText = "Starting browser...",
+                        taskState = "running",
+                        takeoverState = "takeover_paused",
+                        snapshotSuspended = true,
+                    )
+                    browserNotice = "You now have interactive control."
+                }
+            }.onFailure { err ->
+                browserNotice = err.message ?: "Unable to launch interactive browser"
+            }
         }
     }
 
@@ -478,9 +534,7 @@ fun FridayAdminShell(
             }
             if (!isTeammateMode) {
                 activeTransport.fetchDevices().onSuccess { fetched ->
-                    if (fetched.isNotEmpty()) {
-                        db.deviceDao().upsertAll(fetched)
-                    }
+                    db.deviceDao().replaceAll(fetched)
                 }
                 activeTransport.fetchModelRoles().onSuccess { modelRoles = it }
                 activeTransport.searchMemory(memoryQuery).onSuccess { res ->
@@ -578,11 +632,30 @@ fun FridayAdminShell(
                         }
                     },
                     onClosed = {
-                        scope.launch { duplexConnected = false }
+                        scope.launch {
+                            duplexConnected = false
+                            CallForegroundCoordinator.stopAll(context)
+                        }
+                    },
+                    onTaskStarted = { tid, origin ->
+                        scope.launch {
+                            if (tid.isNotBlank()) {
+                                activeBrowserTaskId = tid
+                                if (origin.isNotBlank()) activeBrowserOriginUrl = origin
+                                activeBrowserFrame = null
+                                refreshCoordinatorState()
+                            }
+                        }
                     },
                 ),
             )
             duplexClient = client
+            CallForegroundCoordinator.markStarted(
+                context = context,
+                client = client,
+                speaker = speakerOn,
+                video = cameraSelection.activeMode != CameraFeedMode.OFF,
+            )
             client.start(startMuted = false)
             return
         }
@@ -885,8 +958,8 @@ fun FridayAdminShell(
                             FridayScreen.CHAT -> ChatScreen(
                                 threadId = tid,
                                 greetingTitle = if (isTeammateMode) "Hii" else "Hii Sir",
-                                messages = messages,
-                                pendingOutboxCount = pendingCount,
+                                messages = if (privateSession) privateMessages else messages,
+                                pendingOutboxCount = if (privateSession) 0 else pendingCount,
                                 attachmentName = attachmentName,
                                 pendingAttachment = attachmentPreview,
                                 sentAttachmentThumbs = sentThumbs,
@@ -896,7 +969,7 @@ fun FridayAdminShell(
                                 isAdmin = !isTeammateMode,
                                 offlineMode = offlineMode,
                                 isReplying = isReplying,
-                                statusNotice = statusNotice,
+                                statusNotice = if (privateSession && statusNotice.isBlank()) "Private Session active • Nothing saved to memory" else statusNotice,
                                 onDismissNotice = { statusNotice = "" },
                                 onRetryOrClearSync = {
                                     scope.launch {
@@ -1002,21 +1075,22 @@ fun FridayAdminShell(
                                         }
 
                                         // Direct instant chat display when online — never show "waiting to sync"
-                                        db.messageDao().upsertAll(
-                                            listOf(
-                                                MessageEntity(
-                                                    messageId = "LOCAL-$clientId",
-                                                    threadId = activeThreadId,
-                                                    clientId = clientId,
-                                                    senderDevice = selectedDevice,
-                                                    body = displayBody,
-                                                    artifactId = pickedFile,
-                                                    seq = now,
-                                                    createdUtc = now,
-                                                    deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
-                                                )
-                                            )
+                                        val localPlaceholder = MessageEntity(
+                                            messageId = "LOCAL-$clientId",
+                                            threadId = activeThreadId,
+                                            clientId = clientId,
+                                            senderDevice = selectedDevice,
+                                            body = displayBody,
+                                            artifactId = pickedFile,
+                                            seq = now,
+                                            createdUtc = now,
+                                            deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
                                         )
+                                        if (privateSession) {
+                                            privateMessages = privateMessages + localPlaceholder
+                                        } else {
+                                            db.messageDao().upsertAll(listOf(localPlaceholder))
+                                        }
                                         isReplying = true
                                         val atts = if (pickedDraft != null) {
                                             listOf(
@@ -1037,33 +1111,40 @@ fun FridayAdminShell(
                                             requestId = "chat-$clientId",
                                             prompt = displayBody,
                                             attachments = atts,
+                                            privateSession = privateSession,
                                         ).onSuccess { res ->
-                                            val userMsg = res.userMessage
-                                            db.messageDao().upsertAll(
-                                                listOf(
-                                                    MessageEntity(
-                                                        messageId = userMsg?.messageId ?: "LOCAL-$clientId",
-                                                        threadId = activeThreadId,
-                                                        clientId = clientId,
-                                                        senderDevice = userMsg?.senderDevice ?: selectedDevice,
-                                                        body = displayBody,
-                                                        artifactId = pickedFile,
-                                                        seq = userMsg?.seq ?: now,
-                                                        createdUtc = now,
-                                                        deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
-                                                    ),
-                                                    MessageEntity(
-                                                        messageId = res.aiMessage?.messageId ?: "AI-${res.requestId}",
-                                                        threadId = activeThreadId,
-                                                        clientId = res.aiMessage?.clientId ?: "ai-${res.requestId}",
-                                                        senderDevice = "friday-ai (${res.model.ifBlank { res.role }})",
-                                                        body = res.replyText,
-                                                        seq = res.aiMessage?.seq ?: (now + 1),
-                                                        createdUtc = System.currentTimeMillis(),
-                                                        deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
-                                                    ),
-                                                )
+                                            val aiReplyEntity = MessageEntity(
+                                                messageId = res.aiMessage?.messageId ?: "AI-${res.requestId}",
+                                                threadId = activeThreadId,
+                                                clientId = res.aiMessage?.clientId ?: "ai-${res.requestId}",
+                                                senderDevice = "friday-ai (${res.model.ifBlank { res.role }})",
+                                                body = res.replyText,
+                                                seq = res.aiMessage?.seq ?: (now + 1),
+                                                createdUtc = System.currentTimeMillis(),
+                                                deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
                                             )
+                                            if (privateSession) {
+                                                privateMessages = privateMessages + aiReplyEntity
+                                            } else {
+                                                val userMsg = res.userMessage
+                                                db.messageDao().deleteLocalPlaceholder(clientId)
+                                                db.messageDao().upsertAll(
+                                                    listOf(
+                                                        MessageEntity(
+                                                            messageId = userMsg?.messageId ?: "MSG-$clientId",
+                                                            threadId = activeThreadId,
+                                                            clientId = clientId,
+                                                            senderDevice = userMsg?.senderDevice ?: selectedDevice,
+                                                            body = displayBody,
+                                                            artifactId = pickedFile,
+                                                            seq = userMsg?.seq ?: now,
+                                                            createdUtc = now,
+                                                            deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
+                                                        ),
+                                                        aiReplyEntity,
+                                                    )
+                                                )
+                                            }
                                             if (res.browserActive && res.taskId.isNotBlank()) {
                                                 activeBrowserTaskId = res.taskId
                                                 activeBrowserOriginUrl = res.originUrl
@@ -1127,8 +1208,12 @@ fun FridayAdminShell(
                                     }
                                 },
                                 onOpenLiveBrowser = { tid ->
-                                    activeBrowserTaskId = tid
-                                    activeScreen = FridayScreen.BROWSER_LIVE
+                                    if (tid == "__start_interactive__") {
+                                        startInteractiveBrowserSession()
+                                    } else {
+                                        activeBrowserTaskId = tid
+                                        activeScreen = FridayScreen.BROWSER_LIVE
+                                    }
                                 },
                                 onRunLayoutCheck = {
                                     scope.launch {
@@ -1267,7 +1352,18 @@ fun FridayAdminShell(
                                 memories = memories,
                                 reminders = reminders,
                                 memoryNotice = memoryNotice,
-                                onTogglePrivateSession = { privateSession = it },
+                                onTogglePrivateSession = { enabled ->
+                                    privateSession = enabled
+                                    SessionStore.savePrivateSession(context, enabled)
+                                    if (!enabled) {
+                                        privateMessages = emptyList()
+                                    }
+                                    memoryNotice = if (enabled) {
+                                        "Private Session ON: chats stay temporary and zero facts are saved."
+                                    } else {
+                                        "Private Session OFF: ephemeral chat cleared cleanly."
+                                    }
+                                },
                                 onSearch = { q ->
                                     memoryQuery = q
                                     scope.launch {
@@ -1501,11 +1597,23 @@ fun FridayAdminShell(
                                 onScrollDown = {
                                     scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "scroll", yNorm = 0.6f) }
                                 },
+                                onScrollUp = {
+                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "scroll_up", yNorm = 0.6f) }
+                                },
+                                onSendKey = { keyName ->
+                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "key", textValue = keyName) }
+                                },
                                 onNavigateUrl = { url ->
                                     scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "navigate", urlValue = url) }
                                 },
                                 onGoBackPage = {
                                     scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "back") }
+                                },
+                                onRefreshPage = {
+                                    scope.launch { activeTransport.sendTakeoverInput(activeBrowserTaskId, "refresh") }
+                                },
+                                onStartInteractiveBrowser = {
+                                    startInteractiveBrowserSession(activeBrowserOriginUrl.ifBlank { "https://duckduckgo.com" })
                                 },
                             )
 
@@ -1541,6 +1649,11 @@ fun FridayAdminShell(
                                         val nextSpk = !speakerOn
                                         speakerOn = nextSpk
                                         duplexClient?.setSpeakerphone(nextSpk)
+                                        CallForegroundCoordinator.updateAudioVideoState(
+                                            context,
+                                            speaker = nextSpk,
+                                            video = cameraSelection.activeMode != CameraFeedMode.OFF,
+                                        )
                                     },
                                     onStartCall = { startRealVoiceCall() },
                                     onToggleMute = {
@@ -1549,9 +1662,19 @@ fun FridayAdminShell(
                                     },
                                     onSelectCamera = { requested ->
                                         cameraSelection = CameraChooser.select(requested, hwCaps)
+                                        CallForegroundCoordinator.updateAudioVideoState(
+                                            context,
+                                            speaker = speakerOn,
+                                            video = cameraSelection.activeMode != CameraFeedMode.OFF,
+                                        )
                                     },
                                     onFlipCamera = {
                                         cameraSelection = CameraChooser.flip(cameraSelection.activeMode, hwCaps)
+                                        CallForegroundCoordinator.updateAudioVideoState(
+                                            context,
+                                            speaker = speakerOn,
+                                            video = cameraSelection.activeMode != CameraFeedMode.OFF,
+                                        )
                                     },
                                     onSendVoiceTurn = { spoken ->
                                         duplexClient?.sendTextTurn(spoken)
@@ -1639,7 +1762,7 @@ fun FridayAdminShell(
                                     },
                                     onEmergencyStop = {
                                         val sid = callAudioSnapshot.sessionId
-                                        duplexClient?.stop()
+                                        CallForegroundCoordinator.stopAll(context)
                                         duplexClient = null
                                         duplexConnected = false
                                         speakerOn = false

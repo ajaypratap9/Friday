@@ -58,19 +58,35 @@ object SessionStore {
     private const val KEY_TEAMMATE_WELCOME_ONCE = "teammate_welcome_shown_once"
     private const val KEY_DEVICE_ID = "local_device_id"
     private const val KEY_SCOPES_JSON = "scopes_json"
+    private const val KEY_PRIVATE_SESSION = "private_session_enabled"
     private const val KEY_SESSION_VERSION = "session_schema_version"
     private const val CURRENT_SESSION_VERSION = 2
     const val DEFAULT_COORDINATOR_URL = "https://192.168.1.13:18443"
 
     fun stableDeviceId(context: Context, prefix: String): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val existing = prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty()
-        if (existing.isNotEmpty() && existing.startsWith(prefix)) return existing
+        var existing = prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty()
+        while (existing.startsWith("team-team-")) {
+            existing = existing.removePrefix("team-")
+        }
+        if (existing.isNotEmpty() && existing.startsWith(prefix)) {
+            prefs.edit().putString(KEY_DEVICE_ID, existing).apply()
+            return existing
+        }
         val model = android.os.Build.MODEL.replace(Regex("[^a-zA-Z0-9_-]"), "").take(14).lowercase().ifEmpty { "android" }
         val suffix = java.util.UUID.randomUUID().toString().take(6)
         val generated = "$prefix-$model-$suffix"
         prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
         return generated
+    }
+
+    fun loadPrivateSession(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PRIVATE_SESSION, false)
+
+    fun savePrivateSession(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_PRIVATE_SESSION, enabled).apply()
     }
 
     fun load(context: Context): AdminSession? {

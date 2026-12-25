@@ -14,6 +14,9 @@ func canonicalSelfDeviceID(rawID, fallbackDevice, role string) string {
 	if devID == "" {
 		devID = fallbackDevice
 	}
+	for strings.HasPrefix(devID, "team-team-") {
+		devID = strings.TrimPrefix(devID, "team-")
+	}
 	if role != "admin" && !strings.HasPrefix(devID, "team-") && !strings.HasPrefix(devID, "team:") {
 		devID = "team-" + strings.TrimPrefix(devID, "device-")
 	}

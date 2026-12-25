@@ -81,13 +81,18 @@ class EventSync(
                 )
             }
             if (messageEntities.isNotEmpty()) {
+                for (m in messageEntities) {
+                    if (m.clientId.isNotBlank()) {
+                        db.messageDao().deleteLocalPlaceholder(m.clientId)
+                    }
+                }
                 db.messageDao().upsertAll(messageEntities)
             }
             if (snap.tasks.isNotEmpty()) {
                 db.taskDao().upsertAll(snap.tasks)
             }
             if (snap.devices.isNotEmpty()) {
-                db.deviceDao().upsertAll(snap.devices)
+                db.deviceDao().replaceAll(snap.devices)
             }
             db.syncCursorDao().save(
                 SyncCursorEntity(
@@ -133,6 +138,9 @@ class EventSync(
                                     updatedUtc = rm.createdUtc,
                                 )
                             )
+                            if (rm.clientId.isNotBlank()) {
+                                db.messageDao().deleteLocalPlaceholder(rm.clientId)
+                            }
                             db.messageDao().upsertAll(
                                 listOf(
                                     MessageEntity(

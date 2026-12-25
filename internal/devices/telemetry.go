@@ -121,7 +121,9 @@ func (s *Service) ListWorkspaceDevices(ctx context.Context, owner string) ([]Dev
 		        COALESCE(k.capability_revision, 0), COALESCE(k.capabilities_json, '[]')
 		 FROM devices d
 		 LEFT JOIN device_keys k ON k.owner = d.owner AND k.device = d.device
-		 WHERE d.owner = ? OR d.owner LIKE 'team:%'
+		 WHERE (d.owner = ? OR d.owner LIKE 'team:%')
+		   AND d.revoked_utc IS NULL
+		   AND d.device NOT LIKE 'team-team-%'
 		 ORDER BY d.last_seen_utc DESC, d.device ASC`,
 		owner,
 	)

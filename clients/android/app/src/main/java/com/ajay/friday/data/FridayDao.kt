@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -52,6 +53,9 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE clientId LIKE 'welcome-%' AND messageId != 'MSG-WELCOME-ONCE'")
     suspend fun deleteLegacyDuplicateWelcomeMessages()
+
+    @Query("DELETE FROM messages WHERE clientId = :clientId AND messageId LIKE 'LOCAL-%'")
+    suspend fun deleteLocalPlaceholder(clientId: String)
 }
 
 @Dao
@@ -73,6 +77,15 @@ interface TaskDao {
 interface DeviceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<DeviceEntity>)
+
+    @Query("DELETE FROM devices")
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun replaceAll(items: List<DeviceEntity>) {
+        deleteAll()
+        if (items.isNotEmpty()) upsertAll(items)
+    }
 
     @Query("SELECT * FROM devices ORDER BY deviceId ASC")
     fun observeDevices(): Flow<List<DeviceEntity>>

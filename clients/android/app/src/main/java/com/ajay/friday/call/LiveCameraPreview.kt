@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -41,6 +42,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -83,29 +86,31 @@ fun LiveCameraPreview(
     }
 
     Box(modifier = modifier.background(Color.Black)) {
-        AndroidView(
-            factory = { ctx ->
-                TextureView(ctx).apply {
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                            holder.start(this@apply, surface, width, height) { err -> errorText = err }
-                        }
+        key(mode) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                                holder.start(this@apply, surface, width, height) { err -> errorText = err }
+                            }
 
-                        override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                            holder.applyTransform(this@apply, width, height)
-                        }
+                            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                                holder.applyTransform(this@apply, width, height)
+                            }
 
-                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                            holder.close()
-                            return true
-                        }
+                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                holder.close()
+                                return true
+                            }
 
-                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                        }
                     }
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         if (errorText.isNotBlank()) {
             Text(
                 text = errorText,
@@ -122,6 +127,11 @@ private class Camera2SessionHolder(
     private val mode: CameraFeedMode,
     private val onFrame: (ByteArray) -> Unit,
 ) {
+    companion object {
+        @Volatile
+        private var pendingCloseLatch: CountDownLatch? = null
+    }
+
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var cameraDevice: CameraDevice? = null
@@ -129,7 +139,9 @@ private class Camera2SessionHolder(
     private var imageReader: ImageReader? = null
     private var previewSize: Size = Size(1280, 720)
     private var sensorOrientation: Int = 0
+    @Volatile
     private var closed = false
+    private val myCloseLatch = CountDownLatch(1)
     private val lastFrameSentMs = AtomicLong(0L)
 
     @SuppressLint("MissingPermission")
@@ -140,107 +152,122 @@ private class Camera2SessionHolder(
         viewHeight: Int,
         onError: (String) -> Unit,
     ) {
-        runCatching {
-            val mgr = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-                ?: run {
-                    onError("Camera unavailable")
-                    return
-                }
-            val ids = mgr.cameraIdList
-            if (ids.isEmpty()) {
-                onError("No camera sensor found")
-                return
-            }
-            val wantFacing = if (mode == CameraFeedMode.REAR) {
-                CameraCharacteristics.LENS_FACING_BACK
-            } else {
-                CameraCharacteristics.LENS_FACING_FRONT
-            }
-            val chosenId = ids.firstOrNull { id ->
-                val chars = mgr.getCameraCharacteristics(id)
-                chars.get(CameraCharacteristics.LENS_FACING) == wantFacing
-            } ?: ids.first()
+        val prevLatch = pendingCloseLatch
+        bgThread = HandlerThread("friday-cam2-${mode.name}").apply { start() }
+        val handler = Handler(bgThread!!.looper)
+        bgHandler = handler
 
-            val chars = mgr.getCameraCharacteristics(chosenId)
-            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-            previewSize = sizes.firstOrNull { it.width in 720..1280 && it.height in 480..960 }
-                ?: sizes.firstOrNull()
-                ?: Size(640, 480)
+        handler.post {
+            // Wait deterministically for the previous camera lens HAL to finish closing before opening new lens
+            runCatching { prevLatch?.await(800, TimeUnit.MILLISECONDS) }
+            if (closed) return@post
 
-            surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-            applyTransform(textureView, viewWidth, viewHeight)
-
-            bgThread = HandlerThread("friday-cam2").apply { start() }
-            bgHandler = Handler(bgThread!!.looper)
-
-            imageReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
-                setOnImageAvailableListener({ reader ->
-                    val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                    try {
-                        val now = System.currentTimeMillis()
-                        if (now - lastFrameSentMs.get() >= 1000L) {
-                            lastFrameSentMs.set(now)
-                            yuvToJpeg(img)?.let(onFrame)
-                        }
-                    } finally {
-                        img.close()
+            runCatching {
+                val mgr = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                    ?: run {
+                        onError("Camera unavailable")
+                        return@post
                     }
-                }, bgHandler)
-            }
+                val ids = mgr.cameraIdList
+                if (ids.isEmpty()) {
+                    onError("No camera sensor found")
+                    return@post
+                }
+                val wantFacing = if (mode == CameraFeedMode.REAR) {
+                    CameraCharacteristics.LENS_FACING_BACK
+                } else {
+                    CameraCharacteristics.LENS_FACING_FRONT
+                }
+                val chosenId = ids.firstOrNull { id ->
+                    val chars = mgr.getCameraCharacteristics(id)
+                    chars.get(CameraCharacteristics.LENS_FACING) == wantFacing
+                } ?: ids.first()
 
-            mgr.openCamera(chosenId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    if (closed) {
+                val chars = mgr.getCameraCharacteristics(chosenId)
+                sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                previewSize = sizes.firstOrNull { it.width in 720..1280 && it.height in 480..960 }
+                    ?: sizes.firstOrNull()
+                    ?: Size(640, 480)
+
+                surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
+                textureView.post { applyTransform(textureView, viewWidth, viewHeight) }
+
+                imageReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2).apply {
+                    setOnImageAvailableListener({ reader ->
+                        val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                        try {
+                            val now = System.currentTimeMillis()
+                            if (now - lastFrameSentMs.get() >= 1000L) {
+                                lastFrameSentMs.set(now)
+                                yuvToJpeg(img)?.let(onFrame)
+                            }
+                        } finally {
+                            img.close()
+                        }
+                    }, handler)
+                }
+
+                mgr.openCamera(chosenId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        if (closed) {
+                            camera.close()
+                            myCloseLatch.countDown()
+                            return
+                        }
+                        cameraDevice = camera
+                        runCatching {
+                            val previewSurface = Surface(surfaceTexture)
+                            val readerSurface = imageReader!!.surface
+                            val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(previewSurface)
+                                addTarget(readerSurface)
+                            }
+                            @Suppress("DEPRECATION")
+                            camera.createCaptureSession(
+                                listOf(previewSurface, readerSurface),
+                                object : CameraCaptureSession.StateCallback() {
+                                    override fun onConfigured(session: CameraCaptureSession) {
+                                        if (closed) {
+                                            session.close()
+                                            return
+                                        }
+                                        captureSession = session
+                                        runCatching {
+                                            session.setRepeatingRequest(req.build(), null, handler)
+                                        }
+                                    }
+
+                                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                                        onError("Camera session config failed")
+                                    }
+                                },
+                                handler,
+                            )
+                        }.onFailure {
+                            onError(it.message ?: "Camera error")
+                        }
+                    }
+
+                    override fun onClosed(camera: CameraDevice) {
+                        myCloseLatch.countDown()
+                    }
+
+                    override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
-                        return
+                        myCloseLatch.countDown()
                     }
-                    cameraDevice = camera
-                    runCatching {
-                        val previewSurface = Surface(surfaceTexture)
-                        val readerSurface = imageReader!!.surface
-                        val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                            addTarget(previewSurface)
-                            addTarget(readerSurface)
-                        }
-                        @Suppress("DEPRECATION")
-                        camera.createCaptureSession(
-                            listOf(previewSurface, readerSurface),
-                            object : CameraCaptureSession.StateCallback() {
-                                override fun onConfigured(session: CameraCaptureSession) {
-                                    if (closed) {
-                                        session.close()
-                                        return
-                                    }
-                                    captureSession = session
-                                    runCatching {
-                                        session.setRepeatingRequest(req.build(), null, bgHandler)
-                                    }
-                                }
 
-                                override fun onConfigureFailed(session: CameraCaptureSession) {
-                                    onError("Camera session config failed")
-                                }
-                            },
-                            bgHandler,
-                        )
-                    }.onFailure {
-                        onError(it.message ?: "Camera error")
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        camera.close()
+                        myCloseLatch.countDown()
+                        onError("Camera error $error")
                     }
-                }
-
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                }
-
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    onError("Camera error $error")
-                }
-            }, bgHandler)
-        }.onFailure {
-            onError(it.message ?: "Camera unavailable")
+                }, handler)
+            }.onFailure {
+                onError(it.message ?: "Camera unavailable")
+            }
         }
     }
 
@@ -296,11 +323,18 @@ private class Camera2SessionHolder(
     }.getOrNull()
 
     fun close() {
+        if (closed) return
         closed = true
+        pendingCloseLatch = myCloseLatch
+        val cam = cameraDevice
+        cameraDevice = null
         runCatching { captureSession?.close() }
         captureSession = null
-        runCatching { cameraDevice?.close() }
-        cameraDevice = null
+        if (cam != null) {
+            runCatching { cam.close() }.onFailure { myCloseLatch.countDown() }
+        } else {
+            myCloseLatch.countDown()
+        }
         runCatching { imageReader?.close() }
         imageReader = null
         runCatching { bgThread?.quitSafely() }

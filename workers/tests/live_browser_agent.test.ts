@@ -8,7 +8,7 @@ test("vision browser helpers map normalized coordinates and direct URLs without 
   assert.equal(normalizeGridToViewport(500, 1280), 640);
   assert.equal(normalizeGridToViewport(1000, 760), 758);
   assert.equal(extractDirectUrlFromPrompt("open https://github.com/ajaypratap9/Friday", ""), "https://github.com/ajaypratap9/Friday");
-  assert.equal(extractDirectUrlFromPrompt("search top open source AI frameworks", ""), "https://www.google.com");
+  assert.equal(extractDirectUrlFromPrompt("search top open source AI frameworks", ""), "https://duckduckgo.com");
 });
 
 test("vision_desktop_agent.py parses cleanly in Python", () => {

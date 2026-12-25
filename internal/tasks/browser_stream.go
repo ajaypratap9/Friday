@@ -124,6 +124,16 @@ func (s *Service) GetLatestTakeoverFrame(ctx context.Context, requesterOwner str
 func (s *Service) EnqueueTakeoverInput(ctx context.Context, owner, taskID, kind string, xNorm, yNorm float64, textVal, urlVal string) (int64, error) {
 	switch kind {
 	case "tap", "type", "scroll", "navigate", "back", "key":
+	case "scroll_up":
+		kind = "scroll"
+		if yNorm > 0 {
+			yNorm = -yNorm
+		} else if yNorm == 0 {
+			yNorm = -0.6
+		}
+	case "refresh":
+		kind = "key"
+		textVal = "F5"
 	default:
 		return 0, ErrInvalidRequest
 	}

@@ -428,6 +428,7 @@ interface CoordinatorTransport {
         requestId: String,
         prompt: String,
         attachments: List<InlineAttachmentPayload> = emptyList(),
+        privateSession: Boolean = false,
     ): Result<ChatDispatchResult> = Result.failure(UnsupportedOperationException("Chat dispatch disabled"))
 
     suspend fun fetchTakeoverFrame(taskId: String): Result<RemoteTakeoverFrame> =

@@ -15,11 +15,12 @@ export interface AgentLaunchArgs {
 
 export interface VisionBrowserStep {
   thought?: string;
-  action: "goto" | "click" | "type" | "key" | "scroll" | "back" | "wait" | "done" | "error";
+  action: "goto" | "move" | "click" | "type" | "key" | "scroll" | "back" | "refresh" | "wait" | "done" | "error";
   url?: string;
   x?: number;
   y?: number;
   text?: string;
+  clear_first?: boolean;
   press_enter?: boolean;
   key?: string;
   delta?: number;
@@ -39,7 +40,7 @@ export function extractDirectUrlFromPrompt(prompt: string, explicitUrl: string):
   }
   const m = /https?:\/\/[^\s<>"']+/i.exec(prompt);
   if (m?.[0]) return m[0];
-  return "https://www.google.com";
+  return "https://duckduckgo.com";
 }
 
 async function coordFetch(
@@ -69,9 +70,99 @@ async function updateStatus(args: AgentLaunchArgs, state: string, receipt: strin
   });
 }
 
+/**
+ * Installs a visible animated FRIDAY cursor SVG + click ripple ring into every page/frame
+ * so humans watching Chat/Fullscreen Browser literally see every move, hover, click, and scroll.
+ */
+async function ensureVisualCursor(page: Page): Promise<void> {
+  try {
+    await page.evaluate(() => {
+      if (document.getElementById("friday-ai-cursor-root")) return;
+      const root = document.createElement("div");
+      root.id = "friday-ai-cursor-root";
+      root.style.cssText =
+        "position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483647;";
+      root.innerHTML = `
+        <div id="friday-ai-pointer" style="
+          position:fixed;left:0;top:0;pointer-events:none;
+          transform:translate3d(640px,380px,0);
+          transition:transform 260ms cubic-bezier(0.22,1,0.36,1);
+          filter:drop-shadow(0 3px 6px rgba(0,0,0,0.45));
+        ">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <path d="M4 3L11.8 24.5L15.1 15.8L24.2 12.6L4 3Z"
+                  fill="#D32F2F" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"/>
+          </svg>
+          <span id="friday-ai-badge" style="
+            position:absolute;left:22px;top:18px;
+            background:rgba(211,47,47,0.94);color:#FFFFFF;
+            font:700 10px/1.2 -apple-system,BlinkMacSystemFont,sans-serif;
+            padding:2px 6px;border-radius:999px;white-space:nowrap;
+            box-shadow:0 2px 6px rgba(0,0,0,0.3);letter-spacing:0.4px;
+          ">FRIDAY</span>
+        </div>
+        <div id="friday-ai-ripple" style="
+          position:fixed;left:0;top:0;width:30px;height:30px;margin:-15px 0 0 -15px;
+          border:3px solid #D32F2F;border-radius:999px;pointer-events:none;
+          opacity:0;transform:translate3d(640px,380px,0) scale(0.4);
+          transition:transform 320ms ease-out,opacity 320ms ease-out;
+        "></div>
+      `;
+      (document.body || document.documentElement).appendChild(root);
+    });
+  } catch {
+    // Page navigating
+  }
+}
+
+async function moveVisualCursor(page: Page, x: number, y: number, badgeText = "FRIDAY"): Promise<void> {
+  await ensureVisualCursor(page);
+  await page.mouse.move(x, y, { steps: 14 });
+  try {
+    await page.evaluate(
+      ({ px, py, badge }) => {
+        const ptr = document.getElementById("friday-ai-pointer");
+        const b = document.getElementById("friday-ai-badge");
+        if (b) b.textContent = badge;
+        if (ptr) ptr.style.transform = `translate3d(${px}px,${py}px,0)`;
+      },
+      { px: x, py: y, badge: badgeText }
+    );
+    await page.waitForTimeout(240);
+  } catch {
+    // Ignore transient frame detached errors
+  }
+}
+
+async function clickVisualCursor(page: Page, x: number, y: number): Promise<void> {
+  await moveVisualCursor(page, x, y, "CLICK");
+  try {
+    await page.evaluate(
+      ({ px, py }) => {
+        const rip = document.getElementById("friday-ai-ripple");
+        if (rip) {
+          rip.style.transition = "none";
+          rip.style.opacity = "0.95";
+          rip.style.transform = `translate3d(${px}px,${py}px,0) scale(0.45)`;
+          void rip.offsetWidth;
+          rip.style.transition = "transform 340ms ease-out,opacity 340ms ease-out";
+          rip.style.transform = `translate3d(${px}px,${py}px,0) scale(1.65)`;
+          rip.style.opacity = "0";
+        }
+      },
+      { px: x, py: y }
+    );
+  } catch {
+    // Ignore
+  }
+  await page.mouse.click(x, y);
+  await page.waitForTimeout(200);
+}
+
 async function pushFrame(args: AgentLaunchArgs, page: Page, statusText: string): Promise<string> {
   try {
-    const shot = await page.screenshot({ type: "jpeg", quality: 60, fullPage: false });
+    await ensureVisualCursor(page);
+    const shot = await page.screenshot({ type: "jpeg", quality: 68, fullPage: false });
     const b64 = shot.toString("base64");
     await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover/frame`, {
       current_url: page.url(),
@@ -111,36 +202,45 @@ async function applyRemoteInputs(args: AgentLaunchArgs, page: Page): Promise<"au
           case "tap": {
             const x = Math.max(2, Math.min(vp.width - 2, Math.round(ev.x_norm * vp.width)));
             const y = Math.max(2, Math.min(vp.height - 2, Math.round(ev.y_norm * vp.height)));
-            await page.mouse.move(x, y, { steps: 10 });
-            await page.mouse.click(x, y);
+            await clickVisualCursor(page, x, y);
             break;
           }
           case "type":
             if (ev.text_value) {
               const sendEnter = ev.text_value.endsWith("\n");
               const clean = ev.text_value.replace(/\n+$/, "");
-              if (clean) await page.keyboard.type(clean, { delay: 25 });
+              if (clean) await page.keyboard.type(clean, { delay: 22 });
               if (sendEnter) await page.keyboard.press("Enter");
             }
             break;
           case "scroll":
-            await page.mouse.wheel(0, Math.round((ev.y_norm || 0.4) * 600));
+            await page.mouse.wheel(0, Math.round((ev.y_norm || 0.45) * 620));
+            break;
+          case "scroll_up":
+            await page.mouse.wheel(0, -Math.round(Math.abs(ev.y_norm || 0.45) * 620));
             break;
           case "navigate":
             if (ev.url_value) {
               const target = assertAllowedDestination(ev.url_value);
-              await page.goto(target.toString(), { waitUntil: "domcontentloaded" });
+              await page.goto(target.toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
             }
             break;
           case "back":
             await page.goBack();
             break;
+          case "refresh":
+            await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 });
+            break;
           case "key":
-            if (ev.text_value) await page.keyboard.press(ev.text_value);
+            if (ev.text_value === "F5" || ev.text_value === "Refresh") {
+              await page.reload({ waitUntil: "domcontentloaded", timeout: 25_000 });
+            } else if (ev.text_value) {
+              await page.keyboard.press(ev.text_value);
+            }
             break;
         }
       } catch {
-        // Ignore transient input errors during page load
+        // Ignore transient input errors during page navigation
       }
     }
   }
@@ -157,19 +257,23 @@ async function askGeminiBrowserVision(
   step: number
 ): Promise<VisionBrowserStep> {
   const sysPrompt =
-    "You are FRIDAY Browser Vision Agent inside an isolated browser viewport (1280x760), working like Muse AI.\n" +
-    "Inspect the live screenshot carefully and return ONLY ONE raw JSON action.\n" +
+    "You are FRIDAY Browser Vision Agent inside a Chromium browser viewport (1280x760), operating with a visible animated cursor just like Muse AI.\n" +
+    "Inspect the live screenshot carefully and return ONLY ONE raw JSON object (no markdown fences).\n" +
     "Coordinates x and y use normalized 0..1000 scale across the viewport.\n" +
     "Actions:\n" +
-    '- {"thought":"...","action":"goto","url":"https://...","status":"Navigating..."}\n' +
-    '- {"thought":"...","action":"click","x":500,"y":300,"status":"Clicking..."}\n' +
-    '- {"thought":"...","action":"type","x":500,"y":300,"text":"...","press_enter":true,"status":"Typing..."}\n' +
-    '- {"thought":"...","action":"key","key":"Enter|Escape|Tab|Backspace|ArrowDown","status":"..."}\n' +
-    '- {"thought":"...","action":"scroll","delta":500,"status":"Scrolling..."}\n' +
-    '- {"thought":"...","action":"back","status":"Going back..."}\n' +
+    '- {"thought":"...","action":"move","x":500,"y":300,"status":"Hovering menu..."} (glide cursor visibly to hover/reveal)\n' +
+    '- {"thought":"...","action":"click","x":500,"y":300,"status":"Clicking result..."} (glide cursor and click any button, link, input, tab, consent banner)\n' +
+    '- {"thought":"...","action":"type","x":500,"y":300,"text":"...","clear_first":true,"press_enter":true,"status":"Typing query..."} (clicks box if x,y given, clears if needed, types text cleanly)\n' +
+    '- {"thought":"...","action":"scroll","delta":520,"status":"Scrolling down..."} (positive scrolls down, negative scrolls up)\n' +
+    '- {"thought":"...","action":"key","key":"Enter|Escape|Tab|Backspace|ArrowDown|ArrowUp","status":"..."}\n' +
+    '- {"thought":"...","action":"goto","url":"https://...","status":"Opening site..."} (ONLY use goto to jump to a domain when not already on a page with search/links)\n' +
+    '- {"thought":"...","action":"back","status":"Going back..."} | {"action":"refresh","status":"Reloading..."}\n' +
     '- {"thought":"...","action":"wait","seconds":2,"status":"Waiting..."}\n' +
     '- {"thought":"...","action":"done","summary":"Exact answer or verified state seen on screen","status":"Completed"}\n' +
-    "Never hardcode or guess links. Use what you visually see on screen or navigate cleanly to any legitimate site needed for the goal.";
+    "Rules like Muse AI:\n" +
+    "- Control pages via cursor clicks, typing into search bars, clicking real search results, and scrolling — DO NOT shortcut a human task by pasting raw search-query URLs when you can visually click & type on the page!\n" +
+    "- Dismiss cookie popups or consent banners visually when blocking the page.\n" +
+    "- Wait until the requested result is visibly loaded on screen before returning done.";
 
   const payload = {
     systemInstruction: { parts: [{ text: sysPrompt }] },
@@ -241,15 +345,30 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
       }
     });
 
+    const interactiveOnly = args.prompt.trim() === "__interactive__";
+    if (interactiveOnly) {
+      await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover/pause`, {
+        origin_url: startUrl,
+      });
+    }
+
     const page = context.pages()[0] ?? (await context.newPage());
     page.setDefaultTimeout(15_000);
+    await context.addInitScript(() => {
+      if (typeof window !== "undefined") {
+        window.addEventListener("DOMContentLoaded", () => {
+          // Cursor overlay gets hydrated on pushFrame/moveVisualCursor
+        });
+      }
+    });
     await page.goto(assertAllowedDestination(startUrl).toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(900);
+    await ensureVisualCursor(page);
 
     const vp = page.viewportSize() ?? { width: 1280, height: 760 };
     const history: string[] = [];
 
-    for (let step = 1; step <= 18 && !stopped; step++) {
+    for (let step = 1; step <= 22 && !stopped; step++) {
       // Honor takeover pause / stop / remote inputs
       while (!stopped) {
         const mode = await applyRemoteInputs(args, page);
@@ -257,8 +376,16 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
           await updateStatus(args, "cancelled", "Stopped by owner");
           return;
         }
-        const b64 = await pushFrame(args, page, mode === "paused" ? "Takeover active (your control)" : `Step ${step}: Observing page...`);
+        const b64 = await pushFrame(
+          args,
+          page,
+          mode === "paused" ? "Your Control (Tap, Zoom, Type, Scroll)" : `Step ${step}: Inspecting viewport...`
+        );
         if (mode !== "paused") {
+          if (interactiveOnly) {
+            await page.waitForTimeout(350);
+            continue;
+          }
           if (!apiKey) {
             await page.waitForTimeout(4000);
             await updateStatus(args, "succeeded", `Loaded ${page.url()}`);
@@ -281,52 +408,71 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
             if (action.action === "goto" && action.url) {
               const dst = assertAllowedDestination(action.url);
               await page.goto(dst.toString(), { waitUntil: "domcontentloaded", timeout: 20_000 });
+              await ensureVisualCursor(page);
               history.push(`Step ${step}: navigated to ${dst.toString()}`);
-              await page.waitForTimeout(1500);
+              await page.waitForTimeout(1300);
+            } else if (action.action === "move" && action.x !== undefined && action.y !== undefined) {
+              const px = normalizeGridToViewport(action.x, vp.width);
+              const py = normalizeGridToViewport(action.y, vp.height);
+              await moveVisualCursor(page, px, py, "HOVER");
+              await pushFrame(args, page, desc);
+              history.push(`Step ${step}: hovered (${action.x},${action.y}) - ${desc}`);
+              await page.waitForTimeout(650);
             } else if (action.action === "click" && action.x !== undefined && action.y !== undefined) {
               const px = normalizeGridToViewport(action.x, vp.width);
               const py = normalizeGridToViewport(action.y, vp.height);
-              await page.mouse.move(px, py, { steps: 14 });
-              await page.mouse.click(px, py);
+              await clickVisualCursor(page, px, py);
+              await pushFrame(args, page, desc);
               history.push(`Step ${step}: clicked (${action.x},${action.y}) - ${desc}`);
-              await page.waitForTimeout(1400);
+              await page.waitForTimeout(1200);
             } else if (action.action === "type") {
               if (action.x !== undefined && action.y !== undefined) {
                 const px = normalizeGridToViewport(action.x, vp.width);
                 const py = normalizeGridToViewport(action.y, vp.height);
-                await page.mouse.move(px, py, { steps: 12 });
-                await page.mouse.click(px, py);
+                await clickVisualCursor(page, px, py);
+              }
+              if (action.clear_first) {
+                await page.keyboard.press("Control+a");
+                await page.keyboard.press("Backspace");
               }
               if (action.text) {
-                await page.keyboard.type(action.text, { delay: 35 });
+                await page.keyboard.type(action.text, { delay: 32 });
               }
               if (action.press_enter) {
                 await page.keyboard.press("Enter");
               }
+              await pushFrame(args, page, desc);
               history.push(`Step ${step}: typed "${action.text ?? ""}"`);
-              await page.waitForTimeout(1800);
+              await page.waitForTimeout(1500);
             } else if (action.action === "key" && action.key) {
               await page.keyboard.press(action.key);
               history.push(`Step ${step}: pressed ${action.key}`);
-              await page.waitForTimeout(1000);
-            } else if (action.action === "scroll") {
-              await page.mouse.wheel(0, action.delta ?? 480);
-              history.push(`Step ${step}: scrolled`);
               await page.waitForTimeout(900);
+            } else if (action.action === "scroll") {
+              const scrollDelta = action.delta ?? 500;
+              await moveVisualCursor(page, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5), scrollDelta > 0 ? "SCROLL ↓" : "SCROLL ↑");
+              await page.mouse.wheel(0, scrollDelta);
+              await pushFrame(args, page, desc);
+              history.push(`Step ${step}: scrolled ${scrollDelta}`);
+              await page.waitForTimeout(800);
             } else if (action.action === "back") {
               await page.goBack();
               history.push(`Step ${step}: back`);
-              await page.waitForTimeout(1200);
+              await page.waitForTimeout(1100);
+            } else if (action.action === "refresh") {
+              await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
+              history.push(`Step ${step}: refreshed`);
+              await page.waitForTimeout(1100);
             } else {
               await page.waitForTimeout(Math.min(5000, Math.max(800, (action.seconds ?? 1.5) * 1000)));
             }
           } catch (err) {
             history.push(`Step ${step} retry: ${err instanceof Error ? err.message : String(err)}`);
-            await page.waitForTimeout(1200);
+            await page.waitForTimeout(1000);
           }
           break;
         }
-        await page.waitForTimeout(650);
+        await page.waitForTimeout(240);
       }
     }
 

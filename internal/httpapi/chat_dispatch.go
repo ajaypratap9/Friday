@@ -30,13 +30,14 @@ type TaskLaunchRequest struct {
 var urlExtractor = regexp.MustCompile(`https?://[^\s<>"']+`)
 
 type chatDispatchInput struct {
-	ThreadID    string                    `json:"thread_id"`
-	ThreadTitle string                    `json:"thread_title"`
-	ClientID    string                    `json:"client_id"`
-	RequestID   string                    `json:"request_id"`
-	Prompt      string                    `json:"prompt"`
-	Purpose     string                    `json:"purpose"`
-	Attachments []policy.InlineAttachment `json:"attachments,omitempty"`
+	ThreadID       string                    `json:"thread_id"`
+	ThreadTitle    string                    `json:"thread_title"`
+	ClientID       string                    `json:"client_id"`
+	RequestID      string                    `json:"request_id"`
+	Prompt         string                    `json:"prompt"`
+	Purpose        string                    `json:"purpose"`
+	PrivateSession bool                      `json:"private_session"`
+	Attachments    []policy.InlineAttachment `json:"attachments,omitempty"`
 }
 
 type intentDecision struct {
@@ -76,7 +77,7 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 	}
 
 	var userMsg *chat.MessageRecord
-	if strings.TrimSpace(in.ClientID) != "" {
+	if !in.PrivateSession && strings.TrimSpace(in.ClientID) != "" {
 		msg, err := s.chatSvc.PostMessage(r.Context(), chat.PostMessageInput{
 			Owner:        owner,
 			SenderDevice: device,
@@ -95,7 +96,7 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 	// Role-based access check for explicitly restricted Admin host/private requests
 	if !scopes.CanDesktopControl && isRestrictedPrivateOrHostPrompt(prompt) {
 		reply := "This action requires desktop/admin permissions (`can_desktop_control` / `can_devices`). You can chat, call FRIDAY, attach files, or ask me to run isolated browser tasks."
-		aiMsg := s.persistAIReply(r, owner, threadID, reqID, "policy", reply)
+		aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "policy", reply)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"request_id":     reqID,
 			"action_type":    "restricted",
@@ -112,8 +113,8 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 
 	decided := s.decideIntent(r.Context(), reqID, owner, prompt, in.Purpose, len(in.Attachments) > 0, isAdmin)
 
-	// Optional explicit memory persistence
-	if decided.Route == "memory_save" && scopes.CanMemory && strings.TrimSpace(decided.MemoryFact) != "" {
+	// Optional explicit memory persistence (never persisted during Private Session)
+	if !in.PrivateSession && decided.Route == "memory_save" && scopes.CanMemory && strings.TrimSpace(decided.MemoryFact) != "" {
 		_, _ = s.memory.Write(r.Context(), memory.WriteInput{
 			Owner:       owner,
 			RecordType:  "fact",
@@ -150,7 +151,7 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 			// If user doesn't have host desktop permission but asks for browser/web or lacks browser permission
 			if !scopes.CanBrowserTask {
 				reply := "Desktop or browser automation is disabled for your user scope."
-				aiMsg := s.persistAIReply(r, owner, threadID, reqID, "policy", reply)
+				aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "policy", reply)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"request_id": reqID, "action_type": "restricted", "reply_text": reply,
 					"model": "policy-guard", "role": role, "browser_active": false, "user_message": userMsg, "ai_message": aiMsg,
@@ -215,7 +216,7 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		if useDesktop {
 			statusLine = "## Live Desktop Vision Agent (`" + created.TaskID + "`)\nObserving your Linux screen visually and controlling the cursor & keyboard to complete your task."
 		}
-		aiMsg := s.persistAIReply(r, owner, threadID, reqID, op, statusLine)
+		aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, op, statusLine)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"request_id":     reqID,
 			"action_type":    actionType,
@@ -263,7 +264,7 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		Prompt:        prompt,
 		Attachments:   in.Attachments,
 	}
-	if scopes.CanMemory {
+	if scopes.CanMemory && !in.PrivateSession {
 		if memRes, err := s.memory.Search(r.Context(), memory.QueryInput{Owner: owner, Query: prompt}); err == nil && len(memRes.Hits) > 0 {
 			max := len(memRes.Hits)
 			if max > 4 {
@@ -285,7 +286,7 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 	if tag == "" {
 		tag = string(res.Role)
 	}
-	aiMsg := s.persistAIReply(r, owner, threadID, reqID, tag, res.VisibleText)
+	aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, tag, res.VisibleText)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"request_id":     reqID,
 		"action_type":    "chat",
@@ -301,8 +302,8 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 	})
 }
 
-func (s *Server) persistAIReply(r *http.Request, owner, threadID, reqID, modelTag, text string) *chat.MessageRecord {
-	if strings.TrimSpace(text) == "" {
+func (s *Server) persistAIReply(r *http.Request, privateSession bool, owner, threadID, reqID, modelTag, text string) *chat.MessageRecord {
+	if privateSession || strings.TrimSpace(text) == "" {
 		return nil
 	}
 	msg, err := s.chatSvc.PostMessage(r.Context(), chat.PostMessageInput{
@@ -319,6 +320,9 @@ func (s *Server) persistAIReply(r *http.Request, owner, threadID, reqID, modelTa
 }
 
 func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explicitPurpose string, hasAttachment, isAdmin bool) intentDecision {
+	if strings.TrimSpace(prompt) == "__interactive__" {
+		return intentDecision{Route: "browser", Goal: "__interactive__", TargetURL: "https://duckduckgo.com"}
+	}
 	if hasAttachment || strings.EqualFold(explicitPurpose, "chat_only") {
 		return intentDecision{Route: "chat", Goal: prompt}
 	}
