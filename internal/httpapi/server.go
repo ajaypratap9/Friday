@@ -111,6 +111,7 @@ type AdminLoginConfig struct {
 type Server struct {
 	store        *store.Store
 	tasks        *tasks.Service
+	graphs       *tasks.GraphService
 	reminders    *tasks.ReminderService
 	memory       *memory.Service
 	artifacts    *artifacts.Service
@@ -164,6 +165,7 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 	s := &Server{
 		store:     st,
 		tasks:     tasks.NewService(st),
+		graphs:    tasks.NewGraphService(st),
 		reminders: tasks.NewReminderService(st),
 		memory:    memory.NewService(st),
 		artifacts: artifacts.NewService(st, blobDir),
@@ -303,6 +305,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/digests", s.requireAdmin(s.handleListDigests))
 	s.mux.HandleFunc("POST /v1/digests/mute", s.requireAdmin(s.handleMuteDigests))
 	s.mux.HandleFunc("POST /v1/digests/snooze", s.requireAdmin(s.handleSnoozeDigests))
+
+	s.mux.HandleFunc("POST /v1/orchestration/graphs", s.requireAdmin(s.handlePlanWorkGraph))
+	s.mux.HandleFunc("GET /v1/orchestration/graphs/{id}", s.requireAdmin(s.handleGetWorkGraph))
+	s.mux.HandleFunc("POST /v1/orchestration/graphs/{id}/steps", s.requireAdmin(s.handleQueueGraphStep))
+	s.mux.HandleFunc("POST /v1/orchestration/graphs/{id}/dispatch", s.requireAdmin(s.handleDispatchGraphNode))
+	s.mux.HandleFunc("POST /v1/orchestration/graphs/{id}/cancel", s.requireAdmin(s.handleCancelWorkGraph))
+	s.mux.HandleFunc("POST /v1/orchestration/handoff", s.requireAdmin(s.handleIssueHandoff))
+	s.mux.HandleFunc("POST /v1/orchestration/handoff/{id}/resume", s.requireAdmin(s.handleResumeHandoff))
+	s.mux.HandleFunc("POST /v1/incidents/workflow", s.requireAdmin(s.handleStartIncidentWorkflow))
+	s.mux.HandleFunc("POST /v1/incidents/{id}/review", s.requireAdmin(s.handleReviewIncidentWorkflow))
 }
 
 func (s *Server) authenticateWithRole(r *http.Request) (owner, device, role string, ok bool) {

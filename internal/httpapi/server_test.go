@@ -886,3 +886,74 @@ func TestHTTPPhase14RecipesDigestsAndTeammateForbidden(t *testing.T) {
 		t.Fatalf("expected duplicate_suppressed=true on duplicate morning trigger, got %d (%s)", d2.Code, d2.Body.String())
 	}
 }
+
+func TestHTTPPhase15OrchestrationIncidentsHandoffAndTeammateForbidden(t *testing.T) {
+	srv, _, st := setupHTTPTest(t)
+	if err := st.EnsureOwner(context.Background(), "team:charlie", "Charlie Team"); err != nil {
+		t.Fatalf("ensure teammate: %v", err)
+	}
+	srv.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
+		Owner:       "team:charlie",
+		Username:    "charlie",
+		DisplayName: "Charlie Team",
+		Role:        "teammate",
+		AccessToken: "team-charlie-tok",
+	})
+
+	// Teammate is strictly blocked (403) on specialist orchestration & handoff endpoints.
+	for _, route := range []string{"/v1/orchestration/graphs", "/v1/orchestration/handoff", "/v1/incidents/workflow"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, authedWithToken("POST", route, []byte(`{}`), "team-charlie-tok"))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for teammate POST %s, got %d", route, rec.Code)
+		}
+	}
+
+	// Plan graph -> out-of-grant tool rejected (403, P15-01).
+	planRes := httptest.NewRecorder()
+	srv.ServeHTTP(planRes, authedReq("POST", "/v1/orchestration/graphs", []byte(`{
+		"goal":"Inspect slow checkout",
+		"nodes":[{"node_id":"N1","depth":1,"role":"research","allowed_tools":["web.search_cited"],"output_type":"cited_findings"}]
+	}`)))
+	if planRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 graph plan, got %d (%s)", planRes.Code, planRes.Body.String())
+	}
+	var planned struct {
+		GraphID string `json:"graph_id"`
+	}
+	_ = json.Unmarshal(planRes.Body.Bytes(), &planned)
+
+	oobDispatch := httptest.NewRecorder()
+	srv.ServeHTTP(oobDispatch, authedReq("POST", "/v1/orchestration/graphs/"+planned.GraphID+"/dispatch", []byte(`{
+		"node_id":"N1",
+		"tool_check":{"requested_tool":"workspace.patch_isolated"},
+		"estimated_cost_cents":10
+	}`)))
+	if oobDispatch.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 ROLE_GRANT_DENIED for out-of-grant tool, got %d (%s)", oobDispatch.Code, oobDispatch.Body.String())
+	}
+
+	// Phone->laptop handoff detects changed local revision without blind overwrite (409, P15-04).
+	hRes := httptest.NewRecorder()
+	srv.ServeHTTP(hRes, authedReq("POST", "/v1/orchestration/handoff", []byte(`{
+		"graph_id":"`+planned.GraphID+`",
+		"task_id":"TSK-HND-1",
+		"to_device":"linux-laptop",
+		"base_revision":"rev-100",
+		"verified_node_id":"N1",
+		"proposal_summary":"Ready to apply patch"
+	}`)))
+	if hRes.Code != http.StatusCreated {
+		t.Fatalf("expected 201 handoff receipt, got %d (%s)", hRes.Code, hRes.Body.String())
+	}
+	var receipt struct {
+		ReceiptID string `json:"receipt_id"`
+	}
+	_ = json.Unmarshal(hRes.Body.Bytes(), &receipt)
+
+	driftRes := httptest.NewRecorder()
+	srv.ServeHTTP(driftRes, authedReq("POST", "/v1/orchestration/handoff/"+receipt.ReceiptID+"/resume", []byte(`{"local_revision":"rev-105","owner_reviewed_diff":false}`)))
+	if driftRes.Code != http.StatusConflict || !strings.Contains(driftRes.Body.String(), `"comparison_required":true`) {
+		t.Fatalf("expected 409 comparison_required=true on revision drift, got %d (%s)", driftRes.Code, driftRes.Body.String())
+	}
+}
