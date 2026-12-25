@@ -28,23 +28,35 @@ jobs:
         working-directory: clients/android
         run: ./gradlew :app:testAdminDebugUnitTest :app:testTeammateDebugUnitTest --no-daemon
 
+      - name: Restore consistent Android signing keystore
+        env:
+          FRIDAY_DEBUG_KEYSTORE_B64: ${{ secrets.FRIDAY_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "${FRIDAY_DEBUG_KEYSTORE_B64:-}" ]; then
+            mkdir -p ~/.android
+            printf '%s' "$FRIDAY_DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          fi
+
       - name: Build Admin & Teammate APKs with auto versionCode
         working-directory: clients/android
         run: |
           VER_CODE=$(( ${{ github.run_number }} + 10 ))
           ./gradlew \
             -PFRIDAY_VERSION_CODE="$VER_CODE" \
-            -PFRIDAY_VERSION_NAME="0.8.${{ github.run_number }}" \
+            -PFRIDAY_VERSION_NAME="0.9.${{ github.run_number }}" \
             :app:assembleAdminDebug :app:assembleTeammateDebug --no-daemon
 
       - name: Publish APKs to FRIDAY VPS OTA Server
-        if: ${{ secrets.FRIDAY_UPDATE_SECRET != '' }}
         env:
           FRIDAY_UPDATE_SECRET: ${{ secrets.FRIDAY_UPDATE_SECRET }}
           VPS_URL: https://43.204.217.190:18443
         run: |
+          if [ -z "${FRIDAY_UPDATE_SECRET:-}" ]; then
+            echo "FRIDAY_UPDATE_SECRET is not set in GitHub Actions secrets; skipping VPS publish."
+            exit 0
+          fi
           VER_CODE=$(( ${{ github.run_number }} + 10 ))
-          VER_NAME="0.8.${{ github.run_number }}"
+          VER_NAME="0.9.${{ github.run_number }}"
           for flavor in admin teammate; do
             APK="clients/android/app/build/outputs/apk/${flavor}/debug/app-${flavor}-debug.apk"
             curl -fsS --cacert clients/android/app/src/main/res/raw/friday_ca.crt \

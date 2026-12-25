@@ -28,7 +28,7 @@ if [[ -n "$TOKEN" ]]; then
   AUTH_ARGS=(-H "X-Friday-Update-Key: $TOKEN")
 else
   LOGIN_JSON="$(curl -fsS --cacert "$CA_CERT" -H 'Content-Type: application/json' \
-    -d "{\"username\":\"${FRIDAY_ADMIN_USER:-ajay}\",\"password\":\"${FRIDAY_ADMIN_PASS:-}\"}" \
+    -d "{\"username\":\"${FRIDAY_ADMIN_USER:-ajaypratap}\",\"password\":\"${FRIDAY_ADMIN_PASS:-}\"}" \
     "$COORD_URL/v1/auth/login")"
   BEARER="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<<"$LOGIN_JSON")"
   AUTH_ARGS=(-H "Authorization: Bearer $BEARER")
