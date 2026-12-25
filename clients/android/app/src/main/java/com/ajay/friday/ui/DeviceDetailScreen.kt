@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -70,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import com.ajay.friday.data.DeviceEntity
 import com.ajay.friday.sync.RemoteDeviceTelemetryReport
 import com.ajay.friday.sync.RemoteGalleryItem
@@ -258,7 +260,6 @@ fun DeviceDetailScreen(
                 granted = telemetryMap["notifications"]?.granted == true,
                 onSyncNow = {
                     onSendUtilityCommand("refresh_telemetry")
-                    onRefresh()
                 },
                 onOpenNotificationSettings = {
                     runCatching {
@@ -275,7 +276,6 @@ fun DeviceDetailScreen(
                 onQueryChange = { contactQuery = it },
                 onSyncContacts = {
                     onSendUtilityCommand("refresh_telemetry")
-                    onRefresh()
                 },
             )
             3 -> DeviceGalleryTab(
@@ -285,7 +285,6 @@ fun DeviceDetailScreen(
                 isLoading = galleryLoading,
                 onSyncGallery = {
                     onSendUtilityCommand("sync_gallery")
-                    onRefresh()
                 },
                 onLoadMore = onLoadMoreGallery,
                 onSelectPhoto = { zoomedPhoto = it },
@@ -295,7 +294,6 @@ fun DeviceDetailScreen(
                 granted = telemetryMap["location"]?.granted == true,
                 onPingLocation = {
                     onSendUtilityCommand("location_ping")
-                    onRefresh()
                 },
                 onOpenMaps = { lat, lon ->
                     runCatching {
@@ -309,14 +307,25 @@ fun DeviceDetailScreen(
 
     zoomedPhoto?.let { photo ->
         val bmp = remember(photo.thumbBase64) { decodeJpegBase64Bitmap(photo.thumbBase64) }
-        AlertDialog(
-            onDismissRequest = { zoomedPhoto = null },
-            confirmButton = {
-                TextButton(onClick = { zoomedPhoto = null }) { Text("Close", color = MarvelRed) }
-            },
-            title = { Text(photo.filename, color = InkBlack, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Dialog(onDismissRequest = { zoomedPhoto = null }) {
+            Surface(
+                color = PureWhite,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = photo.filename,
+                        color = InkBlack,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     if (bmp != null) {
                         Image(
                             bitmap = bmp,
@@ -324,20 +333,29 @@ fun DeviceDetailScreen(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(260.dp)
+                                .heightIn(min = 200.dp, max = 480.dp)
                                 .clip(RoundedCornerShape(12.dp)),
                         )
                     }
-                    if (photo.takenUtc > 0L) {
-                        Text(
-                            text = DateFormat.getDateTimeInstance().format(Date(photo.takenUtc)),
-                            color = InkMuted,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (photo.takenUtc > 0L) {
+                            Text(
+                                text = DateFormat.getDateTimeInstance().format(Date(photo.takenUtc)),
+                                color = InkMuted,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        } else {
+                            Spacer(Modifier.width(1.dp))
+                        }
+                        TextButton(onClick = { zoomedPhoto = null }) { Text("Close", color = MarvelRed) }
                     }
                 }
-            },
-        )
+            }
+        }
     }
 }
 

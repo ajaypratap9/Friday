@@ -1016,6 +1016,32 @@ class HttpCoordinatorTransport(
             }
         }
 
+    override suspend fun fetchDeviceCommands(deviceId: String): Result<List<RemoteDeviceCommand>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (code, text) = request(
+                    "GET",
+                    "/v1/devices/${URLEncoder.encode(deviceId, "UTF-8")}/commands",
+                    null,
+                )
+                if (code !in 200..299) error("HTTP $code: $text")
+                val arr = JSONObject(text).optJSONArray("commands") ?: JSONArray()
+                val out = mutableListOf<RemoteDeviceCommand>()
+                for (i in 0 until arr.length()) {
+                    out.add(parseDeviceCommand(arr.getJSONObject(i)))
+                }
+                out
+            }
+        }
+
+    override suspend fun wipeAllChats(): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (code, text) = request("DELETE", "/v1/chats/wipe", null)
+                if (code !in 200..299) error("HTTP $code: $text")
+            }
+        }
+
     override suspend fun pollSelfCommands(deviceId: String): Result<List<RemoteDeviceCommand>> =
         withContext(Dispatchers.IO) {
             runCatching {

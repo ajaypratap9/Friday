@@ -61,6 +61,7 @@ func run(args []string) error {
 	bootstrapKind := fs.String("bootstrap-kind", "passkey_ed25519", "passkey kind: passkey_ed25519 or passkey_p256")
 	backupTo := fs.String("backup-to", "", "write consistent online SQLite snapshot to path and exit")
 	restoreVerify := fs.String("restore-verify", "", "restore snapshot into isolated temp path, verify integrity, fence stale leases, and exit")
+	wipeChats := fs.Bool("wipe-chats", false, "wipe all persisted chat messages, threads, call logs, and memory while preserving accounts and devices, then exit")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -91,6 +92,13 @@ func run(args []string) error {
 
 	if err := st.Migrate(ctx); err != nil {
 		return err
+	}
+	if *wipeChats {
+		if err := httpapi.WipeAllChatsDB(ctx, st); err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stdout, `{"wiped":true,"preserved":["owners","credentials","devices","telemetry","user_scopes"]}`)
+		return nil
 	}
 	if *bootstrapOwner != "" {
 		return executeBootstrapOwner(ctx, st, *bootstrapOwner, *bootstrapName, *bootstrapCredID, *bootstrapPubPEM, *bootstrapKind)
@@ -276,6 +284,9 @@ func run(args []string) error {
 				}
 			}()
 		}
+	}
+
+	if *devOwner != "" && token != "" {
 		workerCoordURL := "http://" + strings.TrimSpace(*loopbackListen)
 		if strings.TrimSpace(*loopbackListen) == "" {
 			if *tlsCert != "" {
@@ -286,9 +297,12 @@ func run(args []string) error {
 		}
 		api.StartProactiveLoop(sigCtx)
 		api.SetTaskLauncher(func(req httpapi.TaskLaunchRequest) {
-			if strings.HasPrefix(req.Operation, "desktop.") && os.Getenv("FRIDAY_EXTERNAL_PC_AGENT") == "1" {
+			if strings.HasPrefix(req.Operation, "desktop.") && (!*enableLocalWorker || os.Getenv("FRIDAY_EXTERNAL_PC_AGENT") == "1") {
 				// Standalone PC agent daemon (friday-pc-agent) claims desktop-linux steps via /v1/steps/claim.
 				logger.Info("desktop_task_queued_for_pc_agent", "task_id", req.TaskID, "target", req.Target)
+				return
+			}
+			if req.Operation != "browser.vision_agent" && req.Operation != "browser.search" && !strings.HasPrefix(req.Operation, "desktop.") {
 				return
 			}
 			go func() {
@@ -297,6 +311,7 @@ func run(args []string) error {
 					scriptPath := filepath.Join("workers", "jobs", "vision_desktop_agent.py")
 					if _, statErr := os.Stat(scriptPath); statErr != nil {
 						logger.Warn("vision_desktop_agent_missing", "path", scriptPath)
+						api.UpdateWorkerTaskFail(context.Background(), req.Owner, req.TaskID, "Desktop agent script missing on coordinator host")
 						return
 					}
 					cmd = exec.Command("python3", scriptPath,
@@ -308,6 +323,7 @@ func run(args []string) error {
 					scriptPath := filepath.Join("workers", "jobs", "live_browser_agent.ts")
 					if _, statErr := os.Stat(scriptPath); statErr != nil {
 						logger.Warn("live_browser_agent_missing", "path", scriptPath)
+						api.UpdateWorkerTaskFail(context.Background(), req.Owner, req.TaskID, "Cloud browser worker script missing")
 						return
 					}
 					cmd = exec.Command("node", "--experimental-strip-types", scriptPath,
@@ -325,7 +341,15 @@ func run(args []string) error {
 				cmd.Env = env
 				out, runErr := cmd.CombinedOutput()
 				if runErr != nil {
-					logger.Warn("vision_agent_failed", "task_id", req.TaskID, "op", req.Operation, "err", runErr.Error(), "out", strings.TrimSpace(string(out)))
+					errMsg := strings.TrimSpace(string(out))
+					if errMsg == "" {
+						errMsg = runErr.Error()
+					}
+					if len(errMsg) > 200 {
+						errMsg = errMsg[len(errMsg)-200:]
+					}
+					logger.Warn("vision_agent_failed", "task_id", req.TaskID, "op", req.Operation, "err", runErr.Error(), "out", errMsg)
+					api.UpdateWorkerTaskFail(context.Background(), req.Owner, req.TaskID, errMsg)
 				} else {
 					logger.Info("vision_agent_done", "task_id", req.TaskID, "op", req.Operation)
 				}

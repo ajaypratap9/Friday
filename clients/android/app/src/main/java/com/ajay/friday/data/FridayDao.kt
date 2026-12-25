@@ -32,6 +32,9 @@ interface OutboxDao {
 
     @Query("DELETE FROM outbox_messages WHERE stage IN ('LOCAL_DRAFT', 'QUEUED_LOCAL', 'FINAL_FAILED')")
     suspend fun clearPendingAndFailed()
+
+    @Query("DELETE FROM outbox_messages")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -56,6 +59,9 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE clientId = :clientId AND messageId LIKE 'LOCAL-%'")
     suspend fun deleteLocalPlaceholder(clientId: String)
+
+    @Query("DELETE FROM messages")
+    suspend fun deleteAllMessages()
 }
 
 @Dao
@@ -122,6 +128,9 @@ interface ThreadDao {
 
     @Query("DELETE FROM chat_threads WHERE title = 'Welcome to FRIDAY' AND threadId != 'thread-welcome-once'")
     suspend fun deleteLegacyDuplicateWelcomes()
+
+    @Query("DELETE FROM chat_threads")
+    suspend fun deleteAllThreads()
 }
 
 @Dao
@@ -131,4 +140,7 @@ interface SyncCursorDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun save(cursor: SyncCursorEntity)
+
+    @Query("DELETE FROM sync_cursor")
+    suspend fun clearAll()
 }

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium, type BrowserContext, type Page, type Route } from "playwright-core";
@@ -111,16 +111,42 @@ export function assertAllowedDestination(rawUrl: string, allowLoopbackOrigins: s
 }
 
 export function resolveChromiumExecutable(explicit?: string): string {
-  const candidates = [
+  const candidates: Array<string | undefined> = [
     explicit,
     process.env.FRIDAY_CHROMIUM_PATH,
-    "/home/ajay/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ].filter((c): c is string => Boolean(c && c.trim()));
+  ];
+  try {
+    candidates.push(chromium.executablePath());
+  } catch {
+    // ignore if playwright cannot resolve default path
+  }
+  const cacheRoots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH,
+    "/opt/friday/.playwright-browsers",
+    process.env.HOME ? path.join(process.env.HOME, ".cache", "ms-playwright") : undefined,
+    "/home/ajay/.cache/ms-playwright",
+    "/root/.cache/ms-playwright",
+  ];
+  for (const root of cacheRoots) {
+    if (!root || !existsSync(root)) continue;
+    try {
+      const entries = readdirSync(root);
+      for (const name of entries) {
+        if (name.startsWith("chromium-") || name.startsWith("chromium_headless_shell-")) {
+          candidates.push(
+            path.join(root, name, "chrome-linux64", "chrome"),
+            path.join(root, name, "chrome-linux", "chrome"),
+            path.join(root, name, "chrome-headless-shell-linux64", "chrome-headless-shell")
+          );
+        }
+      }
+    } catch {
+      // ignore unreadable dirs
+    }
+  }
+  candidates.push("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome");
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
+    if (candidate && candidate.trim() && existsSync(candidate)) {
       return candidate;
     }
   }

@@ -9,6 +9,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,14 +23,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Mic
@@ -50,6 +55,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,15 +68,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.ajay.friday.R
 import com.ajay.friday.call.CallAudioSnapshot
 import com.ajay.friday.call.CallLifecycleState
@@ -366,6 +380,202 @@ fun CallScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+        return
+    }
+
+    if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING &&
+        incomingSnapshot.activeInvite != null &&
+        !isActive &&
+        !hasVideoPreview
+    ) {
+        val inv = incomingSnapshot.activeInvite
+        val density = LocalDensity.current
+        var trackWidthPx by remember { mutableIntStateOf(0) }
+        var dragOffsetPx by remember(inv.callId) { mutableFloatStateOf(0f) }
+        var sliderAccepted by remember(inv.callId) { mutableStateOf(false) }
+        val knobSizePx = with(density) { 58.dp.toPx() }
+        val trackPadPx = with(density) { 6.dp.toPx() }
+        val maxOffsetPx = (trackWidthPx.toFloat() - knobSizePx - trackPadPx * 2f).coerceAtLeast(1f)
+        val slideFraction = (dragOffsetPx / maxOffsetPx).coerceIn(0f, 1f)
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xFF141824), Color(0xFF23131A), Color(0xFF10131C)),
+                    )
+                )
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 18.dp),
+            ) {
+                Text(
+                    text = "INCOMING CALL",
+                    color = Color(0xFFFCA5A5),
+                    style = MaterialTheme.typography.labelLarge,
+                    letterSpacing = 2.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "FRIDAY",
+                    color = PureWhite,
+                    style = MaterialTheme.typography.displaySmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = inv.privacySafeTitle,
+                    color = Color(0xFFE5E7EB),
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = "Call ${inv.callId} • Voice claim until video consented",
+                    color = Color(0xFF9CA3AF),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(vertical = 28.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(196.dp)
+                        .alpha(pulseAlpha * 0.25f)
+                        .clip(CircleShape)
+                        .background(MarvelRed),
+                )
+                LoopingVideoAvatar(
+                    rawResId = R.raw.friday_live,
+                    size = 152.dp,
+                    contentDescriptionText = "FRIDAY incoming caller avatar",
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 14.dp),
+            ) {
+                // iPhone-style Slide-to-Answer bar (supports horizontal finger slide AND quick tap/accessibility answer)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(70.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(PureWhite.copy(alpha = 0.14f))
+                        .border(1.dp, PureWhite.copy(alpha = 0.24f), RoundedCornerShape(999.dp))
+                        .onSizeChanged { trackWidthPx = it.width }
+                        .clickable {
+                            if (!sliderAccepted) {
+                                sliderAccepted = true
+                                FridayHaptics.confirm(view)
+                                onAnswerIncomingInvite(inv.callId)
+                            }
+                        }
+                        .semantics { contentDescription = "Answer incoming priority call" },
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = "slide to answer  >>>",
+                        color = PureWhite.copy(alpha = (1f - slideFraction * 1.3f).coerceIn(0.15f, 0.9f)),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 52.dp, end = 16.dp),
+                    )
+                    Surface(
+                        color = EmeraldGreen,
+                        shape = CircleShape,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .padding(start = 6.dp)
+                            .offset { IntOffset(dragOffsetPx.roundToInt(), 0) }
+                            .size(58.dp)
+                            .pointerInput(inv.callId, trackWidthPx) {
+                                detectHorizontalDragGestures(
+                                    onDragEnd = {
+                                        if (!sliderAccepted && dragOffsetPx >= maxOffsetPx * 0.62f) {
+                                            sliderAccepted = true
+                                            dragOffsetPx = maxOffsetPx
+                                            FridayHaptics.confirm(view)
+                                            onAnswerIncomingInvite(inv.callId)
+                                        } else {
+                                            dragOffsetPx = 0f
+                                        }
+                                    },
+                                    onDragCancel = { dragOffsetPx = 0f },
+                                ) { change, dragAmount ->
+                                    change.consume()
+                                    if (!sliderAccepted) {
+                                        dragOffsetPx = (dragOffsetPx + dragAmount).coerceIn(0f, maxOffsetPx)
+                                        if (dragOffsetPx >= maxOffsetPx * 0.85f) {
+                                            sliderAccepted = true
+                                            FridayHaptics.confirm(view)
+                                            onAnswerIncomingInvite(inv.callId)
+                                        }
+                                    }
+                                }
+                            },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Call,
+                                contentDescription = null,
+                                tint = PureWhite,
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+                    }
+                }
+
+                // End / Decline button right below slider
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        color = MarvelRed,
+                        shape = CircleShape,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.size(64.dp),
+                    ) {
+                        IconButton(
+                            onClick = {
+                                FridayHaptics.warning(view)
+                                onDeclineIncomingInvite(inv.callId)
+                            },
+                            modifier = Modifier.semantics { contentDescription = "Decline incoming priority call" },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CallEnd,
+                                contentDescription = "Decline",
+                                tint = PureWhite,
+                                modifier = Modifier.size(28.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "End",
+                        color = Color(0xFFE5E7EB),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
                 }
             }
         }

@@ -1,8 +1,10 @@
 package com.ajay.friday.devices
 
 import android.app.Notification
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationManagerCompat
@@ -52,7 +54,18 @@ class FridayNotificationListener : NotificationListenerService() {
         private var instance: FridayNotificationListener? = null
 
         fun isListenerEnabled(context: Context): Boolean = runCatching {
-            NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+            val compatEnabled = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+            val secureFlat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
+            val settingEnabled = secureFlat.split(':').any { entry ->
+                entry.startsWith("${context.packageName}/") || entry == context.packageName
+            }
+            val enabled = compatEnabled || settingEnabled
+            if (enabled && instance == null) {
+                runCatching {
+                    requestRebind(ComponentName(context.applicationContext, FridayNotificationListener::class.java))
+                }
+            }
+            enabled
         }.getOrDefault(false)
 
         fun snapshotNotifications(context: Context): List<CapturedNotification> {

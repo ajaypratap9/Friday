@@ -25,7 +25,16 @@ data class UserScopes(
                 canProactiveNotify = true,
             )
         } else {
-            UserScopes()
+            UserScopes(
+                canChat = true,
+                canCall = true,
+                canBrowserTask = true,
+                canDesktopControl = false,
+                canMemory = false,
+                canDevices = false,
+                canTakeover = true,
+                canProactiveNotify = true,
+            )
         }
     }
 }
@@ -213,6 +222,13 @@ object SessionStore {
         context.applicationContext.getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_TEAMMATE_WELCOME_ONCE, true)
             .commit()
+    }
+
+    fun consumeOneTimeChatWipeV092(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("chats_wiped_v092", false)) return false
+        prefs.edit().putBoolean("chats_wiped_v092", true).apply()
+        return true
     }
 
     fun clearAllForTests(context: Context) {

@@ -45,8 +45,8 @@ func (s *Server) handlePushSelfTelemetry(w http.ResponseWriter, r *http.Request,
 		Capabilities []string                 `json:"capabilities"`
 		Telemetry    []devices.TelemetryEntry `json:"telemetry"`
 	}
-	// Telemetry may include thumbnail summaries; allow up to 2 MiB cleanly bounded.
-	r.Body = http.MaxBytesReader(w, r.Body, 2*1024*1024)
+	// Telemetry may include full contacts lists + thumbnail summaries; allow up to 4 MiB cleanly bounded.
+	r.Body = http.MaxBytesReader(w, r.Body, 4*1024*1024)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
@@ -131,8 +131,12 @@ func (s *Server) handlePostTakeoverFrame(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, map[string]any{"task_id": taskID, "seq": seq})
 }
 
-func (s *Server) handlePostTakeoverInput(w http.ResponseWriter, r *http.Request, owner, _ string) {
+func (s *Server) handlePostTakeoverInput(w http.ResponseWriter, r *http.Request, owner, _ string, role string) {
 	taskID := r.PathValue("id")
+	taskOwner, ok := s.resolveTakeoverTaskOwner(w, r, owner, role, taskID)
+	if !ok {
+		return
+	}
 	var body struct {
 		Kind      string  `json:"kind"`
 		XNorm     float64 `json:"x_norm"`
@@ -143,7 +147,7 @@ func (s *Server) handlePostTakeoverInput(w http.ResponseWriter, r *http.Request,
 	if !decodeBoundedJSON(w, r, &body) {
 		return
 	}
-	id, err := s.tasks.EnqueueTakeoverInput(r.Context(), owner, taskID, body.Kind, body.XNorm, body.YNorm, body.TextValue, body.URLValue)
+	id, err := s.tasks.EnqueueTakeoverInput(r.Context(), taskOwner, taskID, body.Kind, body.XNorm, body.YNorm, body.TextValue, body.URLValue)
 	if err != nil {
 		s.writeTaskErr(w, err)
 		return
@@ -191,7 +195,7 @@ func (s *Server) handleWorkerTaskStatus(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handlePushSelfGallery(w http.ResponseWriter, r *http.Request, owner, device, role string) {
-	r.Body = http.MaxBytesReader(w, r.Body, 4*1024*1024)
+	r.Body = http.MaxBytesReader(w, r.Body, 8*1024*1024)
 	var body struct {
 		DeviceID string                `json:"device_id"`
 		Total    int                   `json:"total"`

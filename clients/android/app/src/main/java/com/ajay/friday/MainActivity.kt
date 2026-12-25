@@ -91,6 +91,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.ajay.friday.call.CallForegroundCoordinator
 import com.ajay.friday.call.CallLifecycleState
 import com.ajay.friday.call.CallRingtoneController
@@ -400,21 +403,29 @@ fun FridayAdminShell(
         SessionStore.stableDeviceId(context, if (isTeammateMode) "team" else "admin")
     }
 
-    fun pushDeviceTelemetry() {
-        scope.launch {
-            val label = if (isTeammateMode && session.displayName.isNotBlank()) {
-                "${Build.MANUFACTURER} ${Build.MODEL} (${session.displayName})"
-            } else {
-                "${Build.MANUFACTURER} ${Build.MODEL}"
+    suspend fun syncDeviceTelemetryNow(requestFreshLocation: Boolean = false, syncGallery: Boolean = false) {
+        val label = if (isTeammateMode && session.displayName.isNotBlank()) {
+            "${Build.MANUFACTURER} ${Build.MODEL} (${session.displayName})"
+        } else {
+            "${Build.MANUFACTURER} ${Build.MODEL}"
+        }
+        val (caps, entries) = TelemetryCollector.collectPermittedTelemetry(context, requestFreshLocation = requestFreshLocation)
+        activeTransport.pushSelfTelemetry(
+            deviceId = myDeviceId,
+            displayName = label,
+            platform = "android",
+            capabilities = caps,
+            telemetry = entries,
+        )
+        if (syncGallery) {
+            for (off in listOf(0, 30, 60, 90)) {
+                val (totalPhotos, batch) = TelemetryCollector.collectGalleryPage(context, offset = off, limit = 30)
+                if (batch.isNotEmpty() || off == 0) {
+                    activeTransport.pushSelfGallery(myDeviceId, totalPhotos, batch)
+                }
+                if (batch.size < 30) break
             }
-            val (caps, entries) = TelemetryCollector.collectPermittedTelemetry(context)
-            activeTransport.pushSelfTelemetry(
-                deviceId = myDeviceId,
-                displayName = label,
-                platform = "android",
-                capabilities = caps,
-                telemetry = entries,
-            )
+        } else {
             val (totalPhotos, recent30) = TelemetryCollector.collectGalleryPage(context, offset = 0, limit = 30)
             if (recent30.isNotEmpty() || totalPhotos > 0) {
                 activeTransport.pushSelfGallery(myDeviceId, totalPhotos, recent30)
@@ -428,19 +439,18 @@ fun FridayAdminShell(
         }
     }
 
+    fun pushDeviceTelemetry(requestFreshLocation: Boolean = false) {
+        scope.launch {
+            syncDeviceTelemetryNow(requestFreshLocation = requestFreshLocation, syncGallery = false)
+        }
+    }
+
     fun executeRemoteUtilityCommand(devId: String, cmdId: Long, cmdName: String) {
         scope.launch {
             when (cmdName) {
-                "refresh_telemetry", "location_ping" -> pushDeviceTelemetry()
-                "sync_gallery" -> {
-                    for (off in listOf(0, 30, 60, 90)) {
-                        val (totalPhotos, batch) = TelemetryCollector.collectGalleryPage(context, offset = off, limit = 30)
-                        if (batch.isNotEmpty() || off == 0) {
-                            activeTransport.pushSelfGallery(devId, totalPhotos, batch)
-                        }
-                        if (batch.size < 30) break
-                    }
-                }
+                "refresh_telemetry" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
+                "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true, syncGallery = false)
+                "sync_gallery" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = true)
                 "ring_alert" -> {
                     NotificationHelper.postOrdinaryTestNotification(
                         context,
@@ -660,6 +670,7 @@ fun FridayAdminShell(
     }
 
     fun startRealVoiceCall(activeCallId: String = "") {
+        val resolvedCallId = activeCallId.ifBlank { incomingSnapshot.activeInvite?.callId.orEmpty() }
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
             multiPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
@@ -669,7 +680,7 @@ fun FridayAdminShell(
         duplexConnected = false
         if (useLiveServer && !offlineMode && hasMic) {
             callAudioSnapshot = callController.startCall(
-                sessionId = activeCallId.ifBlank { "LIVE-${System.currentTimeMillis()}" },
+                sessionId = resolvedCallId.ifBlank { "LIVE-${System.currentTimeMillis()}" },
                 micPermitted = true,
                 startMuted = false,
             )
@@ -679,7 +690,7 @@ fun FridayAdminShell(
                 baseUrl = session.coordinatorUrl,
                 bearerToken = session.accessToken,
                 sslFactory = liveTransport.sslSocketFactoryOrNull(),
-                callId = activeCallId,
+                callId = resolvedCallId,
                 callbacks = LiveDuplexCallbacks(
                     onReady = { m ->
                         scope.launch {
@@ -761,6 +772,17 @@ fun FridayAdminShell(
     }
 
     LaunchedEffect(isTeammateMode) {
+        if (SessionStore.consumeOneTimeChatWipeV092(context)) {
+            if (db.threadDao().listThreadsOnce().isNotEmpty() || db.messageDao().listActiveOnce().isNotEmpty()) {
+                db.messageDao().deleteAllMessages()
+                db.threadDao().deleteAllThreads()
+                db.outboxDao().clearAll()
+                db.syncCursorDao().clearAll()
+                privateMessages = emptyList()
+                messages = emptyList()
+                activeThreadId = "thread-${UUID.randomUUID().toString().take(8)}"
+            }
+        }
         if (!isTeammateMode) {
             incomingCoordinator.registerTelecomAccount(context)
             incomingSnapshot = incomingCoordinator.snapshot
@@ -830,6 +852,27 @@ fun FridayAdminShell(
         refreshCoordinatorState()
     }
 
+    DisposableEffect(Unit) {
+        val owner = context as? LifecycleOwner
+        val obs = LifecycleEventObserver { _, ev ->
+            if (ev == Lifecycle.Event.ON_RESUME) {
+                scope.launch {
+                    syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
+                    val cur = inspectedDevice
+                    if (activeScreen == FridayScreen.DEVICE_DETAIL && cur != null) {
+                        activeTransport.fetchDeviceTelemetry(cur.deviceId)
+                            .onSuccess { report -> deviceTelemetryReport = report }
+                    }
+                }
+            }
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose {
+            owner?.lifecycle?.removeObserver(obs)
+            CallRingtoneController.stopRinging(context)
+        }
+    }
+
     LaunchedEffect(useLiveServer, session.accessToken, session.coordinatorUrl, offlineMode) {
         if (!useLiveServer || offlineMode) return@LaunchedEffect
         delay(2_000L)
@@ -847,9 +890,6 @@ fun FridayAdminShell(
         } else {
             CallRingtoneController.stopRinging(context)
         }
-    }
-    DisposableEffect(Unit) {
-        onDispose { CallRingtoneController.stopRinging(context) }
     }
 
     fun acceptIncomingCall(cid: String) {
@@ -902,7 +942,7 @@ fun FridayAdminShell(
     LaunchedEffect(useLiveServer, offlineMode, session.accessToken) {
         if (!useLiveServer || offlineMode) return@LaunchedEffect
         while (true) {
-            delay(3_000L)
+            delay(1_500L)
             eventSync.syncOnce()
             if (liveScopes.canProactiveNotify) {
                 activeTransport.fetchPendingCalls().onSuccess { pendingCalls ->
@@ -1129,6 +1169,7 @@ fun FridayAdminShell(
                                 activeBrowserFrame = activeBrowserFrame,
                                 activeBrowserOriginUrl = activeBrowserOriginUrl,
                                 isAdmin = !isTeammateMode,
+                                canTakeover = !isTeammateMode || liveScopes.canTakeover,
                                 offlineMode = offlineMode,
                                 isReplying = isReplying,
                                 statusNotice = if (privateSession && statusNotice.isBlank()) "Private Session active • Nothing saved to memory" else statusNotice,
@@ -1149,7 +1190,7 @@ fun FridayAdminShell(
                                 },
                                 onOpenBrowserFullscreen = { activeScreen = FridayScreen.BROWSER_LIVE },
                                 onQuickTakeoverBrowser = {
-                                    if (!isTeammateMode && activeBrowserTaskId.isNotBlank()) {
+                                    if ((!isTeammateMode || liveScopes.canTakeover) && activeBrowserTaskId.isNotBlank()) {
                                         activeScreen = FridayScreen.BROWSER_LIVE
                                         scope.launch {
                                             activeTransport.pauseTakeover(activeBrowserTaskId, activeBrowserOriginUrl)
@@ -1704,13 +1745,70 @@ fun FridayAdminShell(
                                         },
                                         onSendUtilityCommand = { cmdName ->
                                             scope.launch {
-                                                activeTransport.sendDeviceCommand(dev.deviceId, cmdName)
-                                                    .onSuccess { rec ->
-                                                        deviceCommandFeedback = "Command '${rec.command}' queued (#${rec.id})."
+                                                if (dev.deviceId == myDeviceId) {
+                                                    deviceCommandFeedback = when (cmdName) {
+                                                        "location_ping" -> "Fetching live GPS location..."
+                                                        "sync_gallery" -> "Syncing gallery photos..."
+                                                        "ring_alert" -> "Triggering ring ping..."
+                                                        else -> "Syncing live telemetry..."
                                                     }
-                                                    .onFailure { err ->
-                                                        deviceCommandFeedback = err.message ?: "Failed to queue command"
+                                                    when (cmdName) {
+                                                        "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true, syncGallery = false)
+                                                        "sync_gallery" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = true)
+                                                        "ring_alert" -> NotificationHelper.postOrdinaryTestNotification(context, "FRIDAY Ping", "Self ping confirmed.")
+                                                        else -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
                                                     }
+                                                    activeTransport.fetchDeviceTelemetry(dev.deviceId)
+                                                        .onSuccess { report -> deviceTelemetryReport = report }
+                                                    if (cmdName == "sync_gallery") {
+                                                        activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
+                                                            .onSuccess { page ->
+                                                                deviceGalleryPage = page
+                                                                deviceGalleryItems = page.items
+                                                            }
+                                                    }
+                                                    deviceCommandFeedback = when (cmdName) {
+                                                        "location_ping" -> "Live GPS location updated."
+                                                        "sync_gallery" -> "Crisp gallery photos synced."
+                                                        "ring_alert" -> "Ring test triggered."
+                                                        else -> "Live notifications & contacts synced."
+                                                    }
+                                                } else {
+                                                    activeTransport.sendDeviceCommand(dev.deviceId, cmdName)
+                                                        .onSuccess { rec ->
+                                                            deviceCommandFeedback = "Syncing ${cmdName.replace('_', ' ')} from ${dev.displayName}..."
+                                                            var completed = false
+                                                            for (tick in 0 until 14) {
+                                                                delay(500L)
+                                                                val list = activeTransport.fetchDeviceCommands(dev.deviceId).getOrNull().orEmpty()
+                                                                val matched = list.firstOrNull { it.id == rec.id }
+                                                                if (matched?.status == "succeeded") {
+                                                                    completed = true
+                                                                    break
+                                                                } else if (matched?.status == "failed") {
+                                                                    deviceCommandFeedback = "Command failed on ${dev.displayName}."
+                                                                    return@onSuccess
+                                                                }
+                                                            }
+                                                            if (completed) {
+                                                                activeTransport.fetchDeviceTelemetry(dev.deviceId)
+                                                                    .onSuccess { report -> deviceTelemetryReport = report }
+                                                                if (cmdName == "sync_gallery") {
+                                                                    activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
+                                                                        .onSuccess { page ->
+                                                                            deviceGalleryPage = page
+                                                                            deviceGalleryItems = page.items
+                                                                        }
+                                                                }
+                                                                deviceCommandFeedback = "Live data updated from ${dev.displayName}."
+                                                            } else {
+                                                                deviceCommandFeedback = "Waiting for ${dev.displayName} check-in (#${rec.id})."
+                                                            }
+                                                        }
+                                                        .onFailure { err ->
+                                                            deviceCommandFeedback = err.message ?: "Failed to sync device"
+                                                        }
+                                                }
                                             }
                                         },
                                         onUseInChat = { id ->
@@ -1731,6 +1829,7 @@ fun FridayAdminShell(
                                 frame = activeBrowserFrame,
                                 originUrl = activeBrowserOriginUrl,
                                 isTeammateMode = isTeammateMode,
+                                canTakeover = !isTeammateMode || liveScopes.canTakeover,
                                 notice = browserNotice,
                                 onBackToChat = { activeScreen = FridayScreen.CHAT },
                                 onPauseTakeover = {

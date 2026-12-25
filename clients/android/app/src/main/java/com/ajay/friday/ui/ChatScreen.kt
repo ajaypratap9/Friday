@@ -108,6 +108,7 @@ fun ChatScreen(
     activeBrowserFrame: RemoteTakeoverFrame? = null,
     activeBrowserOriginUrl: String = "",
     isAdmin: Boolean = true,
+    canTakeover: Boolean = isAdmin,
     offlineMode: Boolean = false,
     isReplying: Boolean,
     statusNotice: String,
@@ -247,6 +248,7 @@ fun ChatScreen(
                                 taskId = activeBrowserTaskId,
                                 originUrl = activeBrowserOriginUrl,
                                 isAdmin = isAdmin,
+                                canTakeover = canTakeover,
                                 onOpenFullscreen = onOpenBrowserFullscreen,
                                 onQuickTakeover = onQuickTakeoverBrowser,
                             )

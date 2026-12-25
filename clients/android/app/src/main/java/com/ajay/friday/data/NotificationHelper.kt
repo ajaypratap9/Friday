@@ -22,7 +22,7 @@ import com.ajay.friday.R
  */
 object NotificationHelper {
     const val CHANNEL_ID = "friday_general"
-    const val CHANNEL_CALL_INVITES = "friday_priority_calls_sunflower"
+    const val CHANNEL_CALL_INVITES = "friday_priority_calls_sunflower_v2"
     const val TEST_NOTIFICATION_ID = 7001
     const val CALL_NOTIFICATION_ID = 7002
 
@@ -59,7 +59,7 @@ object NotificationHelper {
             nm.createNotificationChannel(channel)
         }
         if (nm.getNotificationChannel(CHANNEL_CALL_INVITES) == null) {
-            val ringtoneUri = Uri.parse("android.resource://${context.packageName}/${R.raw.friday_ringtone_sunflower}")
+            val ringtoneUri = Uri.parse("android.resource://${context.packageName}/${R.raw.sunflower_spiderman}")
             val ringAttrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)

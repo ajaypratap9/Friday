@@ -59,7 +59,12 @@ class LiveAudioDuplexClient(
     private var aec: AcousticEchoCanceler? = null
 
     fun setMuted(isMuted: Boolean) {
-        muted.set(isMuted)
+        val wasMuted = muted.getAndSet(isMuted)
+        if (!wasMuted && isMuted && running.get()) {
+            Thread {
+                runCatching { sendWsFrame(0x1, """{"type":"audio_stream_end"}""".toByteArray(Charsets.UTF_8)) }
+            }.start()
+        }
     }
 
     fun setSpeakerphone(speakerOn: Boolean) {
@@ -183,13 +188,13 @@ class LiveAudioDuplexClient(
             if (line.isEmpty()) break
         }
 
-        // Prepare AudioTrack (24kHz PCM 16-bit mono from Gemini Native Audio) with low latency
+        // Prepare AudioTrack (24kHz PCM 16-bit mono from Gemini Native Audio) with minimal latency
         setSpeakerphone(false)
         val minPlayBuf = AudioTrack.getMinBufferSize(
             24000,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(3840)
+        ).coerceAtLeast(1920)
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -211,7 +216,7 @@ class LiveAudioDuplexClient(
         track.play()
         audioTrack = track
 
-        // Prepare AudioRecord (16kHz PCM 16-bit mono) streaming 20ms frames for rapid VAD response
+        // Prepare AudioRecord (16kHz PCM 16-bit mono) streaming 20ms frames continuously for sub-second server VAD
         val minRecBuf = AudioRecord.getMinBufferSize(
             16000,
             AudioFormat.CHANNEL_IN_MONO,
@@ -222,7 +227,7 @@ class LiveAudioDuplexClient(
             16000,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            minRecBuf * 2,
+            minRecBuf,
         )
         if (rec.state == AudioRecord.STATE_INITIALIZED) {
             if (AcousticEchoCanceler.isAvailable()) {
@@ -233,9 +238,6 @@ class LiveAudioDuplexClient(
             Thread {
                 runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 val frame = ByteArray(640) // 20ms @ 16kHz mono 16-bit
-                var noiseFloor = 220f
-                var speaking = false
-                var quietFrames = 0
                 while (running.get()) {
                     val n = rec.read(frame, 0, frame.size)
                     if (n > 0) {
@@ -248,29 +250,9 @@ class LiveAudioDuplexClient(
                                 i += 2
                             }
                             val avgAbs = energy / (n / 2f).coerceAtLeast(1f)
-                            val threshold = maxOf(420f, noiseFloor * 2.2f)
-                            if (avgAbs > threshold) {
-                                speaking = true
-                                quietFrames = 0
-                            } else {
-                                noiseFloor = (noiseFloor * 0.96f) + (avgAbs * 0.04f)
-                                if (speaking) {
-                                    quietFrames++
-                                    // After 340ms (17 * 20ms) real silence following speech, hint instant turn completion
-                                    if (quietFrames >= 17) {
-                                        speaking = false
-                                        quietFrames = 0
-                                        runCatching {
-                                            sendWsFrame(0x1, """{"type":"audio_stream_end"}""".toByteArray(Charsets.UTF_8))
-                                        }
-                                    }
-                                }
-                            }
-                            callbacks.onAudioLevel((avgAbs / 10000f).coerceIn(0f, 1f))
+                            callbacks.onAudioLevel((avgAbs / 8000f).coerceIn(0f, 1f))
                             runCatching { sendWsFrame(0x2, frame.copyOf(n)) }
                         } else {
-                            speaking = false
-                            quietFrames = 0
                             callbacks.onAudioLevel(0f)
                         }
                     }

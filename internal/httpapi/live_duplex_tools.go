@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -466,9 +467,11 @@ func (s *Server) ExecuteLiveToolCallForSession(
 		return map[string]any{"ok": true, "mission_id": m.MissionID, "target_name": targets[0].DisplayName, "call_id": inv.CallID}
 
 	case "submit_call_outcome":
+		persistCtx, cancelPersist := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancelPersist()
 		mission := activeMission
 		if mission == nil {
-			mission = s.ResolveRelayMissionForCall(ctx, callID, owner)
+			mission = s.ResolveRelayMissionForCall(persistCtx, callID, owner)
 		}
 		if mission == nil {
 			return map[string]any{"ok": false, "error": "no active relay mission for this call"}
@@ -476,7 +479,7 @@ func (s *Server) ExecuteLiveToolCallForSession(
 		ans := strArg("answer_summary")
 		note := strArg("leave_message")
 		cb, _ := args["callback_requested"].(bool)
-		doneM, err := s.CompleteRelayMission(ctx, mission.MissionID, ans, note, "", cb)
+		doneM, err := s.CompleteRelayMission(persistCtx, mission.MissionID, ans, note, "", cb)
 		if err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}

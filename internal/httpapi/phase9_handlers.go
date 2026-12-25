@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/ajay/friday/internal/artifacts"
+	"github.com/ajay/friday/internal/tasks"
 )
 
 // SetArtifactsDir overrides the blob directory used for verified off-DB artifacts and OTA updates.
@@ -32,6 +33,21 @@ func (s *Server) hasOnlineCloudWorker(ctx context.Context, owner, target string)
 	}
 	for _, d := range devs {
 		if d.DeviceID == target || (target == "cloud-worker" && strings.HasPrefix(d.DeviceID, "cloud-worker")) {
+			if d.PresenceStatus == "connected" && (d.Mode == "remote_ready" || d.Mode == "active") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) hasOnlineDesktop(ctx context.Context, owner string) bool {
+	devs, err := s.devices.ListWorkspaceDevices(ctx, owner)
+	if err != nil {
+		return false
+	}
+	for _, d := range devs {
+		if d.DeviceID == "desktop-linux" || strings.EqualFold(d.Platform, "linux") {
 			if d.PresenceStatus == "connected" && (d.Mode == "remote_ready" || d.Mode == "active") {
 				return true
 			}
@@ -157,8 +173,30 @@ func (s *Server) handleGetArtifactContent(w http.ResponseWriter, r *http.Request
 	_, _ = w.Write(raw)
 }
 
-func (s *Server) handlePauseTakeover(w http.ResponseWriter, r *http.Request, owner, _ string) {
+func (s *Server) resolveTakeoverTaskOwner(w http.ResponseWriter, r *http.Request, owner, role, taskID string) (string, bool) {
+	scopes := s.resolveCallerScopes(r, owner, "", role)
+	if role != "admin" && !scopes.CanTakeover {
+		writeErr(w, http.StatusForbidden, "TAKEOVER_FORBIDDEN", "browser takeover disabled for this account")
+		return "", false
+	}
+	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, role == "admin", taskID)
+	if err != nil {
+		if role != "admin" && errors.Is(err, tasks.ErrTaskNotFound) {
+			writeErr(w, http.StatusForbidden, "TAKEOVER_FORBIDDEN", "cannot access another user's browser task")
+			return "", false
+		}
+		s.writeTaskErr(w, err)
+		return "", false
+	}
+	return taskOwner, true
+}
+
+func (s *Server) handlePauseTakeover(w http.ResponseWriter, r *http.Request, owner, _ string, role string) {
 	taskID := r.PathValue("id")
+	taskOwner, ok := s.resolveTakeoverTaskOwner(w, r, owner, role, taskID)
+	if !ok {
+		return
+	}
 	var body struct {
 		OriginURL string `json:"origin_url"`
 	}
@@ -166,11 +204,6 @@ func (s *Server) handlePauseTakeover(w http.ResponseWriter, r *http.Request, own
 		if !decodeBoundedJSON(w, r, &body) {
 			return
 		}
-	}
-	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
-	if err != nil {
-		s.writeTaskErr(w, err)
-		return
 	}
 	st, err := s.tasks.PauseForTakeover(r.Context(), taskOwner, taskID, body.OriginURL)
 	if err != nil {
@@ -180,8 +213,12 @@ func (s *Server) handlePauseTakeover(w http.ResponseWriter, r *http.Request, own
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) handleResumeTakeover(w http.ResponseWriter, r *http.Request, owner, _ string) {
+func (s *Server) handleResumeTakeover(w http.ResponseWriter, r *http.Request, owner, _ string, role string) {
 	taskID := r.PathValue("id")
+	taskOwner, ok := s.resolveTakeoverTaskOwner(w, r, owner, role, taskID)
+	if !ok {
+		return
+	}
 	var body struct {
 		OriginURL string `json:"origin_url"`
 	}
@@ -189,11 +226,6 @@ func (s *Server) handleResumeTakeover(w http.ResponseWriter, r *http.Request, ow
 		if !decodeBoundedJSON(w, r, &body) {
 			return
 		}
-	}
-	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
-	if err != nil {
-		s.writeTaskErr(w, err)
-		return
 	}
 	st, err := s.tasks.ResumeFromTakeover(r.Context(), taskOwner, taskID, body.OriginURL)
 	if err != nil {
@@ -203,11 +235,10 @@ func (s *Server) handleResumeTakeover(w http.ResponseWriter, r *http.Request, ow
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) handleStopTakeover(w http.ResponseWriter, r *http.Request, owner, _ string) {
+func (s *Server) handleStopTakeover(w http.ResponseWriter, r *http.Request, owner, _ string, role string) {
 	taskID := r.PathValue("id")
-	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
-	if err != nil {
-		s.writeTaskErr(w, err)
+	taskOwner, ok := s.resolveTakeoverTaskOwner(w, r, owner, role, taskID)
+	if !ok {
 		return
 	}
 	st, err := s.tasks.StopTakeoverSession(r.Context(), taskOwner, taskID)
@@ -218,11 +249,10 @@ func (s *Server) handleStopTakeover(w http.ResponseWriter, r *http.Request, owne
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) handleGetTakeover(w http.ResponseWriter, r *http.Request, owner, _ string) {
+func (s *Server) handleGetTakeover(w http.ResponseWriter, r *http.Request, owner, _ string, role string) {
 	taskID := r.PathValue("id")
-	taskOwner, err := s.tasks.ResolveTaskOwnerForWorkspace(r.Context(), owner, true, taskID)
-	if err != nil {
-		s.writeTaskErr(w, err)
+	taskOwner, ok := s.resolveTakeoverTaskOwner(w, r, owner, role, taskID)
+	if !ok {
 		return
 	}
 	st, err := s.tasks.GetTakeoverState(r.Context(), taskOwner, taskID)

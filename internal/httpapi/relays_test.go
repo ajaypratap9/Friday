@@ -312,4 +312,73 @@ func TestHumanRelayCallsPerUserMemoryCogneeIsolationAndReminders(t *testing.T) {
 	if adminPending.Code != http.StatusOK || !strings.Contains(adminPending.Body.String(), "Client demo meeting") {
 		t.Fatalf("expected proactive incoming call when reminder matured, got %d %s", adminPending.Code, adminPending.Body.String())
 	}
+
+	// 6. Early hangup on active relay mission (empty transcript) MUST STILL notify Admin cleanly instead of silently sticking in_call!
+	mEmpty := srv.ResolveRelayMissionForCall(ctx, bcResp.Relays[0].CallID, bcResp.Relays[0].TargetOwner)
+	if mEmpty == nil {
+		t.Fatalf("expected unresolved broadcast mission for early-hangup test")
+	}
+	srv.FinalizeLiveCallSession(bcResp.Relays[0].TargetOwner, "teammate", bcResp.Relays[0].CallID, mEmpty, bcResp.Relays[0].TargetName, "", clk.NowUnixMS()-1000)
+	earlySnap := httptest.NewRecorder()
+	srv.ServeHTTP(earlySnap, authedReq("GET", "/v1/snapshot", nil))
+	if !strings.Contains(earlySnap.Body.String(), "disconnect ho gayi") {
+		t.Fatalf("expected honest early-disconnect relay notice in Admin chat, got %s", earlySnap.Body.String())
+	}
+
+	// 7. Teammate browser takeover works ONLY on own teammate browser task; Admin tasks stay forbidden!
+	tmBrowser := httptest.NewRecorder()
+	srv.ServeHTTP(tmBrowser, authedWithToken("POST", "/v1/chat/dispatch", []byte(`{
+		"thread_id":"th-akshay","client_id":"tk-b1","request_id":"tr-b1",
+		"prompt":"Open https://example.com in browser"
+	}`), "akshay-tok"))
+	var tmBResp struct {
+		TaskID        string `json:"task_id"`
+		BrowserActive bool   `json:"browser_active"`
+	}
+	_ = json.Unmarshal(tmBrowser.Body.Bytes(), &tmBResp)
+	if tmBrowser.Code != http.StatusOK || !tmBResp.BrowserActive || tmBResp.TaskID == "" {
+		t.Fatalf("expected teammate browser launch, got %d %s", tmBrowser.Code, tmBrowser.Body.String())
+	}
+	tmTake := httptest.NewRecorder()
+	srv.ServeHTTP(tmTake, authedWithToken("POST", "/v1/tasks/"+tmBResp.TaskID+"/takeover/pause", []byte(`{"origin_url":"https://example.com"}`), "akshay-tok"))
+	if tmTake.Code != http.StatusOK || !strings.Contains(tmTake.Body.String(), `"takeover_paused"`) {
+		t.Fatalf("expected teammate takeover pause on OWN browser task, got %d %s", tmTake.Code, tmTake.Body.String())
+	}
+	admBrowser := httptest.NewRecorder()
+	srv.ServeHTTP(admBrowser, authedReq("POST", "/v1/chat/dispatch", []byte(`{
+		"thread_id":"th-admin-1","client_id":"ac-b1","request_id":"ar-b1",
+		"prompt":"Open https://example.com in cloud browser"
+	}`)))
+	var admBResp struct {
+		TaskID string `json:"task_id"`
+	}
+	_ = json.Unmarshal(admBrowser.Body.Bytes(), &admBResp)
+	crossTake := httptest.NewRecorder()
+	srv.ServeHTTP(crossTake, authedWithToken("POST", "/v1/tasks/"+admBResp.TaskID+"/takeover/pause", []byte(`{}`), "akshay-tok"))
+	if crossTake.Code == http.StatusOK {
+		t.Fatalf("SECURITY BREACH: teammate took over Admin browser task: %s", crossTake.Body.String())
+	}
+
+	// 8. Wipe all chats (DELETE /v1/chats/wipe) erases chats/transcripts/relays while preserving accounts & login!
+	wipeTeam := httptest.NewRecorder()
+	srv.ServeHTTP(wipeTeam, authedWithToken("DELETE", "/v1/chats/wipe", nil, "akshay-tok"))
+	if wipeTeam.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 wipe for teammate, got %d", wipeTeam.Code)
+	}
+	wipeAdmin := httptest.NewRecorder()
+	srv.ServeHTTP(wipeAdmin, authedReq("DELETE", "/v1/chats/wipe", nil))
+	if wipeAdmin.Code != http.StatusOK || !strings.Contains(wipeAdmin.Body.String(), `"wiped":true`) {
+		t.Fatalf("expected 200 admin chat wipe, got %d %s", wipeAdmin.Code, wipeAdmin.Body.String())
+	}
+	postWipeSnap := httptest.NewRecorder()
+	srv.ServeHTTP(postWipeSnap, authedReq("GET", "/v1/snapshot", nil))
+	if strings.Contains(postWipeSnap.Body.String(), "TV table") || strings.Contains(postWipeSnap.Body.String(), "Client demo") {
+		t.Fatalf("expected wiped snapshot after DELETE /v1/chats/wipe, got %s", postWipeSnap.Body.String())
+	}
+	// Accounts must remain usable after wipe!
+	postWipeRelay := httptest.NewRecorder()
+	srv.ServeHTTP(postWipeRelay, authedReq("GET", "/v1/relays", nil))
+	if postWipeRelay.Code != http.StatusOK || !strings.Contains(postWipeRelay.Body.String(), `[]`) {
+		t.Fatalf("expected empty relays & valid auth after wipe, got %d %s", postWipeRelay.Code, postWipeRelay.Body.String())
+	}
 }

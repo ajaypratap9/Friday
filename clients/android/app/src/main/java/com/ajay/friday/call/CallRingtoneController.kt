@@ -10,7 +10,7 @@ import android.os.VibratorManager
 import com.ajay.friday.R
 
 /**
- * Plays FRIDAY's custom incoming-call ringtone (`R.raw.friday_ringtone_sunflower`) and synced ring
+ * Plays FRIDAY's custom incoming-call ringtone (`R.raw.sunflower_spiderman`) and synced ring
  * haptics while an incoming call invite is actively ringing, stopping immediately upon answer/decline.
  */
 object CallRingtoneController {
@@ -25,7 +25,7 @@ object CallRingtoneController {
         ringing = true
         val appCtx = context.applicationContext
         runCatching {
-            val afd = appCtx.resources.openRawResourceFd(R.raw.friday_ringtone_sunflower)
+            val afd = appCtx.resources.openRawResourceFd(R.raw.sunflower_spiderman)
             val player = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()

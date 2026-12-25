@@ -260,6 +260,13 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 
 	if decided.Route == "desktop" || decided.Route == "browser" {
 		useDesktop := decided.Route == "desktop" && scopes.CanDesktopControl
+		// When user submits a manual task without explicit PC keywords and their laptop isn't online,
+		// run it directly in Cloud Browser instead of leaving the task waiting in queued state.
+		if useDesktop && strings.EqualFold(strings.TrimSpace(in.Purpose), "task_dispatch") &&
+			!containsAny(strings.ToLower(prompt), "desktop", "pc", "laptop", "screen", "brave", "cursor", "keyboard", "terminal", "files", "vs code", "calculator") &&
+			!s.hasOnlineDesktop(r.Context(), owner) {
+			useDesktop = false
+		}
 		if decided.Route == "desktop" && !scopes.CanDesktopControl {
 			// If user doesn't have host desktop permission but asks for browser/web or lacks browser permission
 			if !scopes.CanBrowserTask {

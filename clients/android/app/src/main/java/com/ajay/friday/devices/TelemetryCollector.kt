@@ -1,21 +1,26 @@
 package com.ajay.friday.devices
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.location.Location
 import android.location.LocationManager
 import android.os.Build
+import android.os.CancellationSignal
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.ajay.friday.sync.RemoteGalleryItem
 import com.ajay.friday.sync.RemoteTelemetryCategory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -25,7 +30,11 @@ import java.io.ByteArrayOutputStream
  * for coordinator visibility without ever reading ungranted data sources.
  */
 object TelemetryCollector {
-    suspend fun collectPermittedTelemetry(context: Context): Pair<List<String>, List<RemoteTelemetryCategory>> =
+    @SuppressLint("MissingPermission")
+    suspend fun collectPermittedTelemetry(
+        context: Context,
+        requestFreshLocation: Boolean = false,
+    ): Pair<List<String>, List<RemoteTelemetryCategory>> =
         withContext(Dispatchers.IO) {
             val grantedCaps = mutableListOf<String>()
             val out = mutableListOf<RemoteTelemetryCategory>()
@@ -99,7 +108,7 @@ object TelemetryCollector {
                             if (name.isBlank()) continue
                             if (seen.add("$name|$num")) {
                                 contactCount++
-                                if (contactSamples.length() < 20) {
+                                if (contactSamples.length() < 3000) {
                                     contactSamples.put(JSONObject().apply {
                                         put("name", name)
                                         put("number", num)
@@ -128,9 +137,29 @@ object TelemetryCollector {
             if (locGranted) {
                 runCatching {
                     val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                    val loc = lm?.getProviders(true)
-                        ?.mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
-                        ?.maxByOrNull { it.time }
+                    var loc: Location? = null
+                    if (requestFreshLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && lm != null) {
+                        val provider = when {
+                            lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) -> LocationManager.FUSED_PROVIDER
+                            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+                            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+                            else -> null
+                        }
+                        if (provider != null) {
+                            val deferred = CompletableDeferred<Location?>()
+                            val cancelSig = CancellationSignal()
+                            lm.getCurrentLocation(provider, cancelSig, context.mainExecutor) { fresh ->
+                                if (!deferred.isCompleted) deferred.complete(fresh)
+                            }
+                            loc = withTimeoutOrNull(2_300L) { deferred.await() }
+                            if (loc == null) cancelSig.cancel()
+                        }
+                    }
+                    if (loc == null) {
+                        loc = lm?.getProviders(true)
+                            ?.mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
+                            ?.maxByOrNull { it.time }
+                    }
                     if (loc != null) {
                         locPayload.put("lat", loc.latitude)
                         locPayload.put("lon", loc.longitude)
@@ -260,7 +289,7 @@ object TelemetryCollector {
                     val name = if (nameIdx >= 0) cur.getString(nameIdx).orEmpty() else "image_$id"
                     val takenSec = if (dateIdx >= 0) cur.getLong(dateIdx) else 0L
                     val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                    val thumbB64 = encodeGalleryThumbBase64(context, uri, targetPx = 156, quality = 60)
+                    val thumbB64 = encodeGalleryThumbBase64(context, uri, targetPx = 600, quality = 80)
                     if (thumbB64.isNotEmpty()) {
                         items.add(
                             RemoteGalleryItem(
@@ -279,7 +308,7 @@ object TelemetryCollector {
     }
 
     private fun encodeMiniThumbBase64(context: Context, uri: android.net.Uri): String =
-        encodeGalleryThumbBase64(context, uri, targetPx = 84, quality = 55)
+        encodeGalleryThumbBase64(context, uri, targetPx = 180, quality = 70)
 
     private fun encodeGalleryThumbBase64(
         context: Context,
@@ -296,7 +325,12 @@ object TelemetryCollector {
         val opts = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
         val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             ?: return ""
-        val scaled = Bitmap.createScaledBitmap(bmp, targetPx, targetPx, true)
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        val scale = (targetPx.toFloat() / maxOf(w, h).toFloat()).coerceAtMost(1f)
+        val outW = (w * scale).toInt().coerceAtLeast(1)
+        val outH = (h * scale).toInt().coerceAtLeast(1)
+        val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bmp, outW, outH, true) else bmp
         if (scaled != bmp) bmp.recycle()
         val baos = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)

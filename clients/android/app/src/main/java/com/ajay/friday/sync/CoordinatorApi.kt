@@ -466,11 +466,17 @@ interface CoordinatorTransport {
     suspend fun sendDeviceCommand(deviceId: String, command: String): Result<RemoteDeviceCommand> =
         Result.failure(UnsupportedOperationException("Device command unavailable"))
 
+    suspend fun fetchDeviceCommands(deviceId: String): Result<List<RemoteDeviceCommand>> =
+        Result.success(emptyList())
+
     suspend fun pollSelfCommands(deviceId: String): Result<List<RemoteDeviceCommand>> =
         Result.success(emptyList())
 
     suspend fun ackSelfCommand(cmdId: Long, status: String = "succeeded"): Result<Unit> =
         Result.success(Unit)
+
+    suspend fun wipeAllChats(): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Chat wipe disabled"))
 
     suspend fun fetchPendingCalls(): Result<List<RemoteCallInvite>> =
         Result.success(emptyList())

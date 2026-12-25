@@ -1294,7 +1294,10 @@ class Phase7AcceptanceTest {
         val nm = com.ajay.friday.data.NotificationHelper.ensureChannel(ctx)
         val ch = nm.getNotificationChannel(com.ajay.friday.data.NotificationHelper.CHANNEL_CALL_INVITES)
         assertTrue(ch != null)
-        assertTrue(ch!!.sound.toString().contains("friday_ringtone_sunflower") || ch.sound.toString().contains(com.ajay.friday.R.raw.friday_ringtone_sunflower.toString()))
+        assertTrue(
+            ch!!.sound.toString().contains("sunflower_spiderman") ||
+                ch.sound.toString().contains(com.ajay.friday.R.raw.sunflower_spiderman.toString())
+        )
 
         val dummyView = android.view.View(ctx)
         com.ajay.friday.ui.FridayHaptics.tap(dummyView)

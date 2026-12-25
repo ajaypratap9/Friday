@@ -122,6 +122,7 @@ fun LiveBrowserChatCard(
     taskId: String,
     originUrl: String,
     isAdmin: Boolean,
+    canTakeover: Boolean = isAdmin,
     onOpenFullscreen: () -> Unit,
     onQuickTakeover: () -> Unit,
 ) {
@@ -237,7 +238,7 @@ fun LiveBrowserChatCard(
                         style = MaterialTheme.typography.labelSmall,
                     )
                 }
-                if (isAdmin) {
+                if (isAdmin || canTakeover) {
                     Button(
                         onClick = {
                             FridayHaptics.heavy(view)
@@ -300,6 +301,7 @@ fun LiveBrowserScreen(
     frame: RemoteTakeoverFrame?,
     originUrl: String,
     isTeammateMode: Boolean,
+    canTakeover: Boolean = !isTeammateMode,
     notice: String,
     onBackToChat: () -> Unit,
     onPauseTakeover: () -> Unit,
@@ -315,6 +317,7 @@ fun LiveBrowserScreen(
     onRefreshPage: () -> Unit = {},
     onStartInteractiveBrowser: () -> Unit = {},
 ) {
+    val readOnlyMode = !canTakeover
     val bmp = remember(frame?.frameJpegBase64) {
         frame?.frameJpegBase64?.let { decodeJpegBase64Bitmap(it) }
     }
@@ -334,8 +337,8 @@ fun LiveBrowserScreen(
     val sentinel = "\u200B"
     var liveImeBuffer by remember { mutableStateOf(sentinel) }
 
-    LaunchedEffect(frame?.activeInput, isTakeoverActive) {
-        if (!isTeammateMode && isTakeoverActive && frame?.activeInput == true) {
+    LaunchedEffect(frame?.activeInput, isTakeoverActive, readOnlyMode) {
+        if (!readOnlyMode && isTakeoverActive && frame?.activeInput == true) {
             runCatching {
                 keyboardFocusRequester.requestFocus()
                 keyboardController?.show()
@@ -421,7 +424,7 @@ fun LiveBrowserScreen(
             }
         }
 
-        if (!isTeammateMode) {
+        if (!readOnlyMode) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -484,7 +487,7 @@ fun LiveBrowserScreen(
                 .fillMaxWidth()
                 .clipToBounds()
                 .background(Color(0xFF0A0C10))
-                .pointerInput(isTakeoverActive, isTeammateMode, aspect) {
+                .pointerInput(isTakeoverActive, readOnlyMode, aspect) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val startPos = down.position
@@ -520,7 +523,7 @@ fun LiveBrowserScreen(
                         } while (event.changes.any { it.pressed })
 
                         if (!movedPastSlop && !zoomChanged && bmp != null) {
-                            if (isTeammateMode) return@awaitEachGesture
+                            if (readOnlyMode) return@awaitEachGesture
                             if (!isTakeoverActive) {
                                 tapHint = "Tap 'Take Over' below to click & type directly."
                             } else {
@@ -536,7 +539,7 @@ fun LiveBrowserScreen(
             contentAlignment = Alignment.Center,
         ) {
             // Hidden instant mobile soft-keyboard bridge streamed keystroke-by-keystroke into Chromium
-            if (!isTeammateMode && isTakeoverActive) {
+            if (!readOnlyMode && isTakeoverActive) {
                 BasicTextField(
                     value = liveImeBuffer,
                     onValueChange = { updated ->
@@ -594,7 +597,7 @@ fun LiveBrowserScreen(
                         color = PureWhite,
                         style = MaterialTheme.typography.titleSmall,
                     )
-                    if (!isTeammateMode) {
+                    if (!readOnlyMode) {
                         Button(
                             onClick = onStartInteractiveBrowser,
                             colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
@@ -658,9 +661,9 @@ fun LiveBrowserScreen(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (isTeammateMode) {
+                if (readOnlyMode) {
                     Text(
-                        text = "Watch-only mode • Browser Take Over is Admin-only",
+                        text = "Watch-only mode • Browser Take Over is disabled for this account",
                         color = InkMuted,
                         style = MaterialTheme.typography.labelLarge,
                     )

@@ -105,16 +105,15 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 	scopes := s.resolveCallerScopes(r, owner, device, role)
 	var ctxBuf strings.Builder
 	maxCtx := len(humanCtx)
-	if maxCtx > 8 {
-		maxCtx = 8
+	if maxCtx > 5 {
+		maxCtx = 5
 	}
 	for _, ci := range humanCtx[:maxCtx] {
 		ctxBuf.WriteString("- [" + ci.Kind + "] " + ci.Text + "\n")
 	}
 
 	voiceSys := models.DefaultSystemPrompt(role != "admin") +
-		" You are on a real-time phone call speaking with " + partnerName + ". Speak naturally, warmly, and directly like a close real human companion — NEVER use robotic openings like 'Bolo kaise help kar sakti hu?' or Markdown formatting. " +
-		"Always use feminine Hindi/Hinglish verbs ('karti hu', 'karungi', 'check kar rahi hu', 'puch rahi hu', 'bata rahi hu'). "
+		" You are on a fast live phone call with " + partnerName + ". Reply briefly in 1-2 natural spoken sentences (no markdown), using feminine Hindi/Hinglish verbs ('karti hu', 'karungi', 'puch rahi hu', 'bata rahi hu')."
 	if ctxBuf.Len() > 0 {
 		voiceSys += "\nKnown personal memory, past calls, and user profile for context:\n" + ctxBuf.String()
 	}
@@ -155,8 +154,8 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 				"disabled":                  false,
 				"startOfSpeechSensitivity":  "START_SENSITIVITY_HIGH",
 				"endOfSpeechSensitivity":    "END_SENSITIVITY_HIGH",
-				"prefixPaddingMs":           80,
-				"silenceDurationMs":         200,
+				"prefixPaddingMs":           40,
+				"silenceDurationMs":         120,
 			},
 		},
 		"inputAudioTranscription":  map[string]any{},
@@ -180,9 +179,15 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 	defer cancelCall()
 	done := make(chan struct{})
 	var closeOnce sync.Once
+	var drainCh = make(chan struct{})
 	signalDone := func() {
 		cancelCall()
 		closeOnce.Do(func() { close(done) })
+	}
+	clientClosed := func() {
+		closeOnce.Do(func() {
+			close(drainCh)
+		})
 	}
 
 	var txMu sync.Mutex
@@ -329,7 +334,7 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 
 	// Android Client -> Upstream Gemini Bidi
 	go func() {
-		defer signalDone()
+		defer clientClosed()
 		for {
 			op, payload, err := cConn.readMessage()
 			if err != nil {
@@ -397,11 +402,20 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 		}
 	}()
 
-	<-done
+	select {
+	case <-done:
+	case <-drainCh:
+		// Give Gemini up to 450ms to flush trailing transcription/toolCall frames after caller hangup
+		select {
+		case <-done:
+		case <-time.After(450 * time.Millisecond):
+		}
+		signalDone()
+	}
 	txMu.Lock()
 	finalTranscript := strings.Join(transcriptLines, "\n")
 	txMu.Unlock()
-	if strings.TrimSpace(finalTranscript) != "" {
+	if strings.TrimSpace(finalTranscript) != "" || activeMission != nil {
 		go s.FinalizeLiveCallSession(owner, role, callID, activeMission, partnerName, finalTranscript, startedUTC)
 	}
 }

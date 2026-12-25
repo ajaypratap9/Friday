@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"bufio"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -136,6 +137,15 @@ type Server struct {
 }
 
 // SetTaskLauncher registers an optional local host/worker launcher for chat-triggered tasks.
+// UpdateWorkerTaskFail allows local coordinator task launchers to record immediate launch failures
+// instead of leaving tasks stuck in queued/launching state.
+func (s *Server) UpdateWorkerTaskFail(ctx context.Context, owner, taskID, receipt string) {
+	if owner == "" || taskID == "" {
+		return
+	}
+	_ = s.tasks.UpdateWorkerTaskState(ctx, owner, taskID, "failed", receipt)
+}
+
 func (s *Server) SetTaskLauncher(fn func(TaskLaunchRequest)) {
 	s.taskLauncher = fn
 }
@@ -291,6 +301,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/messages", s.requireAuth(s.handlePostMessage))
 	s.mux.HandleFunc("PATCH /v1/messages/{id}", s.requireAuth(s.handleEditMessage))
 	s.mux.HandleFunc("DELETE /v1/messages/{id}", s.requireAuth(s.handleDeleteMessage))
+	s.mux.HandleFunc("DELETE /v1/chats/wipe", s.requireAdmin(s.handleWipeAllChats))
 	s.mux.HandleFunc("GET /v1/snapshot", s.requireAuth(s.handleGetSnapshot))
 
 	s.mux.HandleFunc("GET /v1/memory", s.requireAdmin(s.handleListOrSearchMemory))
@@ -307,13 +318,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks", s.requireAdmin(s.handleCreateTask))
 	s.mux.HandleFunc("GET /v1/tasks/{id}", s.requireAdmin(s.handleGetTask))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/cancel", s.requireAdmin(s.handleCancelTask))
-	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover", s.requireAdmin(s.handleGetTakeover))
-	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/pause", s.requireAdmin(s.handlePauseTakeover))
-	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/resume", s.requireAdmin(s.handleResumeTakeover))
-	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/stop", s.requireAdmin(s.handleStopTakeover))
+	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover", s.requireAuthWithRole(s.handleGetTakeover))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/pause", s.requireAuthWithRole(s.handlePauseTakeover))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/resume", s.requireAuthWithRole(s.handleResumeTakeover))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/stop", s.requireAuthWithRole(s.handleStopTakeover))
 	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover/frame", s.requireAuthWithRole(s.handleGetTakeoverFrame))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/frame", s.requireAuthWithRole(s.handlePostTakeoverFrame))
-	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/input", s.requireAdmin(s.handlePostTakeoverInput))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/input", s.requireAuthWithRole(s.handlePostTakeoverInput))
 	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover/inputs", s.requireAuthWithRole(s.handleConsumeTakeoverInputs))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/worker-status", s.requireAdmin(s.handleWorkerTaskStatus))
 	s.mux.HandleFunc("POST /v1/artifacts", s.requireAdmin(s.handleCreateArtifact))
@@ -778,7 +789,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 			in.InitialState = "waiting_device"
 			in.InitialReason = readiness.Reason
 		}
-	} else if strings.HasPrefix(in.Operation, "browser.") && strings.HasPrefix(in.Target, "cloud-worker") {
+	} else if strings.HasPrefix(in.Operation, "browser.") && in.Operation != "browser.vision_agent" && in.Operation != "browser.search" && strings.HasPrefix(in.Target, "cloud-worker") {
 		if !s.hasOnlineCloudWorker(r.Context(), owner, in.Target) {
 			in.InitialState = "waiting_device"
 			in.InitialReason = "NO_WORKER"
@@ -791,7 +802,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 		return
 	}
 	if s.taskLauncher != nil && (res.State == "queued" || res.State == "waiting_device") &&
-		(strings.HasPrefix(in.Operation, "desktop.") || strings.HasPrefix(in.Operation, "browser.")) {
+		(strings.HasPrefix(in.Operation, "desktop.") || in.Operation == "browser.vision_agent" || in.Operation == "browser.search") {
 		var p map[string]any
 		_ = json.Unmarshal(in.Payload, &p)
 		promptStr, _ := p["prompt"].(string)

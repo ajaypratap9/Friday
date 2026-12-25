@@ -16,6 +16,7 @@ import (
 	"github.com/ajay/friday/internal/chat"
 	"github.com/ajay/friday/internal/memory"
 	"github.com/ajay/friday/internal/policy"
+	"github.com/ajay/friday/internal/store"
 	"github.com/ajay/friday/internal/tasks"
 )
 
@@ -373,7 +374,7 @@ func (s *Server) FinalizeLiveCallSession(
 	startedUTC int64,
 ) {
 	tx := strings.TrimSpace(transcript)
-	if tx == "" {
+	if tx == "" && activeMission == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -383,11 +384,65 @@ func (s *Server) FinalizeLiveCallSession(
 		partnerName = s.displayNameForOwner(owner)
 	}
 
+	if tx == "" && activeMission != nil {
+		var currentState string
+		_ = s.store.Reader().QueryRowContext(ctx, `SELECT state FROM relay_missions WHERE mission_id = ?`, activeMission.MissionID).Scan(&currentState)
+		if currentState != "" && currentState != "completed" {
+			_, _ = s.CompleteRelayMission(
+				ctx,
+				activeMission.MissionID,
+				fmt.Sprintf("%s ne call uthaya tha, lekin clear answer aane se pehle hi call disconnect ho gayi.", partnerName),
+				"",
+				"",
+				false,
+			)
+		}
+		return
+	}
+
 	summary := tx
 	if len(summary) > 480 {
 		summary = summary[:480] + "..."
 	}
-	if s.isLiveModelMode() {
+	var currentMissionState string
+	if activeMission != nil {
+		_ = s.store.Reader().QueryRowContext(ctx, `SELECT state FROM relay_missions WHERE mission_id = ?`, activeMission.MissionID).Scan(&currentMissionState)
+	}
+
+	if activeMission != nil && currentMissionState != "" && currentMissionState != "completed" {
+		ans := summary
+		note := ""
+		cb := false
+		if s.isLiveModelMode() {
+			exPrompt := fmt.Sprintf(
+				"FRIDAY called %s to ask on behalf of %s: %q.\nReturn ONLY JSON: {\"summary\":\"2 sentence call summary\",\"answer\":\"exact concise spoken answer from %s\",\"note\":\"optional extra personal message for %s or empty\",\"callback\":true|false}\nTranscript:\n%s",
+				activeMission.TargetName, activeMission.RequesterName, activeMission.QuestionText,
+				activeMission.TargetName, activeMission.RequesterName, tx,
+			)
+			exRes := s.router.Route(ctx, policy.RawModelRequest{
+				RequestID: "relsum-" + uuid.NewString()[:8], Owner: owner, Purpose: policy.PurposeClassification,
+				Modality: policy.ModalityText, Sensitivity: policy.DataShared, ProviderGrant: true, Prompt: exPrompt,
+			})
+			raw := cleanJSONFence(exRes.VisibleText)
+			var parsed struct {
+				Summary  string `json:"summary"`
+				Answer   string `json:"answer"`
+				Note     string `json:"note"`
+				Callback bool   `json:"callback"`
+			}
+			if json.Unmarshal([]byte(raw), &parsed) == nil {
+				if strings.TrimSpace(parsed.Summary) != "" {
+					summary = strings.TrimSpace(parsed.Summary)
+				}
+				if strings.TrimSpace(parsed.Answer) != "" {
+					ans = strings.TrimSpace(parsed.Answer)
+				}
+				note = strings.TrimSpace(parsed.Note)
+				cb = parsed.Callback
+			}
+		}
+		_, _ = s.CompleteRelayMission(ctx, activeMission.MissionID, ans, note, tx, cb)
+	} else if s.isLiveModelMode() {
 		sumPrompt := "Summarize this voice call conversation cleanly in 2-3 concise sentences mentioning exact answers, ratings/feedback, promises, or requests:\n\n" + tx
 		res := s.router.Route(ctx, policy.RawModelRequest{
 			RequestID: "callsum-" + uuid.NewString()[:8], Owner: owner, Purpose: policy.PurposeSimpleQA,
@@ -405,38 +460,6 @@ func (s *Server) FinalizeLiveCallSession(
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		logID, owner, callID, role, partnerName, tx, summary, startedUTC, endedUTC,
 	)
-
-	if activeMission != nil {
-		var currentState string
-		_ = s.store.Reader().QueryRowContext(ctx, `SELECT state FROM relay_missions WHERE mission_id = ?`, activeMission.MissionID).Scan(&currentState)
-		if currentState != "" && currentState != "completed" {
-			ans := summary
-			note := ""
-			if s.isLiveModelMode() {
-				exPrompt := fmt.Sprintf("FRIDAY called %s to ask on behalf of %s: %q.\nExtract JSON from call transcript: {\"answer\":\"exact concise answer\",\"note\":\"any extra message left for %s or empty\",\"callback\":true|false}\nTranscript:\n%s",
-					activeMission.TargetName, activeMission.RequesterName, activeMission.QuestionText, activeMission.RequesterName, tx)
-				exRes := s.router.Route(ctx, policy.RawModelRequest{
-					RequestID: "relsum-" + uuid.NewString()[:8], Owner: owner, Purpose: policy.PurposeClassification,
-					Modality: policy.ModalityText, Sensitivity: policy.DataShared, ProviderGrant: true, Prompt: exPrompt,
-				})
-				raw := cleanJSONFence(exRes.VisibleText)
-				var parsed struct {
-					Answer   string `json:"answer"`
-					Note     string `json:"note"`
-					Callback bool   `json:"callback"`
-				}
-				if json.Unmarshal([]byte(raw), &parsed) == nil && strings.TrimSpace(parsed.Answer) != "" {
-					ans = parsed.Answer
-					note = parsed.Note
-					_, _ = s.CompleteRelayMission(ctx, activeMission.MissionID, ans, note, tx, parsed.Callback)
-				} else {
-					_, _ = s.CompleteRelayMission(ctx, activeMission.MissionID, ans, "", tx, false)
-				}
-			} else {
-				_, _ = s.CompleteRelayMission(ctx, activeMission.MissionID, ans, "", tx, false)
-			}
-		}
-	}
 
 	s.analyzeAndPersistBehaviorAndCognee(ctx, owner, role, "Voice Call ("+partnerName+")", summary+"\nTranscript:\n"+tx)
 }
@@ -805,4 +828,46 @@ func (s *Server) handleListBehaviorProfiles(w http.ResponseWriter, r *http.Reque
 		out = []UserBehaviorProfile{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": out, "caller": owner})
+}
+
+// WipeAllChatsDB deletes all persisted chat history, sync streams, call transcripts, relays,
+// and conversational memory while leaving all user accounts, credentials, devices, and scopes intact.
+func WipeAllChatsDB(ctx context.Context, st *store.Store) error {
+	tx, err := st.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := []string{
+		`DELETE FROM messages`,
+		`DELETE FROM sync_events`,
+		`DELETE FROM sync_cursors`,
+		`DELETE FROM outbox_deliveries`,
+		`DELETE FROM relay_missions`,
+		`DELETE FROM threads`,
+		`DELETE FROM call_transcripts`,
+		`DELETE FROM user_behavior_profiles`,
+		`DELETE FROM memory_embeddings`,
+		`DELETE FROM memory_tombstones`,
+		`DELETE FROM memory_versions`,
+		`DELETE FROM memory_meta`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Server) handleWipeAllChats(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	if err := WipeAllChatsDB(r.Context(), s.store); err != nil {
+		writeErr(w, http.StatusInternalServerError, "WIPE_FAILED", "failed to wipe chats: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"wiped":     true,
+		"by":        owner,
+		"preserved": []string{"owners", "credentials", "devices", "telemetry", "user_scopes"},
+	})
 }

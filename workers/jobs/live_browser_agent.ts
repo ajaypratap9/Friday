@@ -558,16 +558,11 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
 
     const page = context.pages()[0] ?? (await context.newPage());
     page.setDefaultTimeout(15_000);
-    await context.addInitScript(() => {
-      if (typeof window !== "undefined") {
-        window.addEventListener("DOMContentLoaded", () => {
-          // Cursor overlay gets hydrated on pushFrame/moveVisualCursor
-        });
-      }
-    });
+    await pushFrame(args, page, `Loading ${startUrl}...`, interactiveOnly, 52);
     await page.goto(assertAllowedDestination(startUrl).toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
+    await pushFrame(args, page, `Opened ${page.url()}`, interactiveOnly, 58);
     if (!interactiveOnly) {
-      await page.waitForTimeout(450);
+      await page.waitForTimeout(300);
     }
     await ensureVisualCursor(page);
 

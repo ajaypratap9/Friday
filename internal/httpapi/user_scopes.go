@@ -46,7 +46,7 @@ func DefaultScopesForRole(role string) UserScopes {
 		CanDesktopControl:  false,
 		CanMemory:          false,
 		CanDevices:         false,
-		CanTakeover:        false,
+		CanTakeover:        true,
 		CanProactiveNotify: true,
 	}
 }
