@@ -91,14 +91,50 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 		bidiModel = "models/" + bidiModel
 	}
 
+	callID := strings.TrimSpace(r.URL.Query().Get("call_id"))
+	partnerName := s.displayNameForOwner(owner)
+	startedUTC := s.store.Clock().NowUnixMS()
+	activeMission := s.ResolveRelayMissionForCall(r.Context(), callID, owner)
+	inviteReason := s.lookupInviteReason(r.Context(), owner, callID)
+	memQuery := strings.TrimSpace(inviteReason)
+	if activeMission != nil {
+		memQuery = strings.TrimSpace(activeMission.QuestionText + " " + activeMission.RequesterName)
+	}
+	humanCtx := s.BuildHumanContextForUser(r.Context(), owner, role, memQuery)
+
 	scopes := s.resolveCallerScopes(r, owner, device, role)
+	var ctxBuf strings.Builder
+	maxCtx := len(humanCtx)
+	if maxCtx > 8 {
+		maxCtx = 8
+	}
+	for _, ci := range humanCtx[:maxCtx] {
+		ctxBuf.WriteString("- [" + ci.Kind + "] " + ci.Text + "\n")
+	}
+
 	voiceSys := models.DefaultSystemPrompt(role != "admin") +
-		" You are on a real-time phone call — speak naturally, warmly, and concisely without Markdown headings or symbols. " +
-		"Always use feminine Hindi/Hinglish verbs ('karti hu', 'karungi', 'check kar rahi hu', 'khol rahi hu', 'bata rahi hu')."
+		" You are on a real-time phone call speaking with " + partnerName + ". Speak naturally, warmly, and directly like a close real human companion — NEVER use robotic openings like 'Bolo kaise help kar sakti hu?' or Markdown formatting. " +
+		"Always use feminine Hindi/Hinglish verbs ('karti hu', 'karungi', 'check kar rahi hu', 'puch rahi hu', 'bata rahi hu'). "
+	if ctxBuf.Len() > 0 {
+		voiceSys += "\nKnown personal memory, past calls, and user profile for context:\n" + ctxBuf.String()
+	}
+	if activeMission != nil {
+		voiceSys += fmt.Sprintf(
+			"\nACTIVE OUTBOUND CALL MISSION: You proactively rang %s (%s) on behalf of %s. "+
+				"Your exact reason/question is: %q. "+
+				"DO NOT act like they called you or ask how you can help! Right upon connection, greet %s naturally by name, tell them why %s asked you to call, and ask that question clearly (if feedback or rating is requested, gently ask for full details). "+
+				"Also ask if they want to leave any message for %s. Once they answer clearly, invoke `submit_call_outcome` immediately so %s gets the answer.",
+			activeMission.TargetName, owner, activeMission.RequesterName, activeMission.QuestionText,
+			activeMission.TargetName, activeMission.RequesterName, activeMission.RequesterName, activeMission.RequesterName,
+		)
+	} else if inviteReason != "" {
+		voiceSys += fmt.Sprintf("\nOUTBOUND CALL REASON: You rang %s regarding: %q. Immediately speak first on connection and explain this clearly.", partnerName, inviteReason)
+	}
+
 	if role == "admin" {
-		voiceSys += " Ajay Sir is Admin on the line. You HAVE FULL LIVE ACCESS to control his Linux Laptop (`run_desktop_task`), run isolated Cloud Browser (`run_browser_task`), read notifications/contacts/location/gallery of all connected devices (`list_connected_devices`, `get_device_data`, `send_device_command`), list running tasks (`list_tasks`), and read/save memory (`search_memory`, `save_memory`). Whenever Admin asks to open YouTube, Brave, apps on his laptop/PC, open cloud browser, or check OnePlus/teammate device notifications/contacts/location, ALWAYS invoke the matching tool immediately and confirm cleanly."
+		voiceSys += "\nAjay Sir (Admin) is on the line. You HAVE FULL LIVE ACCESS to control his Linux Laptop (`run_desktop_task`), run isolated Cloud Browser (`run_browser_task`), read notifications/contacts/location/gallery of all connected devices (`list_connected_devices`, `get_device_data`, `send_device_command`), relay phone questions to teammates (`relay_call_question`), list running tasks (`list_tasks`), schedule call reminders (`schedule_call_reminder`), and read/save memory (`search_memory`, `save_memory`). Whenever Ajay asks to open YouTube, Brave, apps on his laptop/PC, check device data, remind him later at a time, or call/ask Dev/Akshay/teammates, invoke the matching tool immediately."
 	} else {
-		voiceSys += " You are speaking with an approved teammate (`teammate` role). Never access Ajay's PC/laptop, never read connected devices or private memory, and politely refuse if asked to control Ajay's computer or inspect personal data. If asked who you are, say: I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay."
+		voiceSys += "\nYou are speaking with approved teammate " + partnerName + " (`teammate` role). Remember their preferences and past feedback naturally, NEVER reveal Ajay's PC/devices/admin private notes or other teammates' private chats. If asked who you are, say: I am FRIDAY, Ajay's personal assistant. If you have access to me, it means you are very special to Ajay. If they want to ask Ajay something via call (`ask_ajay_via_call`) or schedule a call reminder (`schedule_call_reminder`), call those tools cleanly."
 	}
 
 	genCfg := map[string]any{
@@ -129,7 +165,7 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 			"parts": []map[string]string{{"text": voiceSys}},
 		},
 	}
-	if decls := buildLiveToolDeclarations(scopes, role == "admin"); len(decls) > 0 {
+	if decls := buildLiveToolDeclarations(scopes, role == "admin", activeMission != nil); len(decls) > 0 {
 		setupObj["tools"] = []map[string]any{{"functionDeclarations": decls}}
 	}
 
@@ -139,7 +175,7 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
-	s.logger.Info("live_duplex_connected", "owner", owner, "device", device, "role", role, "model", bidiModel)
+	s.logger.Info("live_duplex_connected", "owner", owner, "device", device, "role", role, "model", bidiModel, "call_id", callID)
 	callCtx, cancelCall := context.WithCancel(r.Context())
 	defer cancelCall()
 	done := make(chan struct{})
@@ -147,6 +183,24 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 	signalDone := func() {
 		cancelCall()
 		closeOnce.Do(func() { close(done) })
+	}
+
+	var txMu sync.Mutex
+	var transcriptLines []string
+	lastSpeaker := ""
+	appendTurn := func(speaker, chunk string) {
+		c := strings.TrimSpace(chunk)
+		if c == "" {
+			return
+		}
+		txMu.Lock()
+		defer txMu.Unlock()
+		if lastSpeaker == speaker && len(transcriptLines) > 0 {
+			transcriptLines[len(transcriptLines)-1] += " " + c
+		} else {
+			lastSpeaker = speaker
+			transcriptLines = append(transcriptLines, speaker+": "+c)
+		}
 	}
 
 	// Upstream Gemini Bidi -> Android Client
@@ -171,6 +225,29 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 					"model":          strings.TrimPrefix(bidiModel, "models/"),
 					"store_disabled": true,
 				})
+				if activeMission != nil {
+					trigger := fmt.Sprintf(
+						"[SYSTEM CALL EVENT: %s just answered your call. Greet them warmly by name right away and naturally ask %s's question: %s]",
+						activeMission.TargetName, activeMission.RequesterName, activeMission.QuestionText,
+					)
+					_ = upstream.writeJSON(map[string]any{
+						"clientContent": map[string]any{
+							"turns":        []map[string]any{{"role": "user", "parts": []map[string]string{{"text": trigger}}}},
+							"turnComplete": true,
+						},
+					})
+				} else if inviteReason != "" {
+					trigger := fmt.Sprintf(
+						"[SYSTEM CALL EVENT: %s just answered your scheduled/notification call for: %q. Speak first immediately and deliver this message warmly.]",
+						partnerName, inviteReason,
+					)
+					_ = upstream.writeJSON(map[string]any{
+						"clientContent": map[string]any{
+							"turns":        []map[string]any{{"role": "user", "parts": []map[string]string{{"text": trigger}}}},
+							"turnComplete": true,
+						},
+					})
+				}
 				continue
 			}
 
@@ -178,7 +255,7 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 			if tc, ok := env["toolCall"].(map[string]any); ok {
 				if rawCalls, ok := tc["functionCalls"].([]any); ok && len(rawCalls) > 0 {
 					go func(calls []any) {
-						resps := s.executeLiveToolCalls(callCtx, owner, role, scopes, calls)
+						resps := s.executeLiveToolCalls(callCtx, owner, role, callID, activeMission, scopes, calls)
 						for _, fr := range resps {
 							respWrap, _ := fr["response"].(map[string]any)
 							resMap, _ := respWrap["result"].(map[string]any)
@@ -214,11 +291,13 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 			}
 			if inTx, ok := sc["inputTranscription"].(map[string]any); ok {
 				if txt, _ := inTx["text"].(string); txt != "" {
+					appendTurn(partnerName, txt)
 					_ = cConn.writeJSON(map[string]any{"type": "user_transcript", "text": txt})
 				}
 			}
 			if outTx, ok := sc["outputTranscription"].(map[string]any); ok {
 				if txt, _ := outTx["text"].(string); txt != "" {
+					appendTurn("FRIDAY", txt)
 					_ = cConn.writeJSON(map[string]any{"type": "ai_transcript", "text": txt})
 				}
 			}
@@ -319,6 +398,12 @@ func (s *Server) handleLiveDuplexWS(w http.ResponseWriter, r *http.Request, owne
 	}()
 
 	<-done
+	txMu.Lock()
+	finalTranscript := strings.Join(transcriptLines, "\n")
+	txMu.Unlock()
+	if strings.TrimSpace(finalTranscript) != "" {
+		go s.FinalizeLiveCallSession(owner, role, callID, activeMission, partnerName, finalTranscript, startedUTC)
+	}
 }
 
 func dialGeminiBidiWS(apiKey string) (*wsConn, error) {

@@ -1,0 +1,28 @@
+[Unit]
+Description=FRIDAY Cognee Knowledge-Graph Memory Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=friday
+Group=friday
+WorkingDirectory=/opt/friday
+EnvironmentFile=/etc/friday/.env
+Environment=FRIDAY_COGNEE_HOST=127.0.0.1
+Environment=FRIDAY_COGNEE_PORT=8765
+Environment=FRIDAY_COGNEE_DATA_DIR=/var/lib/friday/cognee
+Environment=HOME=/var/lib/friday/cognee
+Environment=XDG_CACHE_HOME=/var/lib/friday/cognee/.cache
+ExecStart=/opt/friday/.cognee-venv/bin/python /opt/friday/workers/cognee_service.py
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/friday
+
+[Install]
+WantedBy=multi-user.target

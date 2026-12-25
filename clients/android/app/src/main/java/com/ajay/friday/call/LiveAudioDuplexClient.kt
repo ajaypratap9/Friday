@@ -18,6 +18,7 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.net.URLEncoder
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocket
@@ -45,6 +46,7 @@ class LiveAudioDuplexClient(
     private val bearerToken: String,
     private val sslFactory: SSLSocketFactory?,
     private val callbacks: LiveDuplexCallbacks,
+    private val callId: String = "",
 ) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
@@ -136,7 +138,9 @@ class LiveAudioDuplexClient(
 
     @SuppressLint("MissingPermission")
     private fun runLoop() {
-        val uri = URI(baseUrl.trimEnd('/') + "/v1/live/duplex")
+        val cidParam = callId.trim().takeIf { it.isNotEmpty() }
+            ?.let { "?call_id=${URLEncoder.encode(it, "UTF-8")}" } ?: ""
+        val uri = URI(baseUrl.trimEnd('/') + "/v1/live/duplex" + cidParam)
         val isTls = uri.scheme.equals("https", true) || uri.scheme.equals("wss", true)
         val port = if (uri.port > 0) uri.port else if (isTls) 443 else 80
         val rawSocket = Socket().apply {

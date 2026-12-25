@@ -12,7 +12,7 @@ import (
 	"github.com/ajay/friday/internal/tasks"
 )
 
-func buildLiveToolDeclarations(scopes UserScopes, isAdmin bool) []map[string]any {
+func buildLiveToolDeclarations(scopes UserScopes, isAdmin, hasActiveMission bool) []map[string]any {
 	var decls []map[string]any
 
 	if isAdmin && scopes.CanDesktopControl {
@@ -76,19 +76,69 @@ func buildLiveToolDeclarations(scopes UserScopes, isAdmin bool) []map[string]any
 					"required": []string{"device_id", "command"},
 				},
 			},
-			map[string]any{
-				"name":        "call_user",
-				"description": "Initiate a live incoming FRIDAY phone call to Ajay or a teammate (devkumar, akshaypratap).",
-				"parameters": map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"recipient": map[string]any{"type": "STRING", "description": "Username or name like 'ajay', 'devkumar', or 'akshaypratap'."},
-						"reason":    map[string]any{"type": "STRING", "description": "Short reason shown on the call notice."},
-					},
-					"required": []string{"recipient"},
-				},
-			},
 		)
+	}
+
+	if scopes.CanMemory || scopes.CanCall {
+		decls = append(decls, map[string]any{
+			"name":        "schedule_call_reminder",
+			"description": "Schedule a reminder at a requested date/time or relative time (e.g. 'kal 10:00', 'tomorrow 9am', 'today 18:30') so FRIDAY remembers and rings this user's phone right at that time.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"when_phrase": map[string]any{"type": "STRING", "description": "Natural date/time phrase like 'kal 10:00', 'tomorrow 09:30', or 'today 19:00'."},
+					"topic":       map[string]any{"type": "STRING", "description": "What FRIDAY should remind them about (e.g. meeting topic)."},
+				},
+				"required": []string{"when_phrase", "topic"},
+			},
+		})
+	}
+
+	if hasActiveMission {
+		decls = append(decls, map[string]any{
+			"name":        "submit_call_outcome",
+			"description": "Record the recipient's spoken answer, app rating/feedback, optional personal message, and whether they requested a callback, and immediately send the update to the requester.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"answer_summary":     map[string]any{"type": "STRING", "description": "Concise accurate answer or detailed feedback/rating from the recipient."},
+					"leave_message":      map[string]any{"type": "STRING", "description": "Optional extra personal message left for the requester."},
+					"callback_requested": map[string]any{"type": "BOOLEAN", "description": "True if the recipient wants FRIDAY to ring the requester back on a call."},
+				},
+				"required": []string{"answer_summary"},
+			},
+		})
+	}
+
+	if isAdmin && scopes.CanCall {
+		decls = append(decls, map[string]any{
+			"name":        "relay_call_question",
+			"description": "Call one teammate (devkumar or akshaypratap) or 'teammates' (all) on FRIDAY's phone call to ask a human question or collect feedback/rating and deliver their reply back to Ajay.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"recipient":       map[string]any{"type": "STRING", "description": "Target name/username ('devkumar', 'akshaypratap', or 'teammates')."},
+					"question":        map[string]any{"type": "STRING", "description": "Exact natural question or feedback request to ask on pickup."},
+					"callback_needed": map[string]any{"type": "BOOLEAN", "description": "True if Ajay wants a phone callback once they answer, else chat update."},
+				},
+				"required": []string{"recipient", "question"},
+			},
+		})
+	}
+
+	if !isAdmin && scopes.CanCall {
+		decls = append(decls, map[string]any{
+			"name":        "ask_ajay_via_call",
+			"description": "Call Ajay (admin) on his phone to ask him this teammate's question naturally and deliver Ajay's answer back cleanly.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"question":        map[string]any{"type": "STRING", "description": "Natural question for Ajay."},
+					"callback_needed": map[string]any{"type": "BOOLEAN", "description": "True to ring this teammate back once Ajay answers."},
+				},
+				"required": []string{"question"},
+			},
+		})
 	}
 
 	if isAdmin {
@@ -141,7 +191,8 @@ func buildLiveToolDeclarations(scopes UserScopes, isAdmin bool) []map[string]any
 
 func (s *Server) executeLiveToolCalls(
 	ctx context.Context,
-	owner, role string,
+	owner, role, callID string,
+	activeMission *RelayMission,
 	scopes UserScopes,
 	rawCalls []any,
 ) []map[string]any {
@@ -151,15 +202,15 @@ func (s *Server) executeLiveToolCalls(
 		if !ok {
 			continue
 		}
-		callID, _ := callMap["id"].(string)
+		fnCallID, _ := callMap["id"].(string)
 		name, _ := callMap["name"].(string)
 		args, _ := callMap["args"].(map[string]any)
 		if args == nil {
 			args = map[string]any{}
 		}
-		result := s.ExecuteLiveToolCall(ctx, owner, role, scopes, name, args)
+		result := s.ExecuteLiveToolCallForSession(ctx, owner, role, callID, activeMission, scopes, name, args)
 		responses = append(responses, map[string]any{
-			"id":       callID,
+			"id":       fnCallID,
 			"name":     name,
 			"response": map[string]any{"result": result},
 		})
@@ -171,6 +222,18 @@ func (s *Server) executeLiveToolCalls(
 func (s *Server) ExecuteLiveToolCall(
 	ctx context.Context,
 	owner, role string,
+	scopes UserScopes,
+	name string,
+	args map[string]any,
+) map[string]any {
+	return s.ExecuteLiveToolCallForSession(ctx, owner, role, "", nil, scopes, name, args)
+}
+
+// ExecuteLiveToolCallForSession runs a voice tool invocation with optional active call_id and relay mission context.
+func (s *Server) ExecuteLiveToolCallForSession(
+	ctx context.Context,
+	owner, role, callID string,
+	activeMission *RelayMission,
 	scopes UserScopes,
 	name string,
 	args map[string]any,
@@ -347,9 +410,99 @@ func (s *Server) ExecuteLiveToolCall(
 		if reason == "" {
 			reason = "Live FRIDAY priority call"
 		}
+		targets := s.ResolveRelayTargets(owner, role, recp)
+		if len(targets) > 0 && targets[0].Owner != owner {
+			m, inv, err := s.CreateRelayMission(ctx, owner, "thread-proactive", targets[0], reason, false)
+			if err == nil {
+				return map[string]any{"ok": true, "mission_id": m.MissionID, "target_owner": targets[0].Owner, "target_label": targets[0].DisplayName, "call_invite": inv}
+			}
+		}
 		targetOwner, targetLabel := s.resolveCallRecipient(owner, role, recp)
 		res := s.InitiateProactiveOutreach(ctx, targetOwner, "thread-proactive", reason, true, reason)
 		return map[string]any{"ok": true, "target_owner": targetOwner, "target_label": targetLabel, "call_invite": res["call_invite"]}
+
+	case "relay_call_question":
+		if !isAdmin || !scopes.CanCall {
+			return map[string]any{"ok": false, "error": "scope_denied"}
+		}
+		recp := strArg("recipient")
+		question := strArg("question")
+		if question == "" {
+			return map[string]any{"ok": false, "error": "question is required"}
+		}
+		cb, _ := args["callback_needed"].(bool)
+		targets := s.ResolveRelayTargets(owner, role, recp)
+		if len(targets) == 0 {
+			return map[string]any{"ok": false, "error": "no matching teammate found for " + recp}
+		}
+		var launched []map[string]any
+		for _, tgt := range targets {
+			m, inv, err := s.CreateRelayMission(ctx, owner, "thread-proactive", tgt, question, cb)
+			if err == nil {
+				launched = append(launched, map[string]any{
+					"mission_id": m.MissionID, "target_owner": tgt.Owner, "target_name": tgt.DisplayName, "call_id": inv.CallID,
+				})
+			}
+		}
+		return map[string]any{"ok": len(launched) > 0, "relays": launched}
+
+	case "ask_ajay_via_call":
+		if isAdmin || !scopes.CanCall {
+			return map[string]any{"ok": false, "error": "only teammates use ask_ajay_via_call"}
+		}
+		question := strArg("question")
+		if question == "" {
+			return map[string]any{"ok": false, "error": "question is required"}
+		}
+		cb, _ := args["callback_needed"].(bool)
+		targets := s.ResolveRelayTargets(owner, role, "ajay")
+		if len(targets) == 0 {
+			return map[string]any{"ok": false, "error": "admin target not configured"}
+		}
+		m, inv, err := s.CreateRelayMission(ctx, owner, "thread-proactive", targets[0], question, cb)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{"ok": true, "mission_id": m.MissionID, "target_name": targets[0].DisplayName, "call_id": inv.CallID}
+
+	case "submit_call_outcome":
+		mission := activeMission
+		if mission == nil {
+			mission = s.ResolveRelayMissionForCall(ctx, callID, owner)
+		}
+		if mission == nil {
+			return map[string]any{"ok": false, "error": "no active relay mission for this call"}
+		}
+		ans := strArg("answer_summary")
+		note := strArg("leave_message")
+		cb, _ := args["callback_requested"].(bool)
+		doneM, err := s.CompleteRelayMission(ctx, mission.MissionID, ans, note, "", cb)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{"ok": true, "mission_id": doneM.MissionID, "delivered_to": doneM.RequesterName}
+
+	case "schedule_call_reminder":
+		if !scopes.CanMemory && !scopes.CanCall {
+			return map[string]any{"ok": false, "error": "scope_denied"}
+		}
+		whenPhrase := strArg("when_phrase")
+		topic := strArg("topic")
+		if whenPhrase == "" {
+			whenPhrase = "today 18:00"
+		}
+		res, err := s.ScheduleCallReminder(ctx, owner, whenPhrase, topic)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		var schedID, schedState string
+		var nextFire int64
+		if res.Schedule != nil {
+			schedID = res.Schedule.ScheduleID
+			schedState = res.Schedule.State
+			nextFire = res.Schedule.NextFireUTC
+		}
+		return map[string]any{"ok": true, "schedule_id": schedID, "reminder_id": schedID, "state": schedState, "next_fire_utc": nextFire, "topic": topic}
 
 	default:
 		return map[string]any{"ok": false, "error": "unknown tool: " + name}

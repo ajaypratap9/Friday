@@ -659,7 +659,7 @@ fun FridayAdminShell(
         }
     }
 
-    fun startRealVoiceCall() {
+    fun startRealVoiceCall(activeCallId: String = "") {
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
             multiPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
@@ -669,7 +669,7 @@ fun FridayAdminShell(
         duplexConnected = false
         if (useLiveServer && !offlineMode && hasMic) {
             callAudioSnapshot = callController.startCall(
-                sessionId = "LIVE-${System.currentTimeMillis()}",
+                sessionId = activeCallId.ifBlank { "LIVE-${System.currentTimeMillis()}" },
                 micPermitted = true,
                 startMuted = false,
             )
@@ -679,6 +679,7 @@ fun FridayAdminShell(
                 baseUrl = session.coordinatorUrl,
                 bearerToken = session.accessToken,
                 sslFactory = liveTransport.sslSocketFactoryOrNull(),
+                callId = activeCallId,
                 callbacks = LiveDuplexCallbacks(
                     onReady = { m ->
                         scope.launch {
@@ -861,7 +862,7 @@ fun FridayAdminShell(
                         mediaTicket = claimed.mediaTicket,
                     )
                     activeScreen = FridayScreen.CALL
-                    startRealVoiceCall()
+                    startRealVoiceCall(cid)
                 }
                 .onFailure { err ->
                     NotificationHelper.cancelCallInviteNotification(context)

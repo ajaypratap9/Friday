@@ -129,6 +129,7 @@ type Server struct {
 	auth         Authenticator
 	accounts     []AdminLoginConfig
 	updates      *updateManager
+	cognee       *memory.CogneeClient
 	logger       *slog.Logger
 	shuttingDown atomic.Bool
 	mux          *http.ServeMux
@@ -145,7 +146,12 @@ func (s *Server) SetModelRouter(r *models.Router) {
 	s.live = models.NewLiveSessionService(r, s.store.Clock())
 }
 
-// SetAdminLoginConfig registers server-side admin credentials for pre-created account login.
+// SetCogneeClient attaches or replaces the optional Cognee knowledge-graph sidecar client.
+func (s *Server) SetCogneeClient(c *memory.CogneeClient) {
+	if c != nil {
+		s.cognee = c
+	}
+}
 func (s *Server) SetAdminLoginConfig(cfg AdminLoginConfig) {
 	if cfg.Role == "" {
 		cfg.Role = "admin"
@@ -189,6 +195,7 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		live:    models.NewLiveSessionService(nil, st.Clock()),
 		auth:    authenticator,
 		updates: newUpdateManager(updatesDir),
+		cognee:  memory.NewCogneeClient(""),
 		logger:  logger,
 		mux:     http.NewServeMux(),
 	}
@@ -271,6 +278,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/alerts/signals", s.requireAdmin(s.handleIngestSignal))
 	s.mux.HandleFunc("GET /v1/calls", s.requireAdmin(s.handleListCalls))
 	s.mux.HandleFunc("GET /v1/calls/pending", s.requireAuthWithRole(s.handlePendingCalls))
+	s.mux.HandleFunc("GET /v1/calls/transcripts", s.requireAuthWithRole(s.handleListCallTranscripts))
+	s.mux.HandleFunc("GET /v1/relays", s.requireAuthWithRole(s.handleListRelays))
+	s.mux.HandleFunc("GET /v1/profiles", s.requireAdmin(s.handleListBehaviorProfiles))
 	s.mux.HandleFunc("POST /v1/calls", s.requireAdmin(s.handleCreateCallInvite))
 	s.mux.HandleFunc("POST /v1/calls/{id}/accept", s.requireAuth(s.handleAcceptCall))
 	s.mux.HandleFunc("POST /v1/calls/{id}/decline", s.requireAuth(s.handleDeclineCall))

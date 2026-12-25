@@ -46,7 +46,7 @@ func (s *Server) ProactiveDaemonTick(ctx context.Context) {
 			continue
 		}
 		for _, rem := range delivered {
-			shouldCall := containsAny(strings.ToLower(rem.MessageText), "call", "urgent", "ring", "priority", "phone")
+			shouldCall := containsAny(strings.ToLower(rem.MessageText), "call", "urgent", "ring", "priority", "phone", "meeting", "yaad", "reminder")
 			_ = s.InitiateProactiveOutreach(ctx, owner, "thread-proactive", rem.MessageText, shouldCall, rem.MessageText)
 		}
 	}

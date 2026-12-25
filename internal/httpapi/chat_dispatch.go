@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ajay/friday/internal/calls"
 	"github.com/ajay/friday/internal/chat"
 	"github.com/ajay/friday/internal/memory"
 	"github.com/ajay/friday/internal/policy"
@@ -143,8 +145,88 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		})
 	}
 
+	// Cross-user human relay call (Admin -> Dev/Akshay/teammates OR Teammate -> Ajay)
+	if decided.Route == "relay_call" && scopes.CanCall {
+		targets := s.ResolveRelayTargets(owner, role, prompt)
+		if len(targets) == 0 && !isAdmin {
+			targets = s.ResolveRelayTargets(owner, role, "ajay")
+		}
+		if len(targets) == 0 {
+			reply := "Kis person ko call karke puchna hai ye clear nahi hua — kripya Dev Kumar, Akshay, ya teammates ka naam likhein."
+			aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-relay", reply)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"request_id": reqID, "action_type": "chat", "intent_summary": "relay_target_missing",
+				"reply_text": reply, "model": "friday-relay", "role": role, "browser_active": false,
+				"user_message": userMsg, "ai_message": aiMsg,
+			})
+			return
+		}
+		q := strings.TrimSpace(decided.Goal)
+		if q == "" {
+			q = prompt
+		}
+		var relays []RelayMission
+		var invites []calls.CallRecord
+		var names []string
+		for _, tgt := range targets {
+			m, inv, err := s.CreateRelayMission(r.Context(), owner, threadID, tgt, q, false)
+			if err == nil {
+				relays = append(relays, m)
+				invites = append(invites, inv)
+				names = append(names, tgt.DisplayName)
+			}
+		}
+		reply := fmt.Sprintf("%s ko call laga rahi hu — pickup hote hi main unse puch kar aapko isi chat mein exact reply bata dungi.", strings.Join(names, ", "))
+		aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-relay", reply)
+		if !in.PrivateSession {
+			go s.analyzeAndPersistBehaviorAndCognee(context.Background(), owner, role, "Relay Request", "Asked "+strings.Join(names, ", ")+": "+q)
+		}
+		var firstInvite any
+		if len(invites) > 0 {
+			firstInvite = invites[0]
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"request_id":     reqID,
+			"action_type":    "relay_call",
+			"intent_summary": "relay_call",
+			"reply_text":     reply,
+			"model":          "friday-relay",
+			"role":           role,
+			"browser_active": false,
+			"relays":         relays,
+			"call_invite":    firstInvite,
+			"call_invites":   invites,
+			"user_message":   userMsg,
+			"ai_message":     aiMsg,
+		})
+		return
+	}
+
 	// Self-initiated proactive call or admin-initiated call to self / teammate ("call me" / "devkumar ko call karo")
 	if decided.Route == "proactive_call" && scopes.CanCall {
+		extTargets := s.ResolveRelayTargets(owner, role, prompt)
+		if len(extTargets) > 0 && extTargets[0].Owner != owner {
+			m, inv, mErr := s.CreateRelayMission(r.Context(), owner, threadID, extTargets[0], prompt, false)
+			if mErr == nil {
+				reply := fmt.Sprintf("%s ko call laga rahi hu — pickup ke baad main aapko yahin update dungi.", extTargets[0].DisplayName)
+				aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-relay", reply)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"request_id":     reqID,
+					"action_type":    "relay_call",
+					"intent_summary": "relay_call",
+					"target_owner":   extTargets[0].Owner,
+					"reply_text":     reply,
+					"model":          "friday-relay",
+					"role":           role,
+					"browser_active": false,
+					"relays":         []RelayMission{m},
+					"call_invite":    inv,
+					"user_message":   userMsg,
+					"ai_message":     aiMsg,
+				})
+				return
+			}
+		}
 		targetOwner, targetLabel := s.resolveCallRecipient(owner, role, prompt)
 		outThread := threadID
 		if targetOwner != owner {
@@ -297,34 +379,14 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 	}
 
 	// Inject persistent memory facts & thread-bound prior image/document context cleanly.
-	if scopes.CanMemory && !in.PrivateSession {
-		if memRes, err := s.memory.Search(r.Context(), memory.QueryInput{Owner: owner, Query: prompt}); err == nil && len(memRes.Hits) > 0 {
-			max := len(memRes.Hits)
-			if max > 4 {
-				max = 4
-			}
-			for _, h := range memRes.Hits[:max] {
-				raw.ContextItems = append(raw.ContextItems, policy.ContextItem{
-					Kind:      "fact",
-					DataClass: policy.DataShared,
-					Text:      h.Record.ContentText,
-					SourceRef: h.Record.SourceRef,
-				})
-			}
-		} else if recentMem, err := s.memory.Search(r.Context(), memory.QueryInput{Owner: owner, Query: ""}); err == nil && len(recentMem.Hits) > 0 {
-			max := len(recentMem.Hits)
-			if max > 4 {
-				max = 4
-			}
-			for _, h := range recentMem.Hits[:max] {
-				raw.ContextItems = append(raw.ContextItems, policy.ContextItem{
-					Kind:      "fact",
-					DataClass: policy.DataShared,
-					Text:      h.Record.ContentText,
-					SourceRef: h.Record.SourceRef,
-				})
-			}
+	// Inject Cognee knowledge graph, behavioral user dossier, past voice calls, relay outcomes, & SQLite memory strictly scoped by role!
+	if !in.PrivateSession {
+		humanItems := s.BuildHumanContextForUser(r.Context(), owner, role, prompt)
+		maxHuman := len(humanItems)
+		if maxHuman > 12 {
+			maxHuman = 12
 		}
+		raw.ContextItems = append(raw.ContextItems, humanItems[:maxHuman]...)
 	}
 
 	// Feed multi-turn conversation history (including prior image/file notes) into Gemini/Groq context!
@@ -375,8 +437,8 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 	}
 	aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, tag, res.VisibleText)
 
-	// Persist visual attachment digest & durable user memory asynchronously (never on Private Session or Teammate).
-	if isAdmin && !in.PrivateSession && scopes.CanMemory && res.ErrorCode == "" && strings.TrimSpace(res.VisibleText) != "" {
+	// Persist visual attachment digest, Cognee graph facts, and behavioral analysis per-user (Admin + Dev Kumar + Akshay) when not Private Session.
+	if !in.PrivateSession && res.ErrorCode == "" && strings.TrimSpace(res.VisibleText) != "" {
 		if len(in.Attachments) > 0 {
 			attSummary := firstAttachmentName
 			if attSummary == "" {
@@ -386,16 +448,21 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 			if len(replyDigest) > 420 {
 				replyDigest = replyDigest[:420] + "..."
 			}
+			factText := "Shared file/image '" + attSummary + "' in chat (" + prompt + "): " + replyDigest
 			_, _ = s.memory.Write(r.Context(), memory.WriteInput{
 				Owner:       owner,
 				RecordType:  memory.TypeEpisode,
 				Project:     "chat:" + threadID,
 				Sensitivity: policy.DataShared,
-				ContentText: "Shared " + attSummary + " in chat: " + replyDigest,
+				ContentText: factText,
 				SourceRef:   "chat:" + threadID,
 			})
-		} else if s.isLiveModelMode() && len(prompt) >= 18 {
-			s.extractAndSaveMemoryAsync(owner, threadID, prompt, res.VisibleText)
+			go s.analyzeAndPersistBehaviorAndCognee(context.Background(), owner, role, "File & Chat ("+attSummary+")", "User: "+prompt+"\nFile/Image: "+attSummary+"\nFRIDAY Summary: "+replyDigest)
+		} else {
+			if s.isLiveModelMode() && len(prompt) >= 18 {
+				s.extractAndSaveMemoryAsync(owner, threadID, prompt, res.VisibleText)
+			}
+			go s.analyzeAndPersistBehaviorAndCognee(context.Background(), owner, role, "Chat", "User ("+s.displayNameForOwner(owner)+"): "+prompt+"\nFRIDAY: "+res.VisibleText)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -486,8 +553,18 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 	}
 	forceTask := strings.EqualFold(explicitPurpose, "task_dispatch")
 
+	// Check cross-user human relay call cues FIRST (e.g. "dev ko call karke pucho...", "teammates se pucho...", "ajay se pucho...")
+	callerRole := "teammate"
+	if isAdmin {
+		callerRole = "admin"
+	}
+	relayTargets := s.ResolveRelayTargets(owner, callerRole, prompt)
+	if !forceTask && len(relayTargets) > 0 && isRelayQuestionCue(lower) {
+		return intentDecision{Route: "relay_call", Goal: prompt}
+	}
+
 	// Fast proactive call cue (self or teammate call request)
-	if containsAny(lower, "call me right now", "call me now", "mujhe call", "teammate ko call", "devkumar ko call", "dev kumar ko call", "dev ko call", "akshay ko call", "akshaypratap ko call", "call dev", "call akshay", "phone me now", "mobile par call", "phone par call", "call my mobile", "call my phone", "call on my mobile", "call on my phone", "ring my phone") {
+	if containsAny(lower, "call me right now", "call me now", "mujhe call", "teammate ko call", "teammates ko call", "devkumar ko call", "dev kumar ko call", "dev ko call", "akshay ko call", "akshaypratap ko call", "call dev", "call akshay", "call ajay", "ajay ko call", "phone me now", "mobile par call", "phone par call", "call my mobile", "call my phone", "call on my mobile", "call on my phone", "ring my phone") {
 		return intentDecision{Route: "proactive_call", Goal: prompt}
 	}
 	// Explicit memory save cue
@@ -512,12 +589,13 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 	// Live LLM zero-hardcoding intent classification via Gemini
 	clfPrompt := "Classify this user message into ONE JSON object only (no markdown).\n" +
 		"Routes:\n" +
+		`- "relay_call": User explicitly wants FRIDAY to place a LIVE phone call right now to ask another person (Dev Kumar, Akshay, all teammates, or Ajay) a question or collect feedback/rating and report back. NEVER use this for questions asking about PAST calls or past feedback (e.g. 'kal dev se kya baat hui thi?' MUST use 'chat').` + "\n" +
 		`- "desktop": User wants FRIDAY to control their laptop/PC screen, open or operate Linux apps (Brave, Chrome, YouTube on PC, Files, Terminal, VS Code, Calculator, system UI, cursor, keyboard, folders, notifications on PC), or do ANY task on their computer/laptop.` + "\n" +
 		`- "browser": User wants an isolated Cloud Browser task (browsing websites, searching the web in cloud browser, filling web forms in cloud browser) when laptop/PC desktop isn't requested.` + "\n" +
 		`- "proactive_call": User explicitly wants FRIDAY to ring/call their phone right now.` + "\n" +
-		`- "chat": Normal conversation, Q&A, coding help, formula, explaining an image/file, or follow-up questions in chat.` + "\n" +
+		`- "chat": Normal conversation, Q&A, memory recall about past calls/conversations, coding help, formula, explaining an image/file, or follow-up questions in chat.` + "\n" +
 		`Note: Manual Tasks tab requests always prefer "desktop" unless specifically requesting cloud browser.` + "\n" +
-		`Return JSON: {"route":"chat|browser|desktop|proactive_call","goal":"clean imperative goal","target_url":"optional https://... if explicitly mentioned"}` + "\n" +
+		`Return JSON: {"route":"chat|browser|desktop|proactive_call|relay_call","goal":"clean imperative goal","target_url":"optional https://... if explicitly mentioned"}` + "\n" +
 		"User message: " + prompt
 
 	res := s.router.Route(ctx, policy.RawModelRequest{
@@ -550,6 +628,17 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 
 func (s *Server) isLiveModelMode() bool {
 	return s.router != nil && s.router.Mode() == "live"
+}
+
+func isRelayQuestionCue(lower string) bool {
+	return containsAny(lower,
+		"se pucho", "se pooch", "se poocho", "se puchna", "se puch",
+		"ko pucho", "ko pooch", "ko call", "se call", "call karke", "call krke",
+		"ask dev", "ask akshay", "ask ajay", "ask sir", "ask teammate", "ask teammates",
+		"call dev", "call akshay", "call ajay", "call teammate", "call teammates",
+		"puch ke batao", "puchke batao", "puch kar batao", "pooch ke batao",
+		"rating lo", "rating lena", "rating leke", "feedback lo", "feedback lena",
+	)
 }
 
 func isRestrictedPrivateOrHostPrompt(prompt string) bool {
