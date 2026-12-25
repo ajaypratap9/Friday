@@ -1,0 +1,173 @@
+{
+  "release_candidate": "friday-personal-v1.0-rc16",
+  "git_revision": "37d4013",
+  "scope": "single-owner personal environment (ADR 0001)",
+  "debug_bypasses_removed_in_release_config": true,
+  "channels": {
+    "native_linux_package": {
+      "unit": "packaging/linux/friday-user.service",
+      "installer": "packaging/linux/install.sh",
+      "uninstaller": "packaging/linux/uninstall.sh"
+    },
+    "android_apks": [
+      {
+        "artifact": "clients/android/app/build/outputs/apk/admin/debug/app-admin-debug.apk",
+        "bytes": 16963684,
+        "sha256": "1e37bd6a2929e1509db0bbb101ab7ea44ff2265b16eef7f4b57383f5daf5d0af"
+      },
+      {
+        "artifact": "clients/android/app/build/outputs/apk/teammate/debug/app-teammate-debug.apk",
+        "bytes": 16980034,
+        "sha256": "74ba0037d9141a7de2c551e349fd380e98bfd535fc68e7e8175c84cdc3a47592"
+      }
+    ],
+    "optional_os_image": {
+      "config": "packaging/image/friday-os-image.conf",
+      "ai_off_verifier": "packaging/image/verify-ai-off-boot.sh",
+      "separate_from_native_package": true
+    }
+  },
+  "dependencies": {
+    "go_modules": [
+      {
+        "module": "github.com/dustin/go-humanize",
+        "version": "v1.1.0"
+      },
+      {
+        "module": "github.com/google/pprof",
+        "version": "v0.0.0-20261016150608-1facf8f91b50"
+      },
+      {
+        "module": "github.com/google/uuid",
+        "version": "v1.6.0"
+      },
+      {
+        "module": "github.com/hashicorp/golang-lru/v2",
+        "version": "v2.0.7"
+      },
+      {
+        "module": "github.com/mattn/go-isatty",
+        "version": "v0.0.24"
+      },
+      {
+        "module": "github.com/ncruces/go-strftime",
+        "version": "v1.1.0"
+      },
+      {
+        "module": "github.com/remyoudompheng/bigfft",
+        "version": "v0.0.0-20230129092748-24d4a6f8daec"
+      },
+      {
+        "module": "golang.org/x/mod",
+        "version": "v0.42.0"
+      },
+      {
+        "module": "golang.org/x/sync",
+        "version": "v0.24.0"
+      },
+      {
+        "module": "golang.org/x/sys",
+        "version": "v0.49.0"
+      },
+      {
+        "module": "golang.org/x/tools",
+        "version": "v0.52.0"
+      },
+      {
+        "module": "modernc.org/cc/v4",
+        "version": "v4.30.6-0.20261101114202-1b9d1a076f6b"
+      },
+      {
+        "module": "modernc.org/ccgo/v4",
+        "version": "v4.38.1"
+      },
+      {
+        "module": "modernc.org/fileutil",
+        "version": "v1.4.0"
+      },
+      {
+        "module": "modernc.org/gc/v2",
+        "version": "v2.6.5"
+      },
+      {
+        "module": "modernc.org/gc/v3",
+        "version": "v3.2.0"
+      },
+      {
+        "module": "modernc.org/goabi0",
+        "version": "v0.2.0"
+      },
+      {
+        "module": "modernc.org/libc",
+        "version": "v1.80.1"
+      },
+      {
+        "module": "modernc.org/mathutil",
+        "version": "v1.7.1"
+      },
+      {
+        "module": "modernc.org/memory",
+        "version": "v1.12.1"
+      },
+      {
+        "module": "modernc.org/opt",
+        "version": "v0.2.0"
+      },
+      {
+        "module": "modernc.org/sortutil",
+        "version": "v1.2.1"
+      },
+      {
+        "module": "modernc.org/sqlite",
+        "version": "v1.64.0"
+      },
+      {
+        "module": "modernc.org/strutil",
+        "version": "v1.2.1"
+      },
+      {
+        "module": "modernc.org/token",
+        "version": "v1.1.0"
+      }
+    ],
+    "rust": {
+      "crate": "friday-linux",
+      "version": "0.1.0",
+      "license": "MIT",
+      "external_crates": 0
+    },
+    "node_workers": [
+      {
+        "package": "playwright-core",
+        "version": "^1.49.1",
+        "scope": "dependencies"
+      },
+      {
+        "package": "@types/node",
+        "version": "^22.10.0",
+        "scope": "devDependencies"
+      },
+      {
+        "package": "typescript",
+        "version": "^5.7.2",
+        "scope": "devDependencies"
+      }
+    ],
+    "android_versions": {
+      "agp": "9.4.1",
+      "kotlin": "2.2.10",
+      "ksp": "2.2.10-2.0.2",
+      "coreKtx": "1.15.0",
+      "lifecycleRuntimeKtx": "2.8.7",
+      "activityCompose": "1.10.0",
+      "composeBom": "2025.02.00",
+      "room": "2.7.1",
+      "coroutines": "1.10.1",
+      "junit": "4.13.2",
+      "robolectric": "4.14.1",
+      "androidxTestCore": "1.6.1",
+      "androidxTestExtJunit": "1.2.1",
+      "androidxTestRunner": "1.6.2"
+    }
+  }
+}

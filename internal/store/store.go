@@ -81,6 +81,9 @@ type RestoreReport struct {
 	GrantsRevoked      int64 `json:"grants_revoked"`
 	OutboxCancelled    int64 `json:"outbox_cancelled"`
 	TombstonesPurged   int64 `json:"tombstones_purged"`
+	SchedulesDisabled  int64 `json:"schedules_disabled"`
+	GraphsDisabled     int64 `json:"graphs_disabled"`
+	CallsExpired       int64 `json:"calls_expired"`
 }
 
 // Store serializes SQLite writes on a single connection while allowing bounded concurrent reads.
@@ -544,6 +547,47 @@ func RestoreAndVerify(ctx context.Context, backupPath, targetPath string, clk cl
 	}
 	rep.TombstonesPurged, _ = r4.RowsAffected()
 
+	// Disable scheduled/reviewed learned recipes cleanly so restore never auto-runs stale routines (R22).
+	if hasTableInTx(ctx, tx, "learned_recipes") {
+		r5, err := tx.ExecContext(
+			ctx,
+			`UPDATE learned_recipes SET status = 'disabled', approved_grant_digest = '', updated_utc = ?
+			 WHERE status IN ('scheduled', 'reviewed')`,
+			now,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			return rep, err
+		}
+		rep.SchedulesDisabled, _ = r5.RowsAffected()
+	}
+
+	// Freeze active/planned specialist orchestration graphs until owner reconciles after restore.
+	if hasTableInTx(ctx, tx, "work_graphs") {
+		r6, err := tx.ExecContext(
+			ctx,
+			`UPDATE work_graphs SET status = 'disabled', orchestration_disabled = 1, active_heavy_workers = 0, updated_utc = ?
+			 WHERE status IN ('planned', 'running', 'paused_budget')`,
+			now,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			return rep, err
+		}
+		rep.GraphsDisabled, _ = r6.RowsAffected()
+	}
+
+	// Expire any stale in-flight incoming call invitations so restore does not phantom-ring.
+	r7, err := tx.ExecContext(
+		ctx,
+		`UPDATE calls SET state = 'expired' WHERE state IN ('offered', 'claimed')`,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return rep, err
+	}
+	rep.CallsExpired, _ = r7.RowsAffected()
+
 	if err := tx.Commit(); err != nil {
 		return rep, err
 	}
@@ -551,4 +595,12 @@ func RestoreAndVerify(ctx context.Context, backupPath, targetPath string, clk cl
 	_ = restored.reader.QueryRowContext(ctx, `SELECT count(*) FROM tasks`).Scan(&rep.TasksRestored)
 	_ = restored.reader.QueryRowContext(ctx, `SELECT count(*) FROM steps`).Scan(&rep.StepsRestored)
 	return rep, nil
+}
+
+func hasTableInTx(ctx context.Context, tx *sql.Tx, name string) bool {
+	var c int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&c); err != nil {
+		return false
+	}
+	return c > 0
 }

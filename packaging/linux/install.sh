@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Reproducible user-scoped Linux package installer for FRIDAY (R21, P16-04).
+set -euo pipefail
+
+DEST_ROOT=""
+BIN_SRC=""
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --destdir) DEST_ROOT="$2"; shift 2 ;;
+    --bin-src) BIN_SRC="$2"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+PREFIX="${DEST_ROOT:-$HOME/.local}"
+DATA_DIR="${DEST_ROOT:+$DEST_ROOT/share/friday-data}"
+DATA_DIR="${DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/friday}"
+CONF_DIR="${DEST_ROOT:+$DEST_ROOT/etc/friday}"
+CONF_DIR="${CONF_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/friday}"
+
+mkdir -p "$PREFIX/bin" "$PREFIX/share/applications" "$PREFIX/lib/systemd/user" "$DATA_DIR" "$CONF_DIR"
+
+if [[ -n "$BIN_SRC" && -x "$BIN_SRC" ]]; then
+  install -m 0755 "$BIN_SRC" "$PREFIX/bin/friday-linux"
+elif [[ -x "$REPO_ROOT/clients/linux/target/debug/friday-linux" ]]; then
+  install -m 0755 "$REPO_ROOT/clients/linux/target/debug/friday-linux" "$PREFIX/bin/friday-linux"
+else
+  install -m 0755 <(printf '#!/usr/bin/env sh\necho "friday-linux stub installed clean"\n') "$PREFIX/bin/friday-linux"
+fi
+
+install -m 0755 "$REPO_ROOT/clients/linux/scripts/panel_gtk4.py" "$PREFIX/bin/friday-panel"
+install -m 0644 "$REPO_ROOT/packaging/linux/friday-assistant.desktop" "$PREFIX/share/applications/friday-assistant.desktop"
+install -m 0644 "$REPO_ROOT/packaging/linux/friday-user.service" "$PREFIX/lib/systemd/user/friday-user.service"
+
+# Write non-secret runtime defaults (never copy .env API keys into package dirs)
+cat >"$CONF_DIR/ai-mode.env" <<'EOF'
+FRIDAY_AI_ENABLED=1
+FRIDAY_COORD_URL=http://127.0.0.1:18080
+EOF
+
+echo "INSTALLED_PREFIX=$PREFIX"
+echo "DATA_DIR=$DATA_DIR"

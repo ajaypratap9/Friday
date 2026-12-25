@@ -1,0 +1,18 @@
+[Unit]
+Description=FRIDAY Personal Desktop Panel & Wake Session (Optional AI Activation)
+Documentation=file:///usr/share/doc/friday/recovery.md
+# Never block ordinary login or desktop boot on network availability
+After=graphical-session.target
+ConditionPathExists=!%E/friday/ai-disabled
+ConditionPathExists=!/etc/friday/ai-disabled
+
+[Service]
+Type=simple
+Environment=FRIDAY_AI_ENABLED=1
+ExecStart=%h/.local/bin/friday-linux panel-session
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=default.target

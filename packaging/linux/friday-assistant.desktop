@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FRIDAY Personal Assistant
+Comment=Local wake, command palette, file actions, and safe desktop assistant
+Exec=friday-panel
+Icon=friday-profile
+Terminal=false
+Categories=Utility;Accessibility;
+StartupNotify=true
+Keywords=assistant;voice;friday;panel;
