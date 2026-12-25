@@ -1,0 +1,17 @@
+[Unit]
+Description=FRIDAY Linux PC Agent (Desktop Control, Claims & Wake Word)
+After=graphical-session.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/friday-pc-agent
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=8s
+
+[Install]
+WantedBy=default.target

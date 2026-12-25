@@ -13,9 +13,35 @@ export interface AgentLaunchArgs {
   token: string;
 }
 
+export interface InteractiveDomNode {
+  id: number;
+  tag: string;
+  role: string;
+  label: string;
+  value: string;
+  cx: number;
+  cy: number;
+  px: number;
+  py: number;
+}
+
 export interface VisionBrowserStep {
   thought?: string;
-  action: "goto" | "move" | "click" | "type" | "key" | "scroll" | "back" | "refresh" | "wait" | "done" | "error";
+  action:
+    | "goto"
+    | "move"
+    | "click"
+    | "click_element"
+    | "type"
+    | "type_element"
+    | "key"
+    | "scroll"
+    | "back"
+    | "refresh"
+    | "wait"
+    | "done"
+    | "error";
+  id?: number;
   url?: string;
   x?: number;
   y?: number;
@@ -25,6 +51,7 @@ export interface VisionBrowserStep {
   key?: string;
   delta?: number;
   seconds?: number;
+  verification_evidence?: string;
   summary?: string;
   status?: string;
 }
@@ -35,11 +62,12 @@ export function normalizeGridToViewport(coord: number, dimension: number): numbe
 }
 
 export function extractDirectUrlFromPrompt(prompt: string, explicitUrl: string): string {
+  const cleanUrl = (u: string) => u.trim().replace(/[.,;:!?)}\]]+$/, "");
   if (explicitUrl && /^https?:\/\//i.test(explicitUrl.trim())) {
-    return explicitUrl.trim();
+    return cleanUrl(explicitUrl);
   }
   const m = /https?:\/\/[^\s<>"']+/i.exec(prompt);
-  if (m?.[0]) return m[0];
+  if (m?.[0]) return cleanUrl(m[0]);
   return "https://duckduckgo.com";
 }
 
@@ -159,15 +187,107 @@ async function clickVisualCursor(page: Page, x: number, y: number): Promise<void
   await page.waitForTimeout(200);
 }
 
-async function pushFrame(args: AgentLaunchArgs, page: Page, statusText: string): Promise<string> {
+async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> {
+  try {
+    return await page.evaluate(() => {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 760;
+      const selectors = [
+        "input",
+        "textarea",
+        "select",
+        "button",
+        "a[href]",
+        '[role="button"]',
+        '[role="link"]',
+        '[role="textbox"]',
+        '[role="searchbox"]',
+        '[contenteditable="true"]',
+        "ytd-video-renderer a#video-title",
+      ];
+      const seen = new Set<Element>();
+      const out: Array<{
+        id: number;
+        tag: string;
+        role: string;
+        label: string;
+        value: string;
+        cx: number;
+        cy: number;
+        px: number;
+        py: number;
+      }> = [];
+      let nextId = 1;
+      for (const el of document.querySelectorAll(selectors.join(","))) {
+        if (seen.has(el) || (el as HTMLElement).closest("#friday-ai-cursor-root")) continue;
+        seen.add(el);
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 8 || rect.height < 8) continue;
+        if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) continue;
+        const style = window.getComputedStyle(el);
+        if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") continue;
+        const h = el as HTMLInputElement;
+        const rawLabel =
+          el.getAttribute("aria-label") ||
+          el.getAttribute("placeholder") ||
+          el.getAttribute("title") ||
+          (el as HTMLElement).innerText ||
+          el.getAttribute("name") ||
+          el.getAttribute("href") ||
+          "";
+        const label = rawLabel.replace(/\s+/g, " ").trim().slice(0, 72);
+        const cxPx = Math.round(rect.left + rect.width / 2);
+        const cyPx = Math.round(rect.top + rect.height / 2);
+        if (cxPx < 1 || cyPx < 1 || cxPx >= vw - 1 || cyPx >= vh - 1) continue;
+        out.push({
+          id: nextId++,
+          tag: el.tagName.toLowerCase(),
+          role: el.getAttribute("role") || h.type || el.tagName.toLowerCase(),
+          label: label || el.tagName.toLowerCase(),
+          value: (h.value ?? "").toString().slice(0, 40),
+          cx: Math.round((cxPx / vw) * 1000),
+          cy: Math.round((cyPx / vh) * 1000),
+          px: cxPx,
+          py: cyPx,
+        });
+        if (out.length >= 65) break;
+      }
+      return out;
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function isEditableFocused(page: Page): Promise<boolean> {
+  try {
+    return await page.evaluate(() => {
+      const ae = document.activeElement as HTMLElement | null;
+      if (!ae) return false;
+      const tag = ae.tagName.toLowerCase();
+      if (tag === "textarea" || tag === "select") return true;
+      if (tag === "input") {
+        const t = ((ae as HTMLInputElement).type || "text").toLowerCase();
+        return !["button", "submit", "reset", "checkbox", "radio", "file", "hidden"].includes(t);
+      }
+      return ae.isContentEditable || ae.getAttribute("role") === "textbox" || ae.getAttribute("role") === "searchbox";
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function pushFrame(args: AgentLaunchArgs, page: Page, statusText: string, activeInputOverride?: boolean): Promise<string> {
   try {
     await ensureVisualCursor(page);
+    const activeInput = activeInputOverride ?? (await isEditableFocused(page));
     const shot = await page.screenshot({ type: "jpeg", quality: 68, fullPage: false });
     const b64 = shot.toString("base64");
     await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover/frame`, {
       current_url: page.url(),
       status_text: statusText,
       frame_jpeg_base64: b64,
+      active_input: activeInput,
     });
     return b64;
   } catch {
@@ -203,14 +323,17 @@ async function applyRemoteInputs(args: AgentLaunchArgs, page: Page): Promise<"au
             const x = Math.max(2, Math.min(vp.width - 2, Math.round(ev.x_norm * vp.width)));
             const y = Math.max(2, Math.min(vp.height - 2, Math.round(ev.y_norm * vp.height)));
             await clickVisualCursor(page, x, y);
+            const focusedEditable = await isEditableFocused(page);
+            await pushFrame(args, page, focusedEditable ? "Input active — type on your keyboard" : "Tapped", focusedEditable);
             break;
           }
           case "type":
-            if (ev.text_value) {
+            if (ev.text_value !== undefined && ev.text_value !== "") {
               const sendEnter = ev.text_value.endsWith("\n");
               const clean = ev.text_value.replace(/\n+$/, "");
-              if (clean) await page.keyboard.type(clean, { delay: 22 });
+              if (clean) await page.keyboard.type(clean, { delay: 14 });
               if (sendEnter) await page.keyboard.press("Enter");
+              await pushFrame(args, page, "Typed");
             }
             break;
           case "scroll":
@@ -253,27 +376,34 @@ async function askGeminiBrowserVision(
   goal: string,
   currentUrl: string,
   jpegBase64: string,
+  domNodes: InteractiveDomNode[],
   history: string[],
   step: number
 ): Promise<VisionBrowserStep> {
+  const domTable = domNodes
+    .map((n) => `[${n.id}] <${n.tag} role=${n.role}> "${n.label}"${n.value ? ` val="${n.value}"` : ""} @(${n.cx},${n.cy})`)
+    .join("\n");
+
   const sysPrompt =
-    "You are FRIDAY Browser Vision Agent inside a Chromium browser viewport (1280x760), operating with a visible animated cursor just like Muse AI.\n" +
-    "Inspect the live screenshot carefully and return ONLY ONE raw JSON object (no markdown fences).\n" +
-    "Coordinates x and y use normalized 0..1000 scale across the viewport.\n" +
+    "You are FRIDAY Browser Vision Agent operating Chromium (1280x760) using Muse-AI/Browser-Use Hybrid DOM Grounding + Visible Cursor Control.\n" +
+    "You receive BOTH the live screenshot AND an indexed interactive DOM element list with exact center coordinates.\n" +
+    "Return ONLY ONE raw JSON object (no markdown fences).\n" +
     "Actions:\n" +
-    '- {"thought":"...","action":"move","x":500,"y":300,"status":"Hovering menu..."} (glide cursor visibly to hover/reveal)\n' +
-    '- {"thought":"...","action":"click","x":500,"y":300,"status":"Clicking result..."} (glide cursor and click any button, link, input, tab, consent banner)\n' +
-    '- {"thought":"...","action":"type","x":500,"y":300,"text":"...","clear_first":true,"press_enter":true,"status":"Typing query..."} (clicks box if x,y given, clears if needed, types text cleanly)\n' +
-    '- {"thought":"...","action":"scroll","delta":520,"status":"Scrolling down..."} (positive scrolls down, negative scrolls up)\n' +
-    '- {"thought":"...","action":"key","key":"Enter|Escape|Tab|Backspace|ArrowDown|ArrowUp","status":"..."}\n' +
-    '- {"thought":"...","action":"goto","url":"https://...","status":"Opening site..."} (ONLY use goto to jump to a domain when not already on a page with search/links)\n' +
-    '- {"thought":"...","action":"back","status":"Going back..."} | {"action":"refresh","status":"Reloading..."}\n' +
+    '- {"thought":"...","action":"click_element","id":1,"status":"Clicking Search..."} (PREFERRED for buttons, links, inputs, tabs, videos!)\n' +
+    '- {"thought":"...","action":"type_element","id":1,"text":"...","clear_first":true,"press_enter":true,"status":"Typing query..."} (PREFERRED for filling any box!)\n' +
+    '- {"thought":"...","action":"click","x":500,"y":300,"status":"Clicking..."} (fallback normalized 0..1000)\n' +
+    '- {"thought":"...","action":"type","x":500,"y":300,"text":"...","clear_first":true,"press_enter":true,"status":"Typing..."}\n' +
+    '- {"thought":"...","action":"move","x":500,"y":300,"status":"Hovering..."}\n' +
+    '- {"thought":"...","action":"scroll","delta":520,"status":"Scrolling..."}\n' +
+    '- {"thought":"...","action":"key","key":"Enter|Escape|Tab|Backspace|ArrowDown","status":"..."}\n' +
+    '- {"thought":"...","action":"goto","url":"https://...","status":"Opening site..."}\n' +
+    '- {"thought":"...","action":"back","status":"Back..."} | {"action":"refresh","status":"Reloading..."}\n' +
     '- {"thought":"...","action":"wait","seconds":2,"status":"Waiting..."}\n' +
-    '- {"thought":"...","action":"done","summary":"Exact answer or verified state seen on screen","status":"Completed"}\n' +
-    "Rules like Muse AI:\n" +
-    "- Control pages via cursor clicks, typing into search bars, clicking real search results, and scrolling — DO NOT shortcut a human task by pasting raw search-query URLs when you can visually click & type on the page!\n" +
-    "- Dismiss cookie popups or consent banners visually when blocking the page.\n" +
-    "- Wait until the requested result is visibly loaded on screen before returning done.";
+    '- {"thought":"...","action":"done","verification_evidence":"Exact visible proof seen in screenshot & URL","summary":"Honest outcome summary","status":"Completed"}\n' +
+    '- {"thought":"...","action":"error","summary":"Honest reason if blocked by CAPTCHA/login/error"}\n' +
+    "Strict Rules:\n" +
+    "- Always prefer click_element/type_element using exact [id] from DOM list so clicks NEVER miss.\n" +
+    "- Never lie or guess done! ONLY return done AFTER screenshot & URL clearly prove the goal is accomplished; include exact verification_evidence.";
 
   const payload = {
     systemInstruction: { parts: [{ text: sysPrompt }] },
@@ -282,7 +412,7 @@ async function askGeminiBrowserVision(
         role: "user",
         parts: [
           {
-            text: `Goal: ${goal}\nCurrent URL: ${currentUrl}\nStep: ${step}/18\nHistory:\n${history.slice(-8).join("\n") || "Start"}`,
+            text: `Goal: ${goal}\nCurrent URL: ${currentUrl}\nStep: ${step}/22\nInteractive DOM Elements:\n${domTable || "(none)"}\nHistory:\n${history.slice(-8).join("\n") || "Start"}`,
           },
           { inline_data: { mime_type: "image/jpeg", data: jpegBase64 } },
         ],
@@ -291,24 +421,41 @@ async function askGeminiBrowserVision(
     generationConfig: { temperature: 0.1, responseMimeType: "application/json" },
   };
 
-  const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-    body: JSON.stringify(payload),
-  });
-  if (!resp.ok) {
-    throw new Error(`Vision API HTTP ${resp.status}`);
+  const models = Array.from(new Set([model, "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"].map((s) => s.trim()).filter(Boolean)));
+  const keys = Array.from(
+    new Set(
+      [process.env.GEMINI_PLAN_KEY ?? "", apiKey, process.env.GEMINI_CHAT_KEY ?? "", process.env.GEMINI_LIVE_KEY ?? ""]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+  let lastErr: Error | null = null;
+  for (const m of models) {
+    for (const k of keys) {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": k },
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        const d = (await resp.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        let raw = d.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "{}";
+        raw = raw.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
+        return JSON.parse(raw) as VisionBrowserStep;
+      }
+      lastErr = new Error(`Vision API HTTP ${resp.status} (${m})`);
+      if (![404, 429, 500, 502, 503, 504].includes(resp.status)) {
+        throw lastErr;
+      }
+    }
   }
-  const d = (await resp.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  let raw = d.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "{}";
-  raw = raw.replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
-  return JSON.parse(raw) as VisionBrowserStep;
+  throw lastErr ?? new Error("All browser vision keys/models failed");
 }
 
 export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> {
-  const apiKey = (process.env.GEMINI_CHAT_KEY ?? process.env.GEMINI_PLAN_KEY ?? "").trim();
+  const apiKey = (process.env.GEMINI_PLAN_KEY ?? process.env.GEMINI_CHAT_KEY ?? process.env.GEMINI_LIVE_KEY ?? "").trim();
   const visionModel = (process.env.FRIDAY_VISION_MODEL ?? "gemini-3-flash-preview").trim();
   const brave = args.useBrave && existsSync("/usr/bin/brave-browser") ? "/usr/bin/brave-browser" : undefined;
   const executablePath = brave ?? resolveChromiumExecutable();
@@ -379,11 +526,11 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
         const b64 = await pushFrame(
           args,
           page,
-          mode === "paused" ? "Your Control (Tap, Zoom, Type, Scroll)" : `Step ${step}: Inspecting viewport...`
+          mode === "paused" ? "Your Control (Tap, Zoom, Type, Scroll)" : `Step ${step}: Observing DOM & viewport...`
         );
         if (mode !== "paused") {
           if (interactiveOnly) {
-            await page.waitForTimeout(350);
+            await page.waitForTimeout(220);
             continue;
           }
           if (!apiKey) {
@@ -392,11 +539,18 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
             return;
           }
           try {
-            const action = await askGeminiBrowserVision(apiKey, visionModel, args.prompt, page.url(), b64, history, step);
+            const domNodes = await collectInteractiveDom(page);
+            const action = await askGeminiBrowserVision(apiKey, visionModel, args.prompt, page.url(), b64, domNodes, history, step);
             const desc = (action.status ?? action.thought ?? action.action).slice(0, 140);
             await pushFrame(args, page, desc);
 
             if (action.action === "done") {
+              const ev = (action.verification_evidence ?? "").trim();
+              if (!ev && history.length === 0) {
+                history.push(`Step ${step} verification gate: provide explicit visual verification_evidence before finishing.`);
+                await page.waitForTimeout(500);
+                break;
+              }
               await pushFrame(args, page, action.summary ?? "Completed");
               await updateStatus(args, "succeeded", (action.summary ?? `Completed at ${page.url()}`).slice(0, 220));
               return;
@@ -409,22 +563,50 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
               const dst = assertAllowedDestination(action.url);
               await page.goto(dst.toString(), { waitUntil: "domcontentloaded", timeout: 20_000 });
               await ensureVisualCursor(page);
-              history.push(`Step ${step}: navigated to ${dst.toString()}`);
-              await page.waitForTimeout(1300);
+              history.push(`Step ${step}: navigated to ${dst.toString()} -> landed on ${page.url()}`);
+              await page.waitForTimeout(1200);
+            } else if ((action.action === "click_element" || action.action === "type_element") && action.id !== undefined) {
+              const node = domNodes.find((n) => n.id === action.id);
+              if (!node) {
+                history.push(`Step ${step}: DOM element [${action.id}] not found on current viewport; re-grounding.`);
+                await page.waitForTimeout(600);
+              } else {
+                const beforeUrl = page.url();
+                await clickVisualCursor(page, node.px, node.py);
+                if (action.action === "type_element") {
+                  if (action.clear_first) {
+                    await page.keyboard.press("Control+a");
+                    await page.keyboard.press("Backspace");
+                  }
+                  if (action.text) {
+                    await page.keyboard.type(action.text, { delay: 28 });
+                  }
+                  if (action.press_enter) {
+                    await page.keyboard.press("Enter");
+                  }
+                }
+                await page.waitForTimeout(1100);
+                await pushFrame(args, page, desc);
+                const afterUrl = page.url();
+                history.push(
+                  `Step ${step}: ${action.action} [${node.id} "${node.label}"] -> url=${afterUrl}${afterUrl !== beforeUrl ? " (navigated)" : ""}`
+                );
+              }
             } else if (action.action === "move" && action.x !== undefined && action.y !== undefined) {
               const px = normalizeGridToViewport(action.x, vp.width);
               const py = normalizeGridToViewport(action.y, vp.height);
               await moveVisualCursor(page, px, py, "HOVER");
               await pushFrame(args, page, desc);
               history.push(`Step ${step}: hovered (${action.x},${action.y}) - ${desc}`);
-              await page.waitForTimeout(650);
+              await page.waitForTimeout(600);
             } else if (action.action === "click" && action.x !== undefined && action.y !== undefined) {
               const px = normalizeGridToViewport(action.x, vp.width);
               const py = normalizeGridToViewport(action.y, vp.height);
+              const beforeUrl = page.url();
               await clickVisualCursor(page, px, py);
+              await page.waitForTimeout(1100);
               await pushFrame(args, page, desc);
-              history.push(`Step ${step}: clicked (${action.x},${action.y}) - ${desc}`);
-              await page.waitForTimeout(1200);
+              history.push(`Step ${step}: clicked (${action.x},${action.y}) -> url=${page.url()}${page.url() !== beforeUrl ? " (navigated)" : ""}`);
             } else if (action.action === "type") {
               if (action.x !== undefined && action.y !== undefined) {
                 const px = normalizeGridToViewport(action.x, vp.width);
@@ -436,14 +618,14 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
                 await page.keyboard.press("Backspace");
               }
               if (action.text) {
-                await page.keyboard.type(action.text, { delay: 32 });
+                await page.keyboard.type(action.text, { delay: 28 });
               }
               if (action.press_enter) {
                 await page.keyboard.press("Enter");
               }
+              await page.waitForTimeout(1300);
               await pushFrame(args, page, desc);
-              history.push(`Step ${step}: typed "${action.text ?? ""}"`);
-              await page.waitForTimeout(1500);
+              history.push(`Step ${step}: typed "${action.text ?? ""}" -> url=${page.url()}`);
             } else if (action.action === "key" && action.key) {
               await page.keyboard.press(action.key);
               history.push(`Step ${step}: pressed ${action.key}`);
@@ -458,26 +640,26 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
             } else if (action.action === "back") {
               await page.goBack();
               history.push(`Step ${step}: back`);
-              await page.waitForTimeout(1100);
+              await page.waitForTimeout(1000);
             } else if (action.action === "refresh") {
               await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
               history.push(`Step ${step}: refreshed`);
-              await page.waitForTimeout(1100);
+              await page.waitForTimeout(1000);
             } else {
               await page.waitForTimeout(Math.min(5000, Math.max(800, (action.seconds ?? 1.5) * 1000)));
             }
           } catch (err) {
             history.push(`Step ${step} retry: ${err instanceof Error ? err.message : String(err)}`);
-            await page.waitForTimeout(1000);
+            await page.waitForTimeout(900);
           }
           break;
         }
-        await page.waitForTimeout(240);
+        await page.waitForTimeout(160);
       }
     }
 
-    await pushFrame(args, page, "Finished");
-    await updateStatus(args, "succeeded", `Browser vision finished at ${page.url()}`);
+    await pushFrame(args, page, "Step limit reached");
+    await updateStatus(args, "failed", `Did not verify browser goal within 22 steps at ${page.url()}`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await updateStatus(args, "failed", msg.slice(0, 220));

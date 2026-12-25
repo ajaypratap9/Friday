@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 )
+
+var taskActiveInput sync.Map
 
 // TakeoverFrameView holds the latest streamed browser viewport frame for a task.
 type TakeoverFrameView struct {
@@ -16,6 +19,7 @@ type TakeoverFrameView struct {
 	TaskState         string `json:"task_state"`
 	TakeoverState     string `json:"takeover_state"`
 	SnapshotSuspended bool   `json:"snapshot_suspended"`
+	ActiveInput       bool   `json:"active_input"`
 	FrameJPEGBase64   string `json:"frame_jpeg_base64,omitempty"`
 	UpdatedUTC        int64  `json:"updated_utc"`
 }
@@ -30,6 +34,14 @@ type TakeoverInputEvent struct {
 	TextValue  string  `json:"text_value,omitempty"`
 	URLValue   string  `json:"url_value,omitempty"`
 	CreatedUTC int64   `json:"created_utc"`
+}
+
+// SetTakeoverActiveInput tracks whether the remote browser cursor currently focuses an editable HTML field.
+func SetTakeoverActiveInput(taskID string, active bool) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	taskActiveInput.Store(taskID, active)
 }
 
 // SaveTakeoverFrame upserts the newest live browser screenshot frame for taskID.
@@ -115,6 +127,9 @@ func (s *Service) GetLatestTakeoverFrame(ctx context.Context, requesterOwner str
 	).Scan(&out.Seq, &out.CurrentURL, &out.StatusText, &out.FrameJPEGBase64, &out.UpdatedUTC)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return out, err
+	}
+	if v, ok := taskActiveInput.Load(taskID); ok {
+		out.ActiveInput, _ = v.(bool)
 	}
 	// Do not return captured pixels while snapshots are suspended by sensitive field/manual block unless owner paused for interactive visual view.
 	return out, nil
@@ -298,12 +313,22 @@ func (s *Service) UpdateWorkerTaskState(ctx context.Context, taskOwner, taskID, 
 	); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(
-		ctx,
-		`UPDATE steps SET receipt = ?, worker = 'desktop-linux', lease_until = ? WHERE owner = ? AND task = ?`,
-		receipt, now+60_000, taskOwner, taskID,
-	); err != nil {
-		return err
+	if state == "succeeded" || state == "failed" || state == "cancelled" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE steps SET receipt = ?, step_state = ?, worker = 'desktop-linux', lease_until = ? WHERE owner = ? AND task = ?`,
+			receipt, state, now+60_000, taskOwner, taskID,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE steps SET step_state = 'running', lease_until = ? WHERE owner = ? AND task = ?`,
+			now+60_000, taskOwner, taskID,
+		); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(
 		ctx,

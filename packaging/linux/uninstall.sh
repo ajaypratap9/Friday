@@ -22,8 +22,19 @@ CONF_DIR="${CONF_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/friday}"
 rm -f \
   "$PREFIX/bin/friday-linux" \
   "$PREFIX/bin/friday-panel" \
+  "$PREFIX/bin/friday-pc-agent" \
+  "$PREFIX/bin/friday-voice-card" \
   "$PREFIX/share/applications/friday-assistant.desktop" \
-  "$PREFIX/lib/systemd/user/friday-user.service"
+  "$PREFIX/share/applications/friday-wake-toggle.desktop" \
+  "$PREFIX/lib/systemd/user/friday-user.service" \
+  "$PREFIX/lib/systemd/user/friday-pc-agent.service"
+
+if [[ -z "$DEST_ROOT" ]]; then
+  USER_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  rm -f \
+    "$USER_SYSTEMD_DIR/friday-user.service" \
+    "$USER_SYSTEMD_DIR/friday-pc-agent.service"
+fi
 
 if [[ "$PURGE_DATA" -eq 1 ]]; then
   rm -rf "$DATA_DIR" "$CONF_DIR"

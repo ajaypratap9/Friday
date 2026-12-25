@@ -10,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
+import android.media.AudioAttributes
+import android.net.Uri
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.ajay.friday.R
 
 /**
  * Posts privacy-safe notifications (`VISIBILITY_PRIVATE` by default per PRD section 5 & Phase 11)
@@ -19,7 +22,7 @@ import androidx.core.content.ContextCompat
  */
 object NotificationHelper {
     const val CHANNEL_ID = "friday_general"
-    const val CHANNEL_CALL_INVITES = "friday_priority_calls"
+    const val CHANNEL_CALL_INVITES = "friday_priority_calls_sunflower"
     const val TEST_NOTIFICATION_ID = 7001
     const val CALL_NOTIFICATION_ID = 7002
 
@@ -56,13 +59,21 @@ object NotificationHelper {
             nm.createNotificationChannel(channel)
         }
         if (nm.getNotificationChannel(CHANNEL_CALL_INVITES) == null) {
+            val ringtoneUri = Uri.parse("android.resource://${context.packageName}/${R.raw.friday_ringtone_sunflower}")
+            val ringAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
             val callChannel = NotificationChannel(
                 CHANNEL_CALL_INVITES,
-                "FRIDAY Priority Calls",
+                "FRIDAY Priority Calls (Sunflower)",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "Opaque high-priority call invitations for critical confirmed incidents"
+                description = "Opaque high-priority call invitations with Spider-Man Sunflower motif ringtone"
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+                setSound(ringtoneUri, ringAttrs)
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0L, 280L, 180L, 240L)
             }
             nm.createNotificationChannel(callChannel)
         }

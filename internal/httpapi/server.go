@@ -769,6 +769,26 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 		s.writeTaskErr(w, err)
 		return
 	}
+	if s.taskLauncher != nil && (res.State == "queued" || res.State == "waiting_device") &&
+		(strings.HasPrefix(in.Operation, "desktop.") || strings.HasPrefix(in.Operation, "browser.")) {
+		var p map[string]any
+		_ = json.Unmarshal(in.Payload, &p)
+		promptStr, _ := p["prompt"].(string)
+		urlStr, _ := p["url"].(string)
+		if strings.TrimSpace(promptStr) == "" {
+			promptStr = strings.TrimSpace(in.Operation)
+		}
+		s.taskLauncher(TaskLaunchRequest{
+			Owner:     owner,
+			Role:      "admin",
+			TaskID:    res.TaskID,
+			Operation: in.Operation,
+			Target:    in.Target,
+			Prompt:    promptStr,
+			URL:       urlStr,
+			UseBrave:  strings.HasPrefix(in.Operation, "desktop."),
+		})
+	}
 	writeJSON(w, http.StatusAccepted, res)
 }
 

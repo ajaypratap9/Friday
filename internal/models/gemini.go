@@ -63,13 +63,40 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 	}
 
 	var contextJoined strings.Builder
+	var historyContents []map[string]any
 	for _, item := range req.RedactedContext {
-		contextJoined.WriteString("[")
-		contextJoined.WriteString(item.Kind)
-		contextJoined.WriteString("] ")
-		contextJoined.WriteString(item.Text)
-		contextJoined.WriteByte('\n')
+		switch item.Kind {
+		case "history_user", "history_model":
+			r := "user"
+			if item.Kind == "history_model" {
+				r = "model"
+			}
+			txt := strings.TrimSpace(item.Text)
+			if txt == "" {
+				continue
+			}
+			if n := len(historyContents); n > 0 && historyContents[n-1]["role"] == r {
+				prevParts := historyContents[n-1]["parts"].([]map[string]any)
+				prevParts[0]["text"] = prevParts[0]["text"].(string) + "\n" + txt
+			} else {
+				historyContents = append(historyContents, map[string]any{
+					"role":  r,
+					"parts": []map[string]any{{"text": txt}},
+				})
+			}
+		default:
+			contextJoined.WriteString("[")
+			contextJoined.WriteString(item.Kind)
+			contextJoined.WriteString("] ")
+			contextJoined.WriteString(item.Text)
+			contextJoined.WriteByte('\n')
+		}
 	}
+	// Gemini expects multi-turn conversation to start with "user"
+	for len(historyContents) > 0 && historyContents[0]["role"] == "model" {
+		historyContents = historyContents[1:]
+	}
+
 	fullText := req.Prompt
 	if contextJoined.Len() > 0 {
 		fullText = contextJoined.String() + "\n" + req.Prompt
@@ -100,6 +127,10 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 		}
 	}
 	parts = append([]map[string]any{{"text": fullText + attText.String()}}, parts...)
+	contents := append(historyContents, map[string]any{
+		"role":  "user",
+		"parts": parts,
+	})
 
 	bodyBytes, err := json.Marshal(map[string]any{
 		"systemInstruction": map[string]any{
@@ -109,12 +140,7 @@ func (g *GeminiAdapter) Infer(ctx context.Context, req ProviderRequest) (Provide
 				},
 			},
 		},
-		"contents": []map[string]any{
-			{
-				"role":  "user",
-				"parts": parts,
-			},
-		},
+		"contents": contents,
 	})
 	if err != nil {
 		return ProviderResponse{}, err

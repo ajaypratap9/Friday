@@ -47,6 +47,10 @@ var allowedUtilityCommands = map[string]bool{
 	"sync_gallery":      true,
 	"check_mic":         true,
 	"check_audio_route": true,
+	"wake_word_on":      true,
+	"wake_word_off":     true,
+	"wake_word_toggle":  true,
+	"open_voice_card":   true,
 }
 
 // SaveGalleryPage upserts a page of gallery thumbnails starting at offset (preserving index ordering).

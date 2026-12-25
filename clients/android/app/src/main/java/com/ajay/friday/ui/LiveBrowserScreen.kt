@@ -11,8 +11,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +34,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Backspace
@@ -40,6 +45,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -57,6 +63,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,19 +74,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlin.math.hypot
 import com.ajay.friday.sync.RemoteTakeoverFrame
 import com.ajay.friday.theme.EmeraldGreen
 import com.ajay.friday.theme.EmeraldSoft
@@ -114,6 +128,7 @@ fun LiveBrowserChatCard(
     val bmp = remember(frame?.frameJpegBase64) {
         frame?.frameJpegBase64?.let { decodeJpegBase64Bitmap(it) }
     }
+    val view = LocalView.current
     val pulse by rememberInfiniteTransition(label = "browserLive").animateFloat(
         initialValue = 0.4f,
         targetValue = 1.0f,
@@ -131,7 +146,10 @@ fun LiveBrowserChatCard(
         shadowElevation = 2.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onOpenFullscreen() }
+            .clickable {
+                FridayHaptics.tap(view)
+                onOpenFullscreen()
+            }
             .semantics { contentDescription = "Live browser preview card" },
     ) {
         Column {
@@ -221,7 +239,10 @@ fun LiveBrowserChatCard(
                 }
                 if (isAdmin) {
                     Button(
-                        onClick = onQuickTakeover,
+                        onClick = {
+                            FridayHaptics.heavy(view)
+                            onQuickTakeover()
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.defaultMinSize(minHeight = 36.dp),
@@ -242,14 +263,34 @@ fun mapZoomedTapToNormalized(
     containerSize: IntSize,
     zoomScale: Float,
     panOffset: Offset,
+    contentAspect: Float = 0f,
 ): Pair<Float, Float>? {
     if (containerSize.width <= 0 || containerSize.height <= 0 || zoomScale <= 0f) return null
-    val cx = containerSize.width / 2f
-    val cy = containerSize.height / 2f
-    val ix = ((tap.x - cx - panOffset.x) / zoomScale) + cx
-    val iy = ((tap.y - cy - panOffset.y) / zoomScale) + cy
-    return (ix / containerSize.width.toFloat()).coerceIn(0f, 1f) to
-        (iy / containerSize.height.toFloat()).coerceIn(0f, 1f)
+    val boxW = containerSize.width.toFloat()
+    val boxH = containerSize.height.toFloat()
+    val imgW: Float
+    val imgH: Float
+    if (contentAspect > 0f) {
+        if (boxW / boxH <= contentAspect) {
+            imgW = boxW
+            imgH = boxW / contentAspect
+        } else {
+            imgH = boxH
+            imgW = boxH * contentAspect
+        }
+    } else {
+        imgW = boxW
+        imgH = boxH
+    }
+    val imgLeft = (boxW - imgW) / 2f
+    val imgTop = (boxH - imgH) / 2f
+    val ux = ((tap.x - boxW / 2f - panOffset.x) / zoomScale) + boxW / 2f
+    val uy = ((tap.y - boxH / 2f - panOffset.y) / zoomScale) + boxH / 2f
+    if (ux < imgLeft || ux > imgLeft + imgW || uy < imgTop || uy > imgTop + imgH) {
+        return ((ux - imgLeft) / imgW).coerceIn(0f, 1f) to ((uy - imgTop) / imgH).coerceIn(0f, 1f)
+    }
+    return ((ux - imgLeft) / imgW).coerceIn(0f, 1f) to
+        ((uy - imgTop) / imgH).coerceIn(0f, 1f)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -277,6 +318,7 @@ fun LiveBrowserScreen(
     val bmp = remember(frame?.frameJpegBase64) {
         frame?.frameJpegBase64?.let { decodeJpegBase64Bitmap(it) }
     }
+    val view = LocalView.current
     val isTakeoverActive = frame?.takeoverState == "takeover_paused"
     val isEnded = frame?.taskState == "succeeded" || frame?.taskState == "failed" || frame?.taskState == "cancelled"
     var urlInput by remember(frame?.currentUrl, originUrl) {
@@ -286,6 +328,20 @@ fun LiveBrowserScreen(
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var tapHint by remember { mutableStateOf("") }
+    val keyboardFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    // Sentinel char prevents Android IME from ignoring Backspace on an empty string
+    val sentinel = "\u200B"
+    var liveImeBuffer by remember { mutableStateOf(sentinel) }
+
+    LaunchedEffect(frame?.activeInput, isTakeoverActive) {
+        if (!isTeammateMode && isTakeoverActive && frame?.activeInput == true) {
+            runCatching {
+                keyboardFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -420,31 +476,98 @@ fun LiveBrowserScreen(
             }
         }
 
-        // Pinch-to-zoom + pan interactive viewport canvas
+        // Unified gesture viewport: pinch-to-zoom, pan when zoomed, crisp instant single-finger taps
+        val aspect = if (bmp != null) (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.4f, 2.2f) else 16f / 9f
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .clipToBounds()
                 .background(Color(0xFF0A0C10))
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val nextScale = (zoomScale * zoom).coerceIn(1f, 3.5f)
-                        zoomScale = nextScale
-                        panOffset = if (nextScale <= 1.02f) {
-                            Offset.Zero
-                        } else {
-                            Offset(
-                                x = (panOffset.x + pan.x).coerceIn(-size.width * 0.9f, size.width * 0.9f),
-                                y = (panOffset.y + pan.y).coerceIn(-size.height * 0.9f, size.height * 0.9f),
-                            )
+                .pointerInput(isTakeoverActive, isTeammateMode, aspect) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startPos = down.position
+                        var movedPastSlop = false
+                        var zoomChanged = false
+
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount >= 2 || zoomScale > 1.02f) {
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                if (zoom != 1f || (zoomScale > 1.02f && hypot(pan.x, pan.y) > 2f)) {
+                                    zoomChanged = true
+                                    val nextScale = (zoomScale * zoom).coerceIn(1f, 3.5f)
+                                    zoomScale = nextScale
+                                    panOffset = if (nextScale <= 1.02f) {
+                                        Offset.Zero
+                                    } else {
+                                        Offset(
+                                            x = (panOffset.x + pan.x).coerceIn(-size.width * 0.9f, size.width * 0.9f),
+                                            y = (panOffset.y + pan.y).coerceIn(-size.height * 0.9f, size.height * 0.9f),
+                                        )
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                            event.changes.firstOrNull { it.id == down.id }?.let { ch ->
+                                if (hypot(ch.position.x - startPos.x, ch.position.y - startPos.y) > viewConfiguration.touchSlop) {
+                                    movedPastSlop = true
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+
+                        if (!movedPastSlop && !zoomChanged && bmp != null) {
+                            if (isTeammateMode) return@awaitEachGesture
+                            if (!isTakeoverActive) {
+                                tapHint = "Tap 'Take Over' below to click & type directly."
+                            } else {
+                                mapZoomedTapToNormalized(startPos, size, zoomScale, panOffset, aspect)?.let { (nx, ny) ->
+                                    FridayHaptics.tap(view)
+                                    tapHint = ""
+                                    onTapNormalized(nx, ny)
+                                }
+                            }
                         }
                     }
                 },
             contentAlignment = Alignment.Center,
         ) {
+            // Hidden instant mobile soft-keyboard bridge streamed keystroke-by-keystroke into Chromium
+            if (!isTeammateMode && isTakeoverActive) {
+                BasicTextField(
+                    value = liveImeBuffer,
+                    onValueChange = { updated ->
+                        when {
+                            updated.length < liveImeBuffer.length -> {
+                                val delCount = (liveImeBuffer.length - updated.length).coerceAtLeast(1)
+                                repeat(delCount) { onSendKey("Backspace") }
+                            }
+                            updated.length > liveImeBuffer.length -> {
+                                val added = updated.removePrefix(liveImeBuffer).replace(sentinel, "")
+                                if (added.isNotEmpty()) {
+                                    onSendType(added)
+                                }
+                            }
+                        }
+                        liveImeBuffer = sentinel
+                    },
+                    cursorBrush = SolidColor(Color.Transparent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = { onSendKey("Enter") },
+                        onDone = { onSendKey("Enter") },
+                    ),
+                    modifier = Modifier
+                        .size(1.dp)
+                        .alpha(0f)
+                        .focusRequester(keyboardFocusRequester),
+                )
+            }
+
             if (bmp != null) {
-                val aspect = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.4f, 2.2f)
                 Image(
                     bitmap = bmp,
                     contentDescription = "Interactive browser viewport",
@@ -457,20 +580,7 @@ fun LiveBrowserScreen(
                             scaleY = zoomScale,
                             translationX = panOffset.x,
                             translationY = panOffset.y,
-                        )
-                        .pointerInput(isTakeoverActive, isTeammateMode, zoomScale, panOffset) {
-                            detectTapGestures { offset ->
-                                if (isTeammateMode) return@detectTapGestures
-                                if (!isTakeoverActive) {
-                                    tapHint = "Tap 'Take Over' below to click & type directly."
-                                    return@detectTapGestures
-                                }
-                                mapZoomedTapToNormalized(offset, size, zoomScale, panOffset)?.let { (nx, ny) ->
-                                    tapHint = ""
-                                    onTapNormalized(nx, ny)
-                                }
-                            }
-                        },
+                        ),
                 )
             } else {
                 Column(
@@ -570,13 +680,29 @@ fun LiveBrowserScreen(
                                 modifier = Modifier.weight(1f),
                             )
                             IconButton(
-                                onClick = { onSendKey("Backspace") },
+                                onClick = {
+                                    FridayHaptics.tap(view)
+                                    runCatching {
+                                        keyboardFocusRequester.requestFocus()
+                                        keyboardController?.show()
+                                    }
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(Icons.Rounded.Keyboard, contentDescription = "Open mobile keyboard", tint = InkBlack)
+                            }
+                            IconButton(
+                                onClick = {
+                                    FridayHaptics.tap(view)
+                                    onSendKey("Backspace")
+                                },
                                 modifier = Modifier.size(40.dp),
                             ) {
                                 Icon(Icons.AutoMirrored.Rounded.Backspace, contentDescription = "Backspace", tint = InkBlack)
                             }
                             IconButton(
                                 onClick = {
+                                    FridayHaptics.confirm(view)
                                     if (typeDraft.isNotBlank()) {
                                         onSendType(typeDraft + "\n")
                                         typeDraft = ""
@@ -597,7 +723,10 @@ fun LiveBrowserScreen(
                     ) {
                         if (isEnded) {
                             Button(
-                                onClick = onStartInteractiveBrowser,
+                                onClick = {
+                                    FridayHaptics.confirm(view)
+                                    onStartInteractiveBrowser()
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.defaultMinSize(minHeight = 44.dp),
@@ -608,7 +737,10 @@ fun LiveBrowserScreen(
                             }
                         } else if (!isTakeoverActive) {
                             Button(
-                                onClick = onPauseTakeover,
+                                onClick = {
+                                    FridayHaptics.heavy(view)
+                                    onPauseTakeover()
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.defaultMinSize(minHeight = 44.dp),
@@ -619,7 +751,10 @@ fun LiveBrowserScreen(
                             }
                         } else {
                             Button(
-                                onClick = onResumeTakeover,
+                                onClick = {
+                                    FridayHaptics.confirm(view)
+                                    onResumeTakeover()
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = PureWhite),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.defaultMinSize(minHeight = 44.dp),
@@ -629,7 +764,10 @@ fun LiveBrowserScreen(
                                 Text("Resume AI")
                             }
                             OutlinedButton(
-                                onClick = onScrollUp,
+                                onClick = {
+                                    FridayHaptics.tap(view)
+                                    onScrollUp()
+                                },
                                 border = BorderStroke(1.dp, HairlineBorder),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.defaultMinSize(minHeight = 44.dp),
@@ -639,7 +777,10 @@ fun LiveBrowserScreen(
                                 Text("Up", color = InkBlack)
                             }
                             OutlinedButton(
-                                onClick = onScrollDown,
+                                onClick = {
+                                    FridayHaptics.tap(view)
+                                    onScrollDown()
+                                },
                                 border = BorderStroke(1.dp, HairlineBorder),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.defaultMinSize(minHeight = 44.dp),
@@ -651,7 +792,10 @@ fun LiveBrowserScreen(
                         }
                         if (!isEnded) {
                             OutlinedButton(
-                                onClick = onStopTakeover,
+                                onClick = {
+                                    FridayHaptics.warning(view)
+                                    onStopTakeover()
+                                },
                                 border = BorderStroke(1.dp, MarvelRed),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.defaultMinSize(minHeight = 44.dp),

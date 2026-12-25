@@ -169,6 +169,60 @@ func TestHTTPChatDispatchIntentAndTeammateBoundaries(t *testing.T) {
 		t.Fatalf("expected teammate denied on device telemetry voice tool, got %v", deniedDev)
 	}
 
+	// Multi-turn image attachment follow-up preserves prior visual analysis & context items in next turn.
+	attTurn1 := httptest.NewRecorder()
+	srv.ServeHTTP(attTurn1, authedReq("POST", "/v1/chat/dispatch", []byte(`{
+		"thread_id":"th-img-1","client_id":"img-c1","prompt":"yeh screenshot me kya likha hai?",
+		"attachments":[{"name":"receipt.jpg","mime_type":"image/jpeg","base64_data":"AAAA"}]
+	}`)))
+	if attTurn1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on attachment turn 1, got %d %s", attTurn1.Code, attTurn1.Body.String())
+	}
+	attTurn2 := httptest.NewRecorder()
+	srv.ServeHTTP(attTurn2, authedReq("POST", "/v1/chat/dispatch", []byte(`{
+		"thread_id":"th-img-1","client_id":"img-c2","prompt":"uss image me jo receipt thi uske baare me firse batao"
+	}`)))
+	if attTurn2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on follow-up turn 2, got %d %s", attTurn2.Code, attTurn2.Body.String())
+	}
+	memListRec := httptest.NewRecorder()
+	srv.ServeHTTP(memListRec, authedReq("GET", "/v1/memory?query=receipt.jpg", nil))
+	if memListRec.Code != http.StatusOK || !strings.Contains(memListRec.Body.String(), "receipt.jpg") {
+		t.Fatalf("expected durable memory entry for shared attachment, got %d %s", memListRec.Code, memListRec.Body.String())
+	}
+
+	// ClaimNextStep target filter + takeover active_input round-trip.
+	taskRec := httptest.NewRecorder()
+	reqTask := authedReq("POST", "/v1/tasks", []byte(`{"operation":"desktop.vision_agent","target":"desktop-linux","revision":"v1","payload":{"prompt":"open calculator"}}`))
+	reqTask.Header.Set("Idempotency-Key", "idem-claim-filter-1")
+	srv.ServeHTTP(taskRec, reqTask)
+	if taskRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 task create, got %d %s", taskRec.Code, taskRec.Body.String())
+	}
+	wrongClaim := httptest.NewRecorder()
+	srv.ServeHTTP(wrongClaim, authedReq("POST", "/v1/steps/claim", []byte(`{"worker":"cloud-worker-01","target":"cloud-worker-01","lease_seconds":60}`)))
+	if wrongClaim.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 when wrong target tries claiming desktop-linux step, got %d %s", wrongClaim.Code, wrongClaim.Body.String())
+	}
+	deskClaim := httptest.NewRecorder()
+	srv.ServeHTTP(deskClaim, authedReq("POST", "/v1/steps/claim", []byte(`{"worker":"desktop-linux","target":"desktop-linux","lease_seconds":60}`)))
+	if deskClaim.Code != http.StatusOK || !strings.Contains(deskClaim.Body.String(), `"target":"desktop-linux"`) {
+		t.Fatalf("expected 200 claim by desktop-linux, got %d %s", deskClaim.Code, deskClaim.Body.String())
+	}
+
+	activeInFrame := httptest.NewRecorder()
+	srv.ServeHTTP(activeInFrame, authedReq("POST", "/v1/tasks/"+taskID+"/takeover/frame", []byte(`{
+		"current_url":"https://duckduckgo.com","status_text":"Input active","active_input":true
+	}`)))
+	if activeInFrame.Code != http.StatusOK {
+		t.Fatalf("expected 200 frame with active_input, got %d %s", activeInFrame.Code, activeInFrame.Body.String())
+	}
+	getFrameRec := httptest.NewRecorder()
+	srv.ServeHTTP(getFrameRec, authedReq("GET", "/v1/tasks/"+taskID+"/takeover/frame", nil))
+	if !strings.Contains(getFrameRec.Body.String(), `"active_input":true`) {
+		t.Fatalf("expected active_input=true in takeover frame, got %s", getFrameRec.Body.String())
+	}
+
 	// 5. Wait briefly to verify no async panics occurred.
 	time.Sleep(10 * time.Millisecond)
 }

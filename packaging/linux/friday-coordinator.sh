@@ -12,6 +12,7 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
+export FRIDAY_EXTERNAL_PC_AGENT="${FRIDAY_EXTERNAL_PC_AGENT:-1}"
 cd "$REPO_ROOT"
 exec "$BIN_PATH" \
   --listen 0.0.0.0:18443 \

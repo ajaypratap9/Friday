@@ -227,7 +227,11 @@ class LiveAudioDuplexClient(
             audioRecord = rec
             rec.startRecording()
             Thread {
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 val frame = ByteArray(640) // 20ms @ 16kHz mono 16-bit
+                var noiseFloor = 220f
+                var speaking = false
+                var quietFrames = 0
                 while (running.get()) {
                     val n = rec.read(frame, 0, frame.size)
                     if (n > 0) {
@@ -239,9 +243,30 @@ class LiveAudioDuplexClient(
                                 energy += kotlin.math.abs(s)
                                 i += 2
                             }
-                            callbacks.onAudioLevel((energy / (n / 2f) / 12000f).coerceIn(0f, 1f))
+                            val avgAbs = energy / (n / 2f).coerceAtLeast(1f)
+                            val threshold = maxOf(420f, noiseFloor * 2.2f)
+                            if (avgAbs > threshold) {
+                                speaking = true
+                                quietFrames = 0
+                            } else {
+                                noiseFloor = (noiseFloor * 0.96f) + (avgAbs * 0.04f)
+                                if (speaking) {
+                                    quietFrames++
+                                    // After 340ms (17 * 20ms) real silence following speech, hint instant turn completion
+                                    if (quietFrames >= 17) {
+                                        speaking = false
+                                        quietFrames = 0
+                                        runCatching {
+                                            sendWsFrame(0x1, """{"type":"audio_stream_end"}""".toByteArray(Charsets.UTF_8))
+                                        }
+                                    }
+                                }
+                            }
+                            callbacks.onAudioLevel((avgAbs / 10000f).coerceIn(0f, 1f))
                             runCatching { sendWsFrame(0x2, frame.copyOf(n)) }
                         } else {
+                            speaking = false
+                            quietFrames = 0
                             callbacks.onAudioLevel(0f)
                         }
                     }
@@ -249,6 +274,7 @@ class LiveAudioDuplexClient(
             }.start()
         }
 
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
         // Read loop: incoming PCM audio (0x2) & transcript JSON (0x1)
         while (running.get()) {
             val (op, payload) = readWsMessage(inp) ?: break
@@ -274,7 +300,14 @@ class LiveAudioDuplexClient(
                 obj.optString("origin_url", ""),
             )
             "turn_complete" -> callbacks.onTurnComplete()
-            "interrupted" -> callbacks.onInterrupted()
+            "interrupted" -> {
+                runCatching {
+                    audioTrack?.pause()
+                    audioTrack?.flush()
+                    audioTrack?.play()
+                }
+                callbacks.onInterrupted()
+            }
             "error" -> callbacks.onError(obj.optString("message", "Live error"))
         }
     }

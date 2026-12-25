@@ -30,6 +30,7 @@ config/providers.local.json
 *.p12
 *.wav
 *.ogg
+!clients/android/app/src/main/res/raw/friday_ringtone_sunflower.ogg
 *.mp4
 *.mkv
 local-evidence/private/

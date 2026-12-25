@@ -53,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,6 +64,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -118,6 +120,7 @@ fun ChatScreen(
 ) {
     var draft by remember(threadId) { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val view = LocalView.current
 
     LaunchedEffect(messages.size, isReplying) {
         if (messages.isNotEmpty()) {
@@ -204,6 +207,10 @@ fun ChatScreen(
                     }
                 }
             } else {
+                val animatedIds = remember(threadId) { mutableStateMapOf<String, Boolean>() }
+                val initialIds = remember(threadId) {
+                    messages.mapTo(mutableSetOf()) { it.messageId }
+                }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -215,6 +222,10 @@ fun ChatScreen(
                     item { Spacer(Modifier.height(4.dp)) }
                     items(messages, key = { it.messageId }) { msg ->
                         val isAi = msg.senderDevice.startsWith("friday-ai")
+                        val shouldType = isAi &&
+                            !initialIds.contains(msg.messageId) &&
+                            animatedIds[msg.messageId] != true &&
+                            (System.currentTimeMillis() - msg.createdUtc) < 15_000L
                         AnimatedVisibility(
                             visible = true,
                             enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 6 },
@@ -222,6 +233,8 @@ fun ChatScreen(
                             ChatBubbleRow(
                                 msg = msg,
                                 isAi = isAi,
+                                animateReveal = shouldType,
+                                onRevealComplete = { animatedIds[msg.messageId] = true },
                                 sentThumb = sentAttachmentThumbs[msg.clientId],
                             )
                         }
@@ -324,7 +337,10 @@ fun ChatScreen(
                                     )
                                 }
                                 IconButton(
-                                    onClick = onClearAttachment,
+                                    onClick = {
+                                        FridayHaptics.tap(view)
+                                        onClearAttachment()
+                                    },
                                     modifier = Modifier.size(26.dp),
                                 ) {
                                     Icon(Icons.Rounded.Close, contentDescription = "Remove attachment", tint = MarvelDarkRed, modifier = Modifier.size(16.dp))
@@ -339,7 +355,10 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         IconButton(
-                            onClick = onPickFile,
+                            onClick = {
+                                FridayHaptics.tap(view)
+                                onPickFile()
+                            },
                             modifier = Modifier
                                 .size(40.dp)
                                 .semantics { contentDescription = "Attach file" },
@@ -386,6 +405,7 @@ fun ChatScreen(
                             IconButton(
                                 onClick = {
                                     if (canSend && !isReplying) {
+                                        FridayHaptics.confirm(view)
                                         onSendMessage(draft.trim())
                                         draft = ""
                                     }
@@ -417,7 +437,33 @@ fun ChatScreen(
 }
 
 @Composable
-private fun ChatBubbleRow(msg: MessageEntity, isAi: Boolean, sentThumb: ImageBitmap? = null) {
+private fun ChatBubbleRow(
+    msg: MessageEntity,
+    isAi: Boolean,
+    animateReveal: Boolean = false,
+    onRevealComplete: () -> Unit = {},
+    sentThumb: ImageBitmap? = null,
+) {
+    var shownBody by remember(msg.messageId, animateReveal, msg.body) {
+        mutableStateOf(if (animateReveal && msg.body.length > 16) "" else msg.body)
+    }
+    LaunchedEffect(msg.messageId, animateReveal, msg.body) {
+        if (animateReveal && msg.body.length > 16) {
+            val total = msg.body.length
+            val chunk = maxOf(3, total / 55)
+            var idx = chunk
+            while (idx < total) {
+                shownBody = msg.body.substring(0, idx)
+                kotlinx.coroutines.delay(14L)
+                idx += chunk
+            }
+            shownBody = msg.body
+            onRevealComplete()
+        } else {
+            shownBody = msg.body
+        }
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isAi) Arrangement.Start else Arrangement.End,
@@ -444,7 +490,7 @@ private fun ChatBubbleRow(msg: MessageEntity, isAi: Boolean, sentThumb: ImageBit
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    RichMarkdownContent(markdown = msg.body, textColor = InkBlack)
+                    RichMarkdownContent(markdown = shownBody, textColor = InkBlack)
                     val modelTag = msg.senderDevice.removePrefix("friday-ai").trim(' ', '(', ')')
                     if (modelTag.isNotBlank()) {
                         Text(text = modelTag, style = MaterialTheme.typography.labelMedium, color = InkMuted)

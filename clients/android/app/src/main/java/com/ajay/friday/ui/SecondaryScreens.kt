@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -125,6 +126,7 @@ fun CallScreen(
     var turnDraft by remember { mutableStateOf("") }
     var elapsedSec by remember { mutableLongStateOf(0L) }
     var showCallTools by remember { mutableStateOf(false) }
+    val view = LocalView.current
     val isActive = audioSnapshot.lifecycle == CallLifecycleState.ACTIVE
     val isReconnecting = audioSnapshot.lifecycle == CallLifecycleState.RECONNECTING
     val hasVideoPreview = cameraSelection.activeMode != CameraFeedMode.OFF
@@ -272,7 +274,10 @@ fun CallScreen(
                         modifier = Modifier.size(50.dp),
                     ) {
                         IconButton(
-                            onClick = onToggleMute,
+                            onClick = {
+                                FridayHaptics.toggle(view)
+                                onToggleMute()
+                            },
                             modifier = Modifier.semantics { contentDescription = "Toggle call microphone" },
                         ) {
                             Icon(
@@ -289,7 +294,10 @@ fun CallScreen(
                         modifier = Modifier.size(50.dp),
                     ) {
                         IconButton(
-                            onClick = onToggleSpeaker,
+                            onClick = {
+                                FridayHaptics.toggle(view)
+                                onToggleSpeaker()
+                            },
                             modifier = Modifier.semantics { contentDescription = "Toggle call speakerphone" },
                         ) {
                             Icon(
@@ -306,7 +314,10 @@ fun CallScreen(
                         modifier = Modifier.size(50.dp),
                     ) {
                         IconButton(
-                            onClick = onFlipCamera,
+                            onClick = {
+                                FridayHaptics.toggle(view)
+                                onFlipCamera()
+                            },
                             modifier = Modifier.semantics { contentDescription = "Flip Camera" },
                         ) {
                             Icon(
@@ -322,7 +333,10 @@ fun CallScreen(
                         modifier = Modifier.size(50.dp),
                     ) {
                         IconButton(
-                            onClick = { onSelectCamera(CameraFeedMode.OFF) },
+                            onClick = {
+                                FridayHaptics.toggle(view)
+                                onSelectCamera(CameraFeedMode.OFF)
+                            },
                             modifier = Modifier.semantics { contentDescription = "Toggle call camera" },
                         ) {
                             Icon(
@@ -338,7 +352,10 @@ fun CallScreen(
                         modifier = Modifier.size(54.dp),
                     ) {
                         IconButton(
-                            onClick = onEmergencyStop,
+                            onClick = {
+                                FridayHaptics.warning(view)
+                                onEmergencyStop()
+                            },
                             modifier = Modifier.semantics { contentDescription = "Emergency Stop and Hang Up" },
                         ) {
                             Icon(
@@ -499,7 +516,10 @@ fun CallScreen(
                         Text("Call ${inv.callId} • Voice claim only until video consented", color = InkMuted, style = MaterialTheme.typography.bodySmall)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = { onAnswerIncomingInvite(inv.callId) },
+                                onClick = {
+                                    FridayHaptics.confirm(view)
+                                    onAnswerIncomingInvite(inv.callId)
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = MarvelRed, contentColor = PureWhite),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
@@ -509,7 +529,10 @@ fun CallScreen(
                                 Text("Answer")
                             }
                             OutlinedButton(
-                                onClick = { onDeclineIncomingInvite(inv.callId) },
+                                onClick = {
+                                    FridayHaptics.warning(view)
+                                    onDeclineIncomingInvite(inv.callId)
+                                },
                                 border = BorderStroke(1.dp, HairlineBorder),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
@@ -573,7 +596,10 @@ fun CallScreen(
             ) {
                 if (!isActive && !isReconnecting) {
                     Button(
-                        onClick = onStartCall,
+                        onClick = {
+                            FridayHaptics.confirm(view)
+                            onStartCall()
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = PureWhite),
                         shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
@@ -592,7 +618,10 @@ fun CallScreen(
                         modifier = Modifier.size(54.dp),
                     ) {
                         IconButton(
-                            onClick = onToggleMute,
+                            onClick = {
+                                FridayHaptics.toggle(view)
+                                onToggleMute()
+                            },
                             modifier = Modifier.semantics { contentDescription = "Toggle call microphone" },
                         ) {
                             Icon(
@@ -610,7 +639,10 @@ fun CallScreen(
                         modifier = Modifier.size(54.dp),
                     ) {
                         IconButton(
-                            onClick = onToggleSpeaker,
+                            onClick = {
+                                FridayHaptics.toggle(view)
+                                onToggleSpeaker()
+                            },
                             modifier = Modifier.semantics { contentDescription = "Toggle call speakerphone" },
                         ) {
                             Icon(
@@ -629,6 +661,7 @@ fun CallScreen(
                     ) {
                         IconButton(
                             onClick = {
+                                FridayHaptics.toggle(view)
                                 onSelectCamera(if (cameraSelection.activeMode == CameraFeedMode.OFF) CameraFeedMode.FRONT else CameraFeedMode.OFF)
                             },
                             modifier = Modifier.semantics { contentDescription = "Toggle call camera" },
@@ -648,7 +681,10 @@ fun CallScreen(
                     modifier = Modifier.size(58.dp),
                 ) {
                     IconButton(
-                        onClick = onEmergencyStop,
+                        onClick = {
+                            FridayHaptics.warning(view)
+                            onEmergencyStop()
+                        },
                         modifier = Modifier.semantics { contentDescription = "Emergency Stop and Hang Up" },
                     ) {
                         Icon(
@@ -881,6 +917,7 @@ private fun SettingsSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val view = LocalView.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -892,7 +929,10 @@ private fun SettingsSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = {
+                FridayHaptics.toggle(view)
+                onCheckedChange(it)
+            },
             colors = SwitchDefaults.colors(checkedTrackColor = MarvelRed),
         )
     }
@@ -904,8 +944,12 @@ private fun ScopeChip(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val view = LocalView.current
     Surface(
-        onClick = onClick,
+        onClick = {
+            FridayHaptics.toggle(view)
+            onClick()
+        },
         color = if (enabled) EmeraldSoft else PureWhite,
         shape = RoundedCornerShape(999.dp),
         border = BorderStroke(1.dp, if (enabled) EmeraldGreen else HairlineBorder),

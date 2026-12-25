@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ajay/friday/internal/devices"
+	"github.com/ajay/friday/internal/tasks"
 )
 
 func canonicalSelfDeviceID(rawID, fallbackDevice, role string) string {
@@ -111,12 +112,16 @@ func (s *Server) handlePostTakeoverFrame(w http.ResponseWriter, r *http.Request,
 		CurrentURL      string `json:"current_url"`
 		StatusText      string `json:"status_text"`
 		FrameJPEGBase64 string `json:"frame_jpeg_base64"`
+		ActiveInput     *bool  `json:"active_input,omitempty"`
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "BAD_JSON", "invalid takeover frame payload")
 		return
+	}
+	if body.ActiveInput != nil {
+		tasks.SetTakeoverActiveInput(taskID, *body.ActiveInput)
 	}
 	seq, err := s.tasks.SaveTakeoverFrame(r.Context(), taskOwner, taskID, body.CurrentURL, body.StatusText, body.FrameJPEGBase64)
 	if err != nil {

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TaskAlt
@@ -39,13 +40,17 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -80,11 +85,14 @@ fun SidebarDrawerContent(
     session: AdminSession,
     isTeammateMode: Boolean = false,
     userScopes: UserScopes = session.scopes,
+    pcWakeEnabled: Boolean = true,
+    onTogglePcWake: (Boolean) -> Unit = {},
     onNewChat: () -> Unit,
     onSelectScreen: (FridayScreen) -> Unit,
     onSelectThread: (String) -> Unit,
     onSignOut: () -> Unit,
 ) {
+    val view = LocalView.current
     val navOptions = if (isTeammateMode) {
         listOf(DrawerNavOption("New Chat", Icons.Rounded.Add, FridayScreen.CHAT, isNewChat = true))
     } else {
@@ -113,7 +121,7 @@ fun SidebarDrawerContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -142,7 +150,13 @@ fun SidebarDrawerContent(
                     NavigationDrawerItem(
                         selected = selected,
                         onClick = {
-                            if (opt.isNewChat) onNewChat() else opt.target?.let(onSelectScreen)
+                            if (opt.isNewChat) {
+                                FridayHaptics.confirm(view)
+                                onNewChat()
+                            } else {
+                                FridayHaptics.tap(view)
+                                opt.target?.let(onSelectScreen)
+                            }
                         },
                         icon = { Icon(opt.icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         label = {
@@ -159,20 +173,48 @@ fun SidebarDrawerContent(
                             unselectedTextColor = if (opt.isNewChat) MarvelRed else InkBlack,
                         ),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.height(46.dp),
+                        modifier = Modifier.height(41.dp),
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            if (!isTeammateMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = MarvelRed, modifier = Modifier.size(18.dp))
+                        Text("PC Wake Word", color = InkBlack, style = MaterialTheme.typography.labelLarge)
+                    }
+                    Switch(
+                        checked = pcWakeEnabled,
+                        onCheckedChange = {
+                            FridayHaptics.toggle(view)
+                            onTogglePcWake(it)
+                        },
+                        colors = SwitchDefaults.colors(checkedTrackColor = MarvelRed),
+                        modifier = Modifier.scale(0.82f),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
             HorizontalDivider(color = HairlineBorder)
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(4.dp))
 
             Text(
                 text = "Recent Chats",
                 color = InkMuted,
                 style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
             )
 
             // Recent chats list
@@ -199,7 +241,10 @@ fun SidebarDrawerContent(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (isCurrent) MarvelSoftRed else PureWhite)
-                                .clickable { onSelectThread(thread.threadId) }
+                                .clickable {
+                                    FridayHaptics.tap(view)
+                                    onSelectThread(thread.threadId)
+                                }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -232,7 +277,7 @@ fun SidebarDrawerContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -274,7 +319,10 @@ fun SidebarDrawerContent(
                         }
                     }
                     IconButton(
-                        onClick = onSignOut,
+                        onClick = {
+                            FridayHaptics.warning(view)
+                            onSignOut()
+                        },
                         modifier = Modifier.semantics { contentDescription = "Sign out" },
                     ) {
                         Icon(

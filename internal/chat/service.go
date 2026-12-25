@@ -415,6 +415,44 @@ func (s *Service) ListSyncEvents(ctx context.Context, owner string, afterSeq int
 	return res, rows.Err()
 }
 
+// ListThreadMessages returns the most recent non-deleted turns for threadID in chronological order.
+func (s *Service) ListThreadMessages(ctx context.Context, owner, threadID string, limit int) ([]MessageRecord, error) {
+	if limit <= 0 {
+		limit = 16
+	}
+	rows, err := s.store.Reader().QueryContext(
+		ctx,
+		`SELECT message_id, thread_id, client_id, sender_device, body_redacted, COALESCE(artifact_id, ''), seq, created_utc, version
+		 FROM messages
+		 WHERE owner = ? AND thread_id = ? AND deleted_utc IS NULL
+		 ORDER BY seq DESC
+		 LIMIT ?`,
+		owner, strings.TrimSpace(threadID), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var rev []MessageRecord
+	for rows.Next() {
+		var m MessageRecord
+		if err := rows.Scan(&m.MessageID, &m.ThreadID, &m.ClientID, &m.SenderDevice, &m.Body, &m.ArtifactID, &m.Seq, &m.CreatedUTC, &m.Version); err != nil {
+			return nil, err
+		}
+		m.SyncStatus = "server_accepted"
+		rev = append(rev, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Reverse DESC -> ASC chronological order
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev, nil
+}
+
 // GetSnapshot loads a consistent authorized state snapshot and current cursor.
 func (s *Service) GetSnapshot(ctx context.Context, owner string) (SnapshotResponse, error) {
 	var snap SnapshotResponse

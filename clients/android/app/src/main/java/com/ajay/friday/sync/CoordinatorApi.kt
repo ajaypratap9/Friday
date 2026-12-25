@@ -245,6 +245,7 @@ data class RemoteTakeoverFrame(
     val taskState: String,
     val takeoverState: String,
     val snapshotSuspended: Boolean,
+    val activeInput: Boolean = false,
     val frameJpegBase64: String = "",
     val updatedUtc: Long = 0L,
 )
@@ -429,6 +430,8 @@ interface CoordinatorTransport {
         prompt: String,
         attachments: List<InlineAttachmentPayload> = emptyList(),
         privateSession: Boolean = false,
+        purpose: String = "",
+        history: List<Pair<String, String>> = emptyList(),
     ): Result<ChatDispatchResult> = Result.failure(UnsupportedOperationException("Chat dispatch disabled"))
 
     suspend fun fetchTakeoverFrame(taskId: String): Result<RemoteTakeoverFrame> =

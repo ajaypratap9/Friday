@@ -80,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -87,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.ajay.friday.call.CallForegroundCoordinator
 import com.ajay.friday.call.CallLifecycleState
+import com.ajay.friday.call.CallRingtoneController
 import com.ajay.friday.call.CameraChooser
 import com.ajay.friday.call.CameraFeedMode
 import com.ajay.friday.call.CameraHardwareCaps
@@ -96,6 +98,7 @@ import com.ajay.friday.call.IncomingCallCoordinator
 import com.ajay.friday.call.LiveAudioDuplexClient
 import com.ajay.friday.call.LiveDuplexCallbacks
 import com.ajay.friday.call.LocalCallAudioController
+import com.ajay.friday.call.TelecomCallState
 import com.ajay.friday.push.OpaqueInviteProcessor
 import com.ajay.friday.push.OpaquePushInvite
 import com.ajay.friday.data.AdminSession
@@ -145,6 +148,7 @@ import com.ajay.friday.ui.CallScreen
 import com.ajay.friday.ui.ChatScreen
 import com.ajay.friday.ui.DeviceDetailScreen
 import com.ajay.friday.ui.DeviceScreen
+import com.ajay.friday.ui.FridayHaptics
 import com.ajay.friday.ui.LiveBrowserScreen
 import com.ajay.friday.ui.LoginScreen
 import com.ajay.friday.ui.MemoryScreen
@@ -194,6 +198,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun FridayRoot(db: FridayDatabase, openCallInitially: Boolean = false) {
     val context = LocalContext.current
+    val rootView = LocalView.current
     val scope = rememberCoroutineScope()
     var showSplash by remember { mutableStateOf(true) }
     var session by remember { mutableStateOf(SessionStore.load(context)) }
@@ -280,6 +285,7 @@ fun FridayAdminShell(
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
+    val rootView = LocalView.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
@@ -352,6 +358,7 @@ fun FridayAdminShell(
     var isReplying by remember { mutableStateOf(false) }
     var privateSession by remember { mutableStateOf(SessionStore.loadPrivateSession(context)) }
     var privateMessages by remember { mutableStateOf<List<MessageEntity>>(emptyList()) }
+    var pcWakeEnabled by remember { mutableStateOf(true) }
     var attachmentName by remember { mutableStateOf<String?>(null) }
     var attachmentPreview by remember { mutableStateOf<AttachmentDraft?>(null) }
     val sentThumbs = remember { mutableStateMapOf<String, ImageBitmap>() }
@@ -535,6 +542,13 @@ fun FridayAdminShell(
             if (!isTeammateMode) {
                 activeTransport.fetchDevices().onSuccess { fetched ->
                     db.deviceDao().replaceAll(fetched)
+                    fetched.firstOrNull { it.deviceId == "desktop-linux" }?.let { laptop ->
+                        if (laptop.lastConfirmedCapability.contains("wake_word:off")) {
+                            pcWakeEnabled = false
+                        } else if (laptop.lastConfirmedCapability.contains("wake_word:on")) {
+                            pcWakeEnabled = true
+                        }
+                    }
                 }
                 activeTransport.fetchModelRoles().onSuccess { modelRoles = it }
                 activeTransport.searchMemory(memoryQuery).onSuccess { res ->
@@ -751,6 +765,17 @@ fun FridayAdminShell(
         refreshCoordinatorState()
     }
 
+    LaunchedEffect(incomingSnapshot.telecomState) {
+        if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING) {
+            CallRingtoneController.startRinging(context)
+        } else {
+            CallRingtoneController.stopRinging(context)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { CallRingtoneController.stopRinging(context) }
+    }
+
     // Background foreground-active loop for proactive FRIDAY messages, incoming call invites, and remote utility commands
     LaunchedEffect(useLiveServer, offlineMode, session.accessToken) {
         if (!useLiveServer || offlineMode) return@LaunchedEffect
@@ -809,6 +834,17 @@ fun FridayAdminShell(
                 session = session,
                 isTeammateMode = isTeammateMode,
                 userScopes = liveScopes,
+                pcWakeEnabled = pcWakeEnabled,
+                onTogglePcWake = { enabled ->
+                    pcWakeEnabled = enabled
+                    scope.launch {
+                        activeTransport.sendDeviceCommand(
+                            "desktop-linux",
+                            if (enabled) "wake_word_on" else "wake_word_off",
+                        )
+                        statusNotice = if (enabled) "PC Wake Word ('Hey Friday') ON" else "PC Wake Word OFF"
+                    }
+                },
                 onNewChat = {
                     messages = emptyList()
                     activeThreadId = "thread-${UUID.randomUUID().toString().take(8)}"
@@ -858,6 +894,7 @@ fun FridayAdminShell(
                                 if (activeScreen == FridayScreen.CALL || activeScreen == FridayScreen.DEVICE_DETAIL) {
                                     IconButton(
                                         onClick = {
+                                            FridayHaptics.tap(rootView)
                                             activeScreen = if (activeScreen == FridayScreen.DEVICE_DETAIL) FridayScreen.DEVICES else FridayScreen.CHAT
                                         },
                                         modifier = Modifier.semantics { contentDescription = "Back to Chat" },
@@ -866,7 +903,10 @@ fun FridayAdminShell(
                                     }
                                 } else {
                                     IconButton(
-                                        onClick = { scope.launch { drawerState.open() } },
+                                        onClick = {
+                                            FridayHaptics.tap(rootView)
+                                            scope.launch { drawerState.open() }
+                                        },
                                         modifier = Modifier.semantics { contentDescription = "Open sidebar" },
                                     ) {
                                         Icon(Icons.Rounded.Menu, contentDescription = null, tint = InkBlack)
@@ -893,6 +933,7 @@ fun FridayAdminShell(
                                 if (activeScreen != FridayScreen.CALL) {
                                     Button(
                                         onClick = {
+                                            FridayHaptics.tap(rootView)
                                             if (liveScopes.canCall) {
                                                 activeScreen = FridayScreen.CALL
                                             } else {
@@ -1104,6 +1145,13 @@ fun FridayAdminShell(
                                         } else {
                                             emptyList()
                                         }
+                                        val privHistory = if (privateSession) {
+                                            privateMessages.takeLast(12).map { m ->
+                                                (if (m.senderDevice.startsWith("friday-ai")) "model" else "user") to m.body
+                                            }
+                                        } else {
+                                            emptyList()
+                                        }
                                         activeTransport.dispatchChat(
                                             threadId = activeThreadId,
                                             threadTitle = threadTitle,
@@ -1112,6 +1160,7 @@ fun FridayAdminShell(
                                             prompt = displayBody,
                                             attachments = atts,
                                             privateSession = privateSession,
+                                            history = privHistory,
                                         ).onSuccess { res ->
                                             val aiReplyEntity = MessageEntity(
                                                 messageId = res.aiMessage?.messageId ?: "AI-${res.requestId}",
@@ -1188,11 +1237,13 @@ fun FridayAdminShell(
                                 onCreateNewTask = { goalText ->
                                     scope.launch {
                                         activeTransport.dispatchChat(
-                                            threadId = activeThreadId,
+                                            threadId = "tasks-workspace",
                                             threadTitle = goalText.take(32),
-                                            clientId = "tsk-${UUID.randomUUID().toString().take(8)}",
+                                            clientId = "",
                                             requestId = "req-${System.nanoTime()}",
                                             prompt = goalText,
+                                            purpose = "task_dispatch",
+                                            privateSession = true,
                                         ).onSuccess { res ->
                                             taskNotice = if (res.taskId.isNotBlank()) {
                                                 activeBrowserTaskId = res.taskId

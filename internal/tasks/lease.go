@@ -121,6 +121,7 @@ type EventView struct {
 type ClaimInput struct {
 	Owner        string `json:"owner,omitempty"`
 	Worker       string `json:"worker"`
+	Target       string `json:"target,omitempty"`
 	LeaseSeconds int64  `json:"lease_seconds,omitempty"`
 }
 
@@ -532,9 +533,11 @@ func (s *Service) ClaimNextStep(ctx context.Context, in ClaimInput) (*ClaimedSte
 		WHERE (t.state IN ('queued','running') OR (t.state = 'waiting_device' AND t.reason = 'NO_WORKER' AND (t.target = ? OR (t.target = 'cloud-worker' AND ? LIKE 'cloud-worker%'))))
 		  AND t.expires > ?
 		  AND s.receipt IS NULL
+		  AND (? = '' OR t.target = ?)
 		  AND (s.step_state = 'queued' OR (s.step_state = 'running' AND s.lease_until IS NOT NULL AND s.lease_until <= ?))
 	`
-	args := []any{in.Worker, in.Worker, now, now}
+	targetFilter := strings.TrimSpace(in.Target)
+	args := []any{in.Worker, in.Worker, now, targetFilter, targetFilter, now}
 	if strings.TrimSpace(in.Owner) != "" {
 		query += ` AND s.owner = ?`
 		args = append(args, in.Owner)

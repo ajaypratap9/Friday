@@ -1287,4 +1287,23 @@ class Phase7AcceptanceTest {
             }
         }
     }
+
+    @Test
+    fun phase18HapticsAndSunflowerIncomingRingtoneChannelConfigured() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val nm = com.ajay.friday.data.NotificationHelper.ensureChannel(ctx)
+        val ch = nm.getNotificationChannel(com.ajay.friday.data.NotificationHelper.CHANNEL_CALL_INVITES)
+        assertTrue(ch != null)
+        assertTrue(ch!!.sound.toString().contains("friday_ringtone_sunflower") || ch.sound.toString().contains(com.ajay.friday.R.raw.friday_ringtone_sunflower.toString()))
+
+        val dummyView = android.view.View(ctx)
+        com.ajay.friday.ui.FridayHaptics.tap(dummyView)
+        com.ajay.friday.ui.FridayHaptics.confirm(dummyView)
+        com.ajay.friday.ui.FridayHaptics.toggle(dummyView)
+        com.ajay.friday.ui.FridayHaptics.heavy(dummyView)
+        com.ajay.friday.ui.FridayHaptics.warning(dummyView)
+
+        com.ajay.friday.call.CallRingtoneController.startRinging(ctx)
+        com.ajay.friday.call.CallRingtoneController.stopRinging(ctx)
+    }
 }

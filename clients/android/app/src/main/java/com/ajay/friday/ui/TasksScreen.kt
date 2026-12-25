@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +70,7 @@ fun TasksScreen(
     onResumeTakeover: (String) -> Unit = {},
     onStopTakeover: (String) -> Unit = {},
 ) {
+    val view = LocalView.current
     val activeBrowserTaskId = takeoverState?.taskId
         ?: tasks.firstOrNull {
             (it.operation.startsWith("browser.") || it.operation.startsWith("desktop.")) &&
@@ -167,6 +169,7 @@ fun TasksScreen(
                         Button(
                             onClick = {
                                 if (newTaskDraft.isNotBlank()) {
+                                    FridayHaptics.confirm(view)
                                     onCreateNewTask(newTaskDraft.trim())
                                     newTaskDraft = ""
                                 }
@@ -178,7 +181,10 @@ fun TasksScreen(
                             Text("Create Task")
                         }
                         OutlinedButton(
-                            onClick = onRefreshTasks,
+                            onClick = {
+                                FridayHaptics.tap(view)
+                                onRefreshTasks()
+                            },
                             border = BorderStroke(1.dp, HairlineBorder),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.defaultMinSize(minHeight = 40.dp),
@@ -186,7 +192,10 @@ fun TasksScreen(
                             Text("Refresh", color = InkBlack)
                         }
                         OutlinedButton(
-                            onClick = onRunLayoutCheck,
+                            onClick = {
+                                FridayHaptics.tap(view)
+                                onRunLayoutCheck()
+                            },
                             border = BorderStroke(1.dp, HairlineBorder),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
@@ -199,6 +208,7 @@ fun TasksScreen(
 
                     OutlinedButton(
                         onClick = {
+                            FridayHaptics.tap(view)
                             if (!activeBrowserTaskId.isNullOrBlank()) {
                                 onOpenLiveBrowser(activeBrowserTaskId)
                             } else {

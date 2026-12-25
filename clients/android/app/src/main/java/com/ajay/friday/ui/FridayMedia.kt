@@ -159,21 +159,24 @@ fun SplashScreenOverlay(
     subtitle: String = "Personal AI Workspace",
     onFinished: () -> Unit,
 ) {
-    var visibleAnim by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
+    var dismissing by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        targetValue = if (visibleAnim) 1f else 0.88f,
-        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        targetValue = if (expanded) 1f else 0.90f,
+        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
         label = "splashScale",
     )
     val alpha by animateFloatAsState(
-        targetValue = if (visibleAnim) 1f else 0f,
-        animationSpec = tween(durationMillis = 360),
+        targetValue = if (dismissing) 0f else 1f,
+        animationSpec = tween(durationMillis = 220),
         label = "splashAlpha",
     )
 
     LaunchedEffect(Unit) {
-        visibleAnim = true
-        delay(1050L)
+        expanded = true
+        delay(820L)
+        dismissing = true
+        delay(220L)
         onFinished()
     }
 

@@ -764,6 +764,8 @@ class HttpCoordinatorTransport(
         prompt: String,
         attachments: List<InlineAttachmentPayload>,
         privateSession: Boolean,
+        purpose: String,
+        history: List<Pair<String, String>>,
     ): Result<ChatDispatchResult> = withContext(Dispatchers.IO) {
         runCatching {
             val attArr = JSONArray()
@@ -783,7 +785,18 @@ class HttpCoordinatorTransport(
                 put("client_id", clientId)
                 put("request_id", requestId)
                 put("prompt", prompt)
+                if (purpose.isNotBlank()) put("purpose", purpose)
                 if (privateSession) put("private_session", true)
+                if (history.isNotEmpty()) {
+                    val hArr = JSONArray()
+                    for ((roleName, bodyText) in history) {
+                        hArr.put(JSONObject().apply {
+                            put("role", roleName)
+                            put("text", bodyText)
+                        })
+                    }
+                    put("history", hArr)
+                }
                 if (attachments.isNotEmpty()) put("attachments", attArr)
             }
             val (code, text) = request("POST", "/v1/chat/dispatch", payload.toString())
@@ -820,6 +833,7 @@ class HttpCoordinatorTransport(
                 taskState = obj.optString("task_state", "running"),
                 takeoverState = obj.optString("takeover_state", "automated"),
                 snapshotSuspended = obj.optBoolean("snapshot_suspended", false),
+                activeInput = obj.optBoolean("active_input", false),
                 frameJpegBase64 = obj.optString("frame_jpeg_base64", ""),
                 updatedUtc = obj.optLong("updated_utc", 0L),
             )

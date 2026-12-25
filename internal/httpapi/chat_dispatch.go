@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -29,6 +30,11 @@ type TaskLaunchRequest struct {
 
 var urlExtractor = regexp.MustCompile(`https?://[^\s<>"']+`)
 
+type chatHistoryTurn struct {
+	Role string `json:"role"` // "user" | "model"
+	Text string `json:"text"`
+}
+
 type chatDispatchInput struct {
 	ThreadID       string                    `json:"thread_id"`
 	ThreadTitle    string                    `json:"thread_title"`
@@ -37,6 +43,7 @@ type chatDispatchInput struct {
 	Prompt         string                    `json:"prompt"`
 	Purpose        string                    `json:"purpose"`
 	PrivateSession bool                      `json:"private_session"`
+	History        []chatHistoryTurn         `json:"history,omitempty"`
 	Attachments    []policy.InlineAttachment `json:"attachments,omitempty"`
 }
 
@@ -76,6 +83,16 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
+	var priorMsgs []chat.MessageRecord
+	if !in.PrivateSession {
+		priorMsgs, _ = s.chatSvc.ListThreadMessages(r.Context(), owner, threadID, 14)
+	}
+
+	var firstAttachmentName string
+	if len(in.Attachments) > 0 {
+		firstAttachmentName = strings.TrimSpace(in.Attachments[0].Name)
+	}
+
 	var userMsg *chat.MessageRecord
 	if !in.PrivateSession && strings.TrimSpace(in.ClientID) != "" {
 		msg, err := s.chatSvc.PostMessage(r.Context(), chat.PostMessageInput{
@@ -84,6 +101,7 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 			ThreadID:     threadID,
 			ThreadTitle:  in.ThreadTitle,
 			ClientID:     in.ClientID,
+			ArtifactID:   firstAttachmentName,
 			Body:         prompt,
 		})
 		if err == nil {
@@ -264,6 +282,8 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		Prompt:        prompt,
 		Attachments:   in.Attachments,
 	}
+
+	// Inject persistent memory facts & thread-bound prior image/document context cleanly.
 	if scopes.CanMemory && !in.PrivateSession {
 		if memRes, err := s.memory.Search(r.Context(), memory.QueryInput{Owner: owner, Query: prompt}); err == nil && len(memRes.Hits) > 0 {
 			max := len(memRes.Hits)
@@ -278,6 +298,60 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 					SourceRef: h.Record.SourceRef,
 				})
 			}
+		} else if recentMem, err := s.memory.Search(r.Context(), memory.QueryInput{Owner: owner, Query: ""}); err == nil && len(recentMem.Hits) > 0 {
+			max := len(recentMem.Hits)
+			if max > 4 {
+				max = 4
+			}
+			for _, h := range recentMem.Hits[:max] {
+				raw.ContextItems = append(raw.ContextItems, policy.ContextItem{
+					Kind:      "fact",
+					DataClass: policy.DataShared,
+					Text:      h.Record.ContentText,
+					SourceRef: h.Record.SourceRef,
+				})
+			}
+		}
+	}
+
+	// Feed multi-turn conversation history (including prior image/file notes) into Gemini/Groq context!
+	for _, m := range priorMsgs {
+		if userMsg != nil && m.MessageID == userMsg.MessageID {
+			continue
+		}
+		txt := strings.TrimSpace(m.Body)
+		if m.ArtifactID != "" {
+			txt = "[Attached Image/File: " + m.ArtifactID + "] " + txt
+		}
+		if txt == "" {
+			continue
+		}
+		kind := "history_user"
+		if strings.HasPrefix(strings.ToLower(m.SenderDevice), "friday-ai") {
+			kind = "history_model"
+		}
+		raw.ContextItems = append(raw.ContextItems, policy.ContextItem{
+			Kind:      kind,
+			DataClass: policy.DataShared,
+			Text:      txt,
+			SourceRef: m.MessageID,
+		})
+	}
+	if in.PrivateSession {
+		for _, h := range in.History {
+			txt := strings.TrimSpace(h.Text)
+			if txt == "" {
+				continue
+			}
+			kind := "history_user"
+			if strings.EqualFold(h.Role, "model") || strings.EqualFold(h.Role, "assistant") {
+				kind = "history_model"
+			}
+			raw.ContextItems = append(raw.ContextItems, policy.ContextItem{
+				Kind:      kind,
+				DataClass: policy.DataShared,
+				Text:      txt,
+			})
 		}
 	}
 
@@ -287,6 +361,30 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		tag = string(res.Role)
 	}
 	aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, tag, res.VisibleText)
+
+	// Persist visual attachment digest & durable user memory asynchronously (never on Private Session or Teammate).
+	if isAdmin && !in.PrivateSession && scopes.CanMemory && res.ErrorCode == "" && strings.TrimSpace(res.VisibleText) != "" {
+		if len(in.Attachments) > 0 {
+			attSummary := firstAttachmentName
+			if attSummary == "" {
+				attSummary = "attachment"
+			}
+			replyDigest := strings.TrimSpace(res.VisibleText)
+			if len(replyDigest) > 420 {
+				replyDigest = replyDigest[:420] + "..."
+			}
+			_, _ = s.memory.Write(r.Context(), memory.WriteInput{
+				Owner:       owner,
+				RecordType:  memory.TypeEpisode,
+				Project:     "chat:" + threadID,
+				Sensitivity: policy.DataShared,
+				ContentText: "Shared " + attSummary + " in chat: " + replyDigest,
+				SourceRef:   "chat:" + threadID,
+			})
+		} else if s.isLiveModelMode() && len(prompt) >= 18 {
+			s.extractAndSaveMemoryAsync(owner, threadID, prompt, res.VisibleText)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"request_id":     reqID,
 		"action_type":    "chat",
@@ -300,6 +398,44 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		"user_message":   userMsg,
 		"ai_message":     aiMsg,
 	})
+}
+
+func (s *Server) extractAndSaveMemoryAsync(owner, threadID, prompt, reply string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		memPrompt := "Extract AT MOST ONE durable personal fact, preference, name, goal, or instruction from this user message ONLY if worth remembering long-term. Ignore greetings, simple Q&A, and one-off commands.\n" +
+			`Return JSON only: {"save":true,"fact":"concise 1-sentence third-person fact"} or {"save":false}` + "\n" +
+			"User: " + prompt + "\nAssistant summary: " + reply
+		out := s.router.Route(ctx, policy.RawModelRequest{
+			RequestID:     "memx-" + uuid.NewString()[:8],
+			Owner:         owner,
+			Purpose:       policy.PurposeClassification,
+			Modality:      policy.ModalityText,
+			Sensitivity:   policy.DataShared,
+			ProviderGrant: true,
+			Prompt:        memPrompt,
+		})
+		raw := strings.TrimSpace(out.VisibleText)
+		raw = strings.TrimPrefix(raw, "```json")
+		raw = strings.TrimPrefix(raw, "```")
+		raw = strings.TrimSuffix(raw, "```")
+		raw = strings.TrimSpace(raw)
+		var parsed struct {
+			Save bool   `json:"save"`
+			Fact string `json:"fact"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil && parsed.Save && strings.TrimSpace(parsed.Fact) != "" {
+			_, _ = s.memory.Write(ctx, memory.WriteInput{
+				Owner:       owner,
+				RecordType:  "fact",
+				Project:     "personal",
+				Sensitivity: policy.DataShared,
+				ContentText: strings.TrimSpace(parsed.Fact),
+				SourceRef:   "auto:" + threadID,
+			})
+		}
+	}()
 }
 
 func (s *Server) persistAIReply(r *http.Request, privateSession bool, owner, threadID, reqID, modelTag, text string) *chat.MessageRecord {
@@ -329,36 +465,45 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 	urlMatch := urlExtractor.FindString(prompt)
 	lower := strings.ToLower(prompt)
 
+	if strings.EqualFold(explicitPurpose, "desktop_task") {
+		return intentDecision{Route: "desktop", Goal: prompt, TargetURL: urlMatch}
+	}
+	if strings.EqualFold(explicitPurpose, "browser_task") {
+		return intentDecision{Route: "browser", Goal: prompt, TargetURL: urlMatch}
+	}
+	forceTask := strings.EqualFold(explicitPurpose, "task_dispatch")
+
 	// Fast proactive call cue
 	if containsAny(lower, "call me right now", "call me now", "mujhe call karo", "phone me now") {
 		return intentDecision{Route: "proactive_call", Goal: prompt}
 	}
 	// Explicit memory save cue
-	if isAdmin && containsAny(lower, "remember that", "remember this", "yaad rakhna", "save to memory") {
+	if !forceTask && isAdmin && containsAny(lower, "remember that", "remember this", "yaad rakhna", "save to memory") {
 		return intentDecision{Route: "memory_save", Goal: prompt, MemoryFact: prompt}
 	}
 
-	// Deterministic mock fallback for automated tests (never calls external live network)
-	if s.router == nil || !s.isLiveModelMode() {
+	// Deterministic rule routing when mock mode OR explicit manual task creation
+	if s.router == nil || !s.isLiveModelMode() || forceTask {
 		actionVerb := containsAny(lower, "open ", "launch ", "play ", "watch ", "use ", "control ", "search ", "browse ", "visit ", "click ", "type ", "kholo", "chalao")
 		desktopHint := containsAny(lower, "desktop", "pc", "laptop", "screen", "brave", "cursor", "keyboard", "terminal", "files", "calculator", "vs code", "app")
-		browserHint := urlMatch != "" || containsAny(lower, "browser", "website", "youtube", "web ", "chrome", "page")
-		if actionVerb && desktopHint {
+		browserHint := urlMatch != "" || containsAny(lower, "browser", "website", "youtube", "web ", "chrome", "page", "cloud")
+		if isAdmin && ((forceTask && !browserHint) || (actionVerb && desktopHint)) {
 			return intentDecision{Route: "desktop", Goal: prompt, TargetURL: urlMatch}
 		}
-		if actionVerb && browserHint {
+		if actionVerb && browserHint || forceTask {
 			return intentDecision{Route: "browser", Goal: prompt, TargetURL: urlMatch}
 		}
 		return intentDecision{Route: "chat", Goal: prompt}
 	}
 
 	// Live LLM zero-hardcoding intent classification via Gemini
-	clfPrompt := "Classify this user request into ONE JSON object only (no markdown).\n" +
+	clfPrompt := "Classify this user message into ONE JSON object only (no markdown).\n" +
 		"Routes:\n" +
-		`- "desktop": User wants FRIDAY to control their Linux PC/screen, open or interact with desktop apps (Brave, Chrome, Files, Terminal, VS Code, Calculator, system UI), move mouse/cursor/keyboard, or do multi-step desktop actions.` + "\n" +
-		`- "browser": User specifically wants an isolated headless browser task (checking a public website, searching a web page, filling a form) without mentioning their laptop/PC apps.` + "\n" +
+		`- "desktop": User wants FRIDAY to control their laptop/PC screen, open or operate Linux apps (Brave, Chrome, YouTube on PC, Files, Terminal, VS Code, Calculator, system UI, cursor, keyboard, folders, notifications on PC), or do ANY task on their computer/laptop.` + "\n" +
+		`- "browser": User wants an isolated Cloud Browser task (browsing websites, searching the web in cloud browser, filling web forms in cloud browser) when laptop/PC desktop isn't requested.` + "\n" +
 		`- "proactive_call": User explicitly wants FRIDAY to ring/call their phone right now.` + "\n" +
-		`- "chat": Normal question, coding help, formula, reasoning, explanation, or conversation.` + "\n" +
+		`- "chat": Normal conversation, Q&A, coding help, formula, explaining an image/file, or follow-up questions in chat.` + "\n" +
+		`Note: Manual Tasks tab requests always prefer "desktop" unless specifically requesting cloud browser.` + "\n" +
 		`Return JSON: {"route":"chat|browser|desktop|proactive_call","goal":"clean imperative goal","target_url":"optional https://... if explicitly mentioned"}` + "\n" +
 		"User message: " + prompt
 

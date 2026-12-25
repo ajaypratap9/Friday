@@ -253,6 +253,11 @@ func run(args []string) error {
 		}
 		api.StartProactiveLoop(sigCtx)
 		api.SetTaskLauncher(func(req httpapi.TaskLaunchRequest) {
+			if strings.HasPrefix(req.Operation, "desktop.") && os.Getenv("FRIDAY_EXTERNAL_PC_AGENT") == "1" {
+				// Standalone PC agent daemon (friday-pc-agent) claims desktop-linux steps via /v1/steps/claim.
+				logger.Info("desktop_task_queued_for_pc_agent", "task_id", req.TaskID, "target", req.Target)
+				return
+			}
 			go func() {
 				var cmd *exec.Cmd
 				if strings.HasPrefix(req.Operation, "desktop.") {

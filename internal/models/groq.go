@@ -59,25 +59,37 @@ func (g *GroqAdapter) Infer(ctx context.Context, req ProviderRequest) (ProviderR
 		}
 	}
 
+	messages := []map[string]string{
+		{"role": "system", "content": DefaultSystemPrompt(req.ReadOnly)},
+	}
 	var userMsg strings.Builder
 	for _, item := range req.RedactedContext {
-		userMsg.WriteString("[")
-		userMsg.WriteString(item.Kind)
-		userMsg.WriteString("] ")
-		userMsg.WriteString(item.Text)
-		userMsg.WriteByte('\n')
+		switch item.Kind {
+		case "history_user":
+			if txt := strings.TrimSpace(item.Text); txt != "" {
+				messages = append(messages, map[string]string{"role": "user", "content": txt})
+			}
+		case "history_model":
+			if txt := strings.TrimSpace(item.Text); txt != "" {
+				messages = append(messages, map[string]string{"role": "assistant", "content": txt})
+			}
+		default:
+			userMsg.WriteString("[")
+			userMsg.WriteString(item.Kind)
+			userMsg.WriteString("] ")
+			userMsg.WriteString(item.Text)
+			userMsg.WriteByte('\n')
+		}
 	}
 	userMsg.WriteString(req.Prompt)
+	messages = append(messages, map[string]string{"role": "user", "content": userMsg.String()})
 
 	payload, err := json.Marshal(map[string]any{
 		"model":       g.role.Model,
 		"temperature": 0.2,
 		"max_tokens":  512,
 		"tool_choice": "none",
-		"messages": []map[string]string{
-			{"role": "system", "content": DefaultSystemPrompt(req.ReadOnly)},
-			{"role": "user", "content": userMsg.String()},
-		},
+		"messages":    messages,
 	})
 	if err != nil {
 		return ProviderResponse{}, err

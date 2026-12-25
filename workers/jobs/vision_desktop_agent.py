@@ -543,6 +543,91 @@ def create_desktop_backend():
         return VirtualDesktopInput()
 
 
+def _frame_diff_pct(before_jpeg: bytes, after_jpeg: bytes) -> float:
+    """Computes visual difference % between two desktop frames to catch ineffective clicks/types."""
+    try:
+        import numpy as np
+        a = np.asarray(Image.open(io.BytesIO(before_jpeg)).resize((320, 180)), dtype=np.int16)
+        b = np.asarray(Image.open(io.BytesIO(after_jpeg)).resize((320, 180)), dtype=np.int16)
+        changed = (abs(a - b).sum(axis=2) > 36).sum()
+        return round((float(changed) / float(320 * 180)) * 100.0, 2)
+    except Exception:
+        return -1.0
+
+
+def _vision_candidates(primary_key: str, primary_model: str) -> list[tuple[str, str]]:
+    models = []
+    for m in (primary_model, "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
+        m = (m or "").strip()
+        if m and m not in models:
+            models.append(m)
+    keys = []
+    for k in (
+        os.environ.get("GEMINI_PLAN_KEY", ""),
+        primary_key,
+        os.environ.get("GEMINI_CHAT_KEY", ""),
+        os.environ.get("GEMINI_LIVE_KEY", ""),
+    ):
+        k = (k or "").strip()
+        if k and k not in keys:
+            keys.append(k)
+    pairs: list[tuple[str, str]] = []
+    for m in models:
+        for k in keys:
+            pairs.append((m, k))
+    return pairs
+
+
+def _post_gemini_vision(api_key: str, model: str, payload: dict, timeout: int = 30) -> dict:
+    last_err: Exception | None = None
+    for m, k in _vision_candidates(api_key, model):
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "x-goog-api-key": k},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore")[:240]
+            except Exception:
+                pass
+            last_err = RuntimeError(f"Vision HTTP {e.code} ({m}): {body}")
+            if e.code in (404, 429, 500, 502, 503, 504):
+                continue
+            raise last_err
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or RuntimeError("No Gemini vision key/model succeeded")
+
+
+def verify_desktop_goal(api_key: str, model: str, goal: str, jpeg_bytes: bytes, claimed_summary: str) -> tuple[bool, str]:
+    """Independent visual self-verification gate before allowing desktop agent to report done."""
+    prompt = (
+        f"Goal: {goal}\nClaimed completion summary: {claimed_summary}\n"
+        "Inspect ONLY the provided screenshot objectively. Is the requested goal ACTUALLY visibly accomplished on screen right now?\n"
+        'Return ONLY JSON: {"verified":true|false,"reason":"brief exact observation"}'
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(jpeg_bytes).decode()}}]}],
+        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+    }
+    try:
+        d = _post_gemini_vision(api_key, model, payload, timeout=22)
+        txt = d["candidates"][0]["content"]["parts"][0]["text"].strip()
+        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.DOTALL).strip()
+        parsed = json.loads(txt)
+        return bool(parsed.get("verified", False)), str(parsed.get("reason", ""))
+    except Exception as exc:
+        print(f"[verify_desktop_goal] {exc}", file=sys.stderr, flush=True)
+        return False, f"Verification call failed: {exc}"
+
+
 def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, history: list[str], step: int, orig_w: int, orig_h: int) -> dict:
     sys_prompt = (
         "You are FRIDAY Desktop Computer-Use Vision Agent controlling Ajay's Linux GNOME desktop visually (just like Skydive). "
@@ -587,14 +672,7 @@ def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, hi
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
 
-    req = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=35) as resp:
-        d = json.loads(resp.read())
+    d = _post_gemini_vision(api_key, model, payload, timeout=35)
     txt = d["candidates"][0]["content"]["parts"][0]["text"].strip()
     txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.DOTALL).strip()
     return json.loads(txt)
@@ -622,8 +700,10 @@ def safe_launch_app(app_name: str, opt_url: str = ""):
     exe_name = allowed.get(key, key)
     exe = shutil.which(exe_name) or shutil.which(app_name.strip())
     if not exe or "/" in app_name.strip().replace(exe or "", ""):
-        raise RuntimeError(f"Requested app '{app_name}' not found or disallowed")
+        return False
     cmd = [exe]
+    if exe_name in ("brave-browser", "google-chrome", "chromium"):
+        cmd.append("--new-window")
     if opt_url and (opt_url.startswith("https://") or opt_url.startswith("http://")):
         cmd.append(opt_url)
     env = dict(os.environ)
@@ -631,13 +711,14 @@ def safe_launch_app(app_name: str, opt_url: str = ""):
     env.setdefault("WAYLAND_DISPLAY", "wayland-0")
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
 
 
 def run_agent(coord_url: str, token: str, task_id: str, goal: str):
-    api_key = (os.environ.get("GEMINI_CHAT_KEY") or os.environ.get("GEMINI_PLAN_KEY") or "").strip()
+    api_key = (os.environ.get("GEMINI_PLAN_KEY") or os.environ.get("GEMINI_CHAT_KEY") or os.environ.get("GEMINI_LIVE_KEY") or "").strip()
     model = os.environ.get("FRIDAY_VISION_MODEL", "gemini-3-flash-preview").strip()
     if not api_key:
-        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": "Missing GEMINI_CHAT_KEY"})
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": "Missing GEMINI_PLAN_KEY/GEMINI_CHAT_KEY"})
         return
 
     coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "running", "receipt": f"Starting desktop vision agent ({model})"})
@@ -722,8 +803,16 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
 
             if act == "done":
                 summary = str(plan.get("summary") or "Completed desktop goal.")
+                final_shot, _, _ = vdev.capture_frame()
+                verified, reason = verify_desktop_goal(api_key, model, goal, final_shot, summary)
+                if not verified and step < 21:
+                    history.append(f"Step {step} VERIFICATION REJECTED 'done': {reason or 'Goal not visually confirmed yet'}. Keep working cleanly.")
+                    time.sleep(0.5)
+                    continue
+                if not verified:
+                    coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": f"Unverified: {reason or summary}"[:220]})
+                    return
                 try:
-                    final_shot, _, _ = vdev.capture_frame()
                     Path("/tmp/friday-desktop-final.jpg").write_bytes(final_shot)
                     coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
                         "current_url": last_url,
@@ -746,9 +835,16 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                     last_url = opt_url
                 # Move cursor to center of captured primary monitor so new windows spawn here
                 vdev.move_norm(0.5, 0.5, steps=8)
-                safe_launch_app(app, opt_url)
-                history.append(f"Step {step}: opened app {app} {opt_url}".strip())
+                launched = safe_launch_app(app, opt_url)
+                if not launched and app.strip():
+                    # Universal human fallback via GNOME Overview Search for any installed GUI app
+                    vdev.press_key("super")
+                    time.sleep(0.55)
+                    vdev.type_text(app.strip(), press_enter=True)
                 time.sleep(2.4)
+                after_shot, _, _ = vdev.capture_frame()
+                diff = _frame_diff_pct(jpeg_bytes, after_shot)
+                history.append(f"Step {step}: opened app '{app}' (screen changed {diff}%)" + (" - WARNING window may have spawned elsewhere, check screen or press Super" if 0 <= diff < 0.4 else ""))
             elif act == "move":
                 nx = float(plan.get("x", 500)) / 1000.0
                 ny = float(plan.get("y", 500)) / 1000.0
@@ -762,16 +858,22 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                 btn = BTN_RIGHT if btn_str == "right" else BTN_LEFT
                 clicks = 2 if btn_str == "double" else 1
                 vdev.click_norm(nx, ny, button=btn, clicks=clicks)
-                history.append(f"Step {step}: {btn_str} click at ({plan.get('x')},{plan.get('y')}) - {status_txt}")
-                time.sleep(1.1)
+                time.sleep(1.0)
+                after_shot, _, _ = vdev.capture_frame()
+                diff = _frame_diff_pct(jpeg_bytes, after_shot)
+                note = " - WARNING click caused minimal screen change, adjust target!" if 0 <= diff < 0.15 else f" (screen changed {diff}%)"
+                history.append(f"Step {step}: {btn_str} click at ({plan.get('x')},{plan.get('y')}) - {status_txt}{note}")
             elif act == "type":
                 if "x" in plan and "y" in plan and plan["x"] is not None:
                     vdev.click_norm(float(plan["x"]) / 1000.0, float(plan["y"]) / 1000.0)
                     time.sleep(0.2)
                 text = str(plan.get("text", ""))
                 vdev.type_text(text, press_enter=bool(plan.get("press_enter", False)))
-                history.append(f"Step {step}: typed '{text[:40]}'")
-                time.sleep(1.3)
+                time.sleep(1.2)
+                after_shot, _, _ = vdev.capture_frame()
+                diff = _frame_diff_pct(jpeg_bytes, after_shot)
+                note = " - WARNING input had minimal visible change (ensure field focused)" if 0 <= diff < 0.15 else f" (screen changed {diff}%)"
+                history.append(f"Step {step}: typed '{text[:40]}'{note}")
             elif act == "hotkey":
                 keys = [str(k) for k in plan.get("keys", [])]
                 vdev.hotkey(keys)
@@ -793,7 +895,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                 time.sleep(float(plan.get("seconds", 1.5)))
                 history.append(f"Step {step}: wait")
 
-        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "succeeded", "receipt": "Desktop steps completed (22 steps)"})
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": "Stopped after 22 steps without verified goal completion"})
     except Exception as exc:
         coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": str(exc)[:220]})
     finally:

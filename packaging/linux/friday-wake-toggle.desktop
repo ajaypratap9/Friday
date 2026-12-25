@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FRIDAY Wake Toggle
+Comment=Toggle FRIDAY 'Hey Friday' voice wake listener on this PC
+Exec=friday-pc-agent --toggle-wake
+Icon=friday-profile
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=friday;wake;voice;assistant;

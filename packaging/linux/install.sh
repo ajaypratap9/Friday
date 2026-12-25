@@ -31,8 +31,20 @@ else
 fi
 
 install -m 0755 "$REPO_ROOT/clients/linux/scripts/panel_gtk4.py" "$PREFIX/bin/friday-panel"
+install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday_pc_agent.py" "$PREFIX/bin/friday-pc-agent"
+install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday_voice_card.py" "$PREFIX/bin/friday-voice-card"
 install -m 0644 "$REPO_ROOT/packaging/linux/friday-assistant.desktop" "$PREFIX/share/applications/friday-assistant.desktop"
+install -m 0644 "$REPO_ROOT/packaging/linux/friday-wake-toggle.desktop" "$PREFIX/share/applications/friday-wake-toggle.desktop"
 install -m 0644 "$REPO_ROOT/packaging/linux/friday-user.service" "$PREFIX/lib/systemd/user/friday-user.service"
+install -m 0644 "$REPO_ROOT/packaging/linux/friday-pc-agent.service" "$PREFIX/lib/systemd/user/friday-pc-agent.service"
+
+# When installing directly into user home (no --destdir), also expose systemd units in ~/.config/systemd/user
+if [[ -z "$DEST_ROOT" ]]; then
+  USER_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  mkdir -p "$USER_SYSTEMD_DIR"
+  install -m 0644 "$REPO_ROOT/packaging/linux/friday-user.service" "$USER_SYSTEMD_DIR/friday-user.service"
+  install -m 0644 "$REPO_ROOT/packaging/linux/friday-pc-agent.service" "$USER_SYSTEMD_DIR/friday-pc-agent.service"
+fi
 
 # Write non-secret runtime defaults (never copy .env API keys into package dirs)
 cat >"$CONF_DIR/ai-mode.env" <<'EOF'
