@@ -4,6 +4,7 @@ import android.content.Context
 import com.ajay.friday.R
 import com.ajay.friday.data.DeviceEntity
 import com.ajay.friday.data.TaskEntity
+import com.ajay.friday.data.UserScopes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -154,6 +155,19 @@ class HttpCoordinatorTransport(
                 error("HTTP $code: $text")
             }
             val root = JSONObject(text)
+            val threads = mutableListOf<RemoteThreadItem>()
+            val threadArr = root.optJSONArray("threads") ?: JSONArray()
+            for (i in 0 until threadArr.length()) {
+                val t = threadArr.getJSONObject(i)
+                threads.add(
+                    RemoteThreadItem(
+                        threadId = t.getString("thread_id"),
+                        title = t.optString("title", "Chat"),
+                        project = t.optString("project", ""),
+                        updatedUtc = t.optLong("updated_utc", 0L),
+                    )
+                )
+            }
             val msgs = mutableListOf<RemoteMessage>()
             val msgArr = root.optJSONArray("messages") ?: JSONArray()
             for (i in 0 until msgArr.length()) {
@@ -166,6 +180,7 @@ class HttpCoordinatorTransport(
             }
             RemoteSnapshot(
                 cursor = root.optLong("cursor", 0L),
+                threads = threads,
                 messages = msgs,
                 tasks = emptyList<TaskEntity>(),
                 devices = devs,
@@ -213,12 +228,14 @@ class HttpCoordinatorTransport(
                 error(msg)
             }
             val obj = JSONObject(text)
+            val role = obj.optString("role", "admin")
             RemoteAuthSession(
                 owner = obj.getString("owner"),
                 displayName = obj.optString("display_name", obj.getString("owner")),
                 username = obj.optString("username", obj.getString("owner")),
-                role = obj.optString("role", "admin"),
+                role = role,
                 accessToken = obj.getString("access_token"),
+                scopes = parseUserScopes(obj.optJSONObject("scopes"), role),
             )
         }
     }
@@ -895,6 +912,204 @@ class HttpCoordinatorTransport(
                 )
             }
         }
+
+    override suspend fun pushSelfGallery(
+        deviceId: String,
+        total: Int,
+        items: List<RemoteGalleryItem>,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val arr = JSONArray()
+            for (it in items) {
+                arr.put(
+                    JSONObject().apply {
+                        put("index", it.index)
+                        put("media_id", it.mediaId)
+                        put("filename", it.filename)
+                        put("taken_utc", it.takenUtc)
+                        put("thumb_base64", it.thumbBase64)
+                    }
+                )
+            }
+            val payload = JSONObject().apply {
+                put("device_id", deviceId)
+                put("total", total)
+                put("items", arr)
+            }
+            val (code, text) = request("POST", "/v1/devices/self/gallery", payload.toString())
+            if (code !in 200..299) error("HTTP $code: $text")
+        }
+    }
+
+    override suspend fun fetchDeviceGallery(
+        deviceId: String,
+        offset: Int,
+        limit: Int,
+    ): Result<RemoteGalleryPage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request(
+                "GET",
+                "/v1/devices/${URLEncoder.encode(deviceId, "UTF-8")}/gallery?offset=$offset&limit=$limit",
+                null,
+            )
+            if (code !in 200..299) error("HTTP $code: $text")
+            val obj = JSONObject(text)
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val items = mutableListOf<RemoteGalleryItem>()
+            for (i in 0 until arr.length()) {
+                val it = arr.getJSONObject(i)
+                items.add(
+                    RemoteGalleryItem(
+                        index = it.optInt("index", offset + i),
+                        mediaId = it.optString("media_id", ""),
+                        filename = it.optString("filename", "photo_$i"),
+                        takenUtc = it.optLong("taken_utc", 0L),
+                        thumbBase64 = it.optString("thumb_base64", ""),
+                    )
+                )
+            }
+            RemoteGalleryPage(
+                deviceId = obj.optString("device_id", deviceId),
+                offset = obj.optInt("offset", offset),
+                limit = obj.optInt("limit", limit),
+                total = obj.optInt("total", items.size),
+                hasMore = obj.optBoolean("has_more", false),
+                items = items,
+            )
+        }
+    }
+
+    override suspend fun sendDeviceCommand(deviceId: String, command: String): Result<RemoteDeviceCommand> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("command", command)
+                    put("args", JSONObject())
+                }
+                val (code, text) = request(
+                    "POST",
+                    "/v1/devices/${URLEncoder.encode(deviceId, "UTF-8")}/commands",
+                    payload.toString(),
+                )
+                if (code !in 200..299) error("HTTP $code: $text")
+                parseDeviceCommand(JSONObject(text))
+            }
+        }
+
+    override suspend fun pollSelfCommands(deviceId: String): Result<List<RemoteDeviceCommand>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (code, text) = request(
+                    "GET",
+                    "/v1/devices/self/commands?device_id=${URLEncoder.encode(deviceId, "UTF-8")}",
+                    null,
+                )
+                if (code !in 200..299) error("HTTP $code: $text")
+                val arr = JSONObject(text).optJSONArray("commands") ?: JSONArray()
+                val out = mutableListOf<RemoteDeviceCommand>()
+                for (i in 0 until arr.length()) {
+                    out.add(parseDeviceCommand(arr.getJSONObject(i)))
+                }
+                out
+            }
+        }
+
+    override suspend fun ackSelfCommand(cmdId: Long, status: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("status", status)
+                    put("result", JSONObject())
+                }
+                val (code, text) = request("POST", "/v1/devices/self/commands/$cmdId/ack", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+            }
+        }
+
+    override suspend fun fetchPendingCalls(): Result<List<RemoteCallInvite>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", "/v1/calls/pending", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val arr = JSONObject(text).optJSONArray("pending_calls") ?: JSONArray()
+            val out = mutableListOf<RemoteCallInvite>()
+            for (i in 0 until arr.length()) {
+                out.add(parseCallRecord(arr.getJSONObject(i)))
+            }
+            out
+        }
+    }
+
+    override suspend fun fetchAllUserScopes(): Result<List<RemoteUserScopeEntry>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", "/v1/users/scopes", null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            val arr = JSONObject(text).optJSONArray("users") ?: JSONArray()
+            val out = mutableListOf<RemoteUserScopeEntry>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val role = obj.optString("role", "teammate")
+                out.add(
+                    RemoteUserScopeEntry(
+                        username = obj.optString("username", ""),
+                        displayName = obj.optString("display_name", ""),
+                        owner = obj.optString("owner", ""),
+                        role = role,
+                        scopes = parseUserScopes(obj.optJSONObject("scopes"), role),
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    override suspend fun updateUserScopes(username: String, scopes: UserScopes): Result<UserScopes> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val scopeObj = JSONObject().apply {
+                    put("can_chat", scopes.canChat)
+                    put("can_call", scopes.canCall)
+                    put("can_browser_task", scopes.canBrowserTask)
+                    put("can_desktop_control", scopes.canDesktopControl)
+                    put("can_memory", scopes.canMemory)
+                    put("can_devices", scopes.canDevices)
+                    put("can_takeover", scopes.canTakeover)
+                    put("can_proactive_notify", scopes.canProactiveNotify)
+                }
+                val payload = JSONObject().apply {
+                    put("username", username)
+                    put("scopes", scopeObj)
+                }
+                val (code, text) = request("PUT", "/v1/users/scopes", payload.toString())
+                if (code !in 200..299) error("HTTP $code: $text")
+                val obj = JSONObject(text)
+                val role = obj.optString("role", "teammate")
+                parseUserScopes(obj.optJSONObject("scopes"), role)
+            }
+        }
+
+    private fun parseUserScopes(obj: JSONObject?, role: String): UserScopes {
+        val d = UserScopes.defaultsForRole(role)
+        obj ?: return d
+        return UserScopes(
+            canChat = obj.optBoolean("can_chat", d.canChat),
+            canCall = obj.optBoolean("can_call", d.canCall),
+            canBrowserTask = obj.optBoolean("can_browser_task", d.canBrowserTask),
+            canDesktopControl = obj.optBoolean("can_desktop_control", d.canDesktopControl),
+            canMemory = obj.optBoolean("can_memory", d.canMemory),
+            canDevices = obj.optBoolean("can_devices", d.canDevices),
+            canTakeover = obj.optBoolean("can_takeover", d.canTakeover),
+            canProactiveNotify = obj.optBoolean("can_proactive_notify", d.canProactiveNotify),
+        )
+    }
+
+    private fun parseDeviceCommand(obj: JSONObject): RemoteDeviceCommand = RemoteDeviceCommand(
+        id = obj.optLong("id", 0L),
+        deviceId = obj.optString("device_id", ""),
+        command = obj.optString("command", ""),
+        status = obj.optString("status", "pending"),
+        resultJson = obj.optString("result_json", "{}"),
+        createdUtc = obj.optLong("created_utc", 0L),
+    )
 
     private fun parseCallRecord(obj: JSONObject): RemoteCallInvite {
         val push = obj.optJSONObject("opaque_push")

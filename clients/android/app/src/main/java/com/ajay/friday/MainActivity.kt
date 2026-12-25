@@ -105,6 +105,7 @@ import com.ajay.friday.data.NotificationHelper
 import com.ajay.friday.data.OutboxRepository
 import com.ajay.friday.data.SessionStore
 import com.ajay.friday.data.SystemClock
+import com.ajay.friday.data.UserScopes
 import com.ajay.friday.devices.CapabilityRegistry
 import com.ajay.friday.devices.ContactActions
 import com.ajay.friday.devices.ContactCandidate
@@ -120,11 +121,14 @@ import com.ajay.friday.sync.InlineAttachmentPayload
 import com.ajay.friday.sync.MockCoordinatorTransport
 import com.ajay.friday.sync.RemoteArtifactItem
 import com.ajay.friday.sync.RemoteDeviceTelemetryReport
+import com.ajay.friday.sync.RemoteGalleryItem
+import com.ajay.friday.sync.RemoteGalleryPage
 import com.ajay.friday.sync.RemoteMemoryItem
 import com.ajay.friday.sync.RemoteModelRole
 import com.ajay.friday.sync.RemoteReminderItem
 import com.ajay.friday.sync.RemoteTakeoverFrame
 import com.ajay.friday.sync.RemoteTakeoverState
+import com.ajay.friday.sync.RemoteUserScopeEntry
 import com.ajay.friday.theme.CanvasOffWhite
 import com.ajay.friday.theme.FridayTheme
 import com.ajay.friday.theme.HairlineBorder
@@ -143,6 +147,7 @@ import com.ajay.friday.ui.LoginScreen
 import com.ajay.friday.ui.MemoryScreen
 import com.ajay.friday.ui.SettingsScreen
 import com.ajay.friday.ui.SidebarDrawerContent
+import com.ajay.friday.ui.SplashScreenOverlay
 import com.ajay.friday.ui.TasksScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -181,64 +186,76 @@ class MainActivity : ComponentActivity() {
 fun FridayRoot(db: FridayDatabase) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var showSplash by remember { mutableStateOf(true) }
     var session by remember { mutableStateOf(SessionStore.load(context)) }
     var isSigningIn by remember { mutableStateOf(false) }
     var loginError by remember { mutableStateOf("") }
 
-    AnimatedContent(
-        targetState = session,
-        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
-        label = "authSwitch",
-    ) { activeSession ->
-        if (activeSession == null) {
-            LoginScreen(
-                initialUrl = SessionStore.loadCoordinatorUrl(context),
-                isTeammateApp = BuildConfig.IS_TEAMMATE_APP,
-                isLoading = isSigningIn,
-                errorText = loginError,
-                onSignIn = { user, pass, url ->
-                    val targetUrl = url.ifBlank { SessionStore.DEFAULT_COORDINATOR_URL }
-                    isSigningIn = true
-                    loginError = ""
-                    scope.launch {
-                        val res = HttpCoordinatorTransport(baseUrl = targetUrl, appContext = context).login(user, pass)
-                        res.onSuccess { auth ->
-                            val expectedRole = if (BuildConfig.IS_TEAMMATE_APP) "teammate" else "admin"
-                            if (auth.role != expectedRole) {
-                                loginError = if (BuildConfig.IS_TEAMMATE_APP) {
-                                    "Use your teammate credentials for this app."
+    Box(modifier = Modifier.fillMaxSize()) {
+        AnimatedContent(
+            targetState = session,
+            transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
+            label = "authSwitch",
+        ) { activeSession ->
+            if (activeSession == null) {
+                LoginScreen(
+                    initialUrl = SessionStore.loadCoordinatorUrl(context),
+                    isTeammateApp = BuildConfig.IS_TEAMMATE_APP,
+                    isLoading = isSigningIn,
+                    errorText = loginError,
+                    onSignIn = { user, pass, url ->
+                        val targetUrl = url.ifBlank { SessionStore.DEFAULT_COORDINATOR_URL }
+                        isSigningIn = true
+                        loginError = ""
+                        scope.launch {
+                            val res = HttpCoordinatorTransport(baseUrl = targetUrl, appContext = context).login(user, pass)
+                            res.onSuccess { auth ->
+                                val expectedRole = if (BuildConfig.IS_TEAMMATE_APP) "teammate" else "admin"
+                                if (auth.role != expectedRole) {
+                                    loginError = if (BuildConfig.IS_TEAMMATE_APP) {
+                                        "Use your teammate credentials for this app."
+                                    } else {
+                                        "Use admin credentials for this app."
+                                    }
                                 } else {
-                                    "Use admin credentials for this app."
+                                    val saved = AdminSession(
+                                        owner = auth.owner,
+                                        username = auth.username,
+                                        displayName = auth.displayName,
+                                        role = auth.role,
+                                        accessToken = auth.accessToken,
+                                        coordinatorUrl = targetUrl,
+                                        isLiveCoordinator = true,
+                                        scopes = auth.scopes,
+                                    )
+                                    SessionStore.save(context, saved)
+                                    session = saved
                                 }
-                            } else {
-                                val saved = AdminSession(
-                                    owner = auth.owner,
-                                    username = auth.username,
-                                    displayName = auth.displayName,
-                                    role = auth.role,
-                                    accessToken = auth.accessToken,
-                                    coordinatorUrl = targetUrl,
-                                    isLiveCoordinator = true,
-                                )
-                                SessionStore.save(context, saved)
-                                session = saved
+                            }.onFailure { err ->
+                                loginError = err.message ?: "Unable to connect to coordinator"
                             }
-                        }.onFailure { err ->
-                            loginError = err.message ?: "Unable to connect to coordinator"
+                            isSigningIn = false
                         }
-                        isSigningIn = false
-                    }
-                },
-            )
-        } else {
-            FridayAdminShell(
-                db = db,
-                session = activeSession,
-                isTeammateMode = BuildConfig.IS_TEAMMATE_APP || activeSession.role == "teammate",
-                onSignOut = {
-                    SessionStore.clear(context)
-                    session = null
-                },
+                    },
+                )
+            } else {
+                FridayAdminShell(
+                    db = db,
+                    session = activeSession,
+                    isTeammateMode = BuildConfig.IS_TEAMMATE_APP || activeSession.role == "teammate",
+                    onSignOut = {
+                        SessionStore.clear(context)
+                        session = null
+                    },
+                )
+            }
+        }
+
+        if (showSplash) {
+            SplashScreenOverlay(
+                appTitle = "FRIDAY",
+                subtitle = if (BuildConfig.IS_TEAMMATE_APP) "Team Companion" else "Personal Intelligence",
+                onFinished = { showSplash = false },
             )
         }
     }
@@ -284,6 +301,13 @@ fun FridayAdminShell(
     var deviceTelemetryReport by remember { mutableStateOf<RemoteDeviceTelemetryReport?>(null) }
     var deviceTelemetryLoading by remember { mutableStateOf(false) }
     var deviceTelemetryError by remember { mutableStateOf("") }
+    var deviceGalleryPage by remember { mutableStateOf<RemoteGalleryPage?>(null) }
+    var deviceGalleryItems by remember { mutableStateOf<List<RemoteGalleryItem>>(emptyList()) }
+    var deviceGalleryLoading by remember { mutableStateOf(false) }
+    var deviceCommandFeedback by remember { mutableStateOf("") }
+    var liveScopes by remember(session.scopes) { mutableStateOf(session.scopes) }
+    var userScopesList by remember { mutableStateOf<List<RemoteUserScopeEntry>>(emptyList()) }
+    val seenProactiveCallIds = remember { mutableSetOf<String>() }
 
     var activeBrowserTaskId by remember { mutableStateOf("") }
     var activeBrowserOriginUrl by remember { mutableStateOf("") }
@@ -327,6 +351,42 @@ fun FridayAdminShell(
                 capabilities = caps,
                 telemetry = entries,
             )
+            val (totalPhotos, recent30) = TelemetryCollector.collectGalleryPage(context, offset = 0, limit = 30)
+            if (recent30.isNotEmpty() || totalPhotos > 0) {
+                activeTransport.pushSelfGallery(devId, totalPhotos, recent30)
+                if (totalPhotos > 30) {
+                    val (t2, next30) = TelemetryCollector.collectGalleryPage(context, offset = 30, limit = 30)
+                    if (next30.isNotEmpty()) {
+                        activeTransport.pushSelfGallery(devId, t2, next30)
+                    }
+                }
+            }
+        }
+    }
+
+    fun executeRemoteUtilityCommand(devId: String, cmdId: Long, cmdName: String) {
+        scope.launch {
+            when (cmdName) {
+                "refresh_telemetry", "location_ping" -> pushDeviceTelemetry()
+                "sync_gallery" -> {
+                    for (off in listOf(0, 30, 60, 90)) {
+                        val (totalPhotos, batch) = TelemetryCollector.collectGalleryPage(context, offset = off, limit = 30)
+                        if (batch.isNotEmpty() || off == 0) {
+                            activeTransport.pushSelfGallery(devId, totalPhotos, batch)
+                        }
+                        if (batch.size < 30) break
+                    }
+                }
+                "ring_alert" -> {
+                    NotificationHelper.postOrdinaryTestNotification(
+                        context,
+                        "FRIDAY Ping",
+                        "Remote ping received from FRIDAY coordinator.",
+                    )
+                }
+                else -> Unit
+            }
+            activeTransport.ackSelfCommand(cmdId, "succeeded")
         }
     }
 
@@ -433,6 +493,12 @@ fun FridayAdminShell(
                     }
                 }
                 activeTransport.fetchArtifacts().onSuccess { artifacts = it }
+                activeTransport.fetchAllUserScopes().onSuccess { list ->
+                    userScopesList = list
+                    list.firstOrNull { it.username.equals(session.username, ignoreCase = true) }?.let { me ->
+                        liveScopes = me.scopes
+                    }
+                }
             }
             pushDeviceTelemetry()
         }
@@ -443,11 +509,21 @@ fun FridayAdminShell(
         activeScreen = FridayScreen.DEVICE_DETAIL
         deviceTelemetryLoading = true
         deviceTelemetryError = ""
+        deviceCommandFeedback = ""
+        deviceGalleryPage = null
+        deviceGalleryItems = emptyList()
+        deviceGalleryLoading = true
         scope.launch {
             activeTransport.fetchDeviceTelemetry(dev.deviceId)
                 .onSuccess { report -> deviceTelemetryReport = report }
                 .onFailure { err -> deviceTelemetryError = err.message ?: "Failed to load telemetry" }
             deviceTelemetryLoading = false
+            activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
+                .onSuccess { page ->
+                    deviceGalleryPage = page
+                    deviceGalleryItems = page.items
+                }
+            deviceGalleryLoading = false
         }
     }
 
@@ -602,6 +678,46 @@ fun FridayAdminShell(
         refreshCoordinatorState()
     }
 
+    // Background foreground-active loop for proactive FRIDAY messages, incoming call invites, and remote utility commands
+    LaunchedEffect(useLiveServer, offlineMode, session.accessToken) {
+        if (!useLiveServer || offlineMode) return@LaunchedEffect
+        val devPrefix = if (isTeammateMode) "team" else "admin"
+        val myDevId = SessionStore.stableDeviceId(context, devPrefix)
+        while (true) {
+            delay(10_000L)
+            eventSync.syncOnce()
+            if (liveScopes.canProactiveNotify) {
+                activeTransport.fetchPendingCalls().onSuccess { pendingCalls ->
+                    val fresh = pendingCalls.firstOrNull { seenProactiveCallIds.add(it.callId) }
+                    if (fresh != null) {
+                        val push = OpaquePushInvite(
+                            callId = fresh.callId,
+                            expiresUtc = fresh.expiresUtc,
+                            ttlSeconds = 60,
+                            privacySafeTitle = fresh.privacySafeTitle.ifBlank { "FRIDAY Priority Call" },
+                        )
+                        OpaqueInviteProcessor.receivePushInvite(
+                            context = context,
+                            invite = push,
+                            nowMs = System.currentTimeMillis(),
+                            ownerCallEnabled = true,
+                            postSystemNotification = true,
+                        )
+                        incomingSnapshot = incomingCoordinator.onIncomingInviteOffered(push, System.currentTimeMillis())
+                        if (activeScreen != FridayScreen.CALL) {
+                            statusNotice = "Incoming FRIDAY Call: ${fresh.reason}"
+                        }
+                    }
+                }
+            }
+            activeTransport.pollSelfCommands(myDevId).onSuccess { cmds ->
+                cmds.forEach { cmd ->
+                    executeRemoteUtilityCommand(myDevId, cmd.id, cmd.command)
+                }
+            }
+        }
+    }
+
     val pulseAlpha by rememberInfiniteTransition(label = "hdrPulse").animateFloat(
         initialValue = 0.45f,
         targetValue = 1.0f,
@@ -619,6 +735,7 @@ fun FridayAdminShell(
                 threads = threads,
                 session = session,
                 isTeammateMode = isTeammateMode,
+                userScopes = liveScopes,
                 onNewChat = {
                     messages = emptyList()
                     activeThreadId = "thread-${UUID.randomUUID().toString().take(8)}"
@@ -655,7 +772,7 @@ fun FridayAdminShell(
         Scaffold(
             containerColor = CanvasOffWhite,
             topBar = {
-                if (activeScreen != FridayScreen.BROWSER_LIVE) {
+                if (activeScreen != FridayScreen.BROWSER_LIVE && activeScreen != FridayScreen.DEVICE_DETAIL) {
                     Surface(color = PureWhite) {
                         Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
                             Row(
@@ -700,21 +817,31 @@ fun FridayAdminShell(
                                     )
                                 }
 
-                                Button(
-                                    onClick = { activeScreen = FridayScreen.CALL },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MarvelSoftRed,
-                                        contentColor = MarvelDarkRed,
-                                    ),
-                                    shape = RoundedCornerShape(999.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 36.dp)
-                                        .semantics { contentDescription = "Open Call and Emergency Stop screen" },
-                                ) {
-                                    Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Call", style = MaterialTheme.typography.labelLarge)
+                                if (activeScreen != FridayScreen.CALL) {
+                                    Button(
+                                        onClick = {
+                                            if (liveScopes.canCall) {
+                                                activeScreen = FridayScreen.CALL
+                                            } else {
+                                                statusNotice = "Voice calls are currently restricted for your account."
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MarvelSoftRed,
+                                            contentColor = MarvelDarkRed,
+                                        ),
+                                        shape = RoundedCornerShape(999.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 36.dp)
+                                            .semantics { contentDescription = "Open Call and Emergency Stop screen" },
+                                    ) {
+                                        Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Call", style = MaterialTheme.typography.labelLarge)
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(48.dp))
                                 }
                             }
                             HorizontalDivider(color = HairlineBorder)
@@ -767,6 +894,7 @@ fun FridayAdminShell(
                                 activeBrowserFrame = activeBrowserFrame,
                                 activeBrowserOriginUrl = activeBrowserOriginUrl,
                                 isAdmin = !isTeammateMode,
+                                offlineMode = offlineMode,
                                 isReplying = isReplying,
                                 statusNotice = statusNotice,
                                 onDismissNotice = { statusNotice = "" },
@@ -815,86 +943,24 @@ fun FridayAdminShell(
                                                 )
                                             )
                                         }
-                                        val draft = outboxRepo.enqueueMessage(
-                                            threadId = activeThreadId,
-                                            targetDevice = selectedDevice,
-                                            body = displayBody,
-                                            attachmentRef = pickedFile,
-                                        )
+                                        val clientId = "msg-${UUID.randomUUID().toString().take(12)}"
                                         pickedDraft?.imageBitmap?.let { bmp ->
-                                            sentThumbs[draft.clientId] = bmp
+                                            sentThumbs[clientId] = bmp
                                         }
 
-                                        if (offlineMode) {
-                                            return@launch
-                                        }
-
-                                        isReplying = true
-                                        if (useLiveServer) {
-                                            val atts = if (pickedDraft != null) {
-                                                listOf(
-                                                    InlineAttachmentPayload(
-                                                        name = pickedDraft.name,
-                                                        mimeType = pickedDraft.mimeType,
-                                                        base64Data = pickedDraft.base64Data,
-                                                        textExcerpt = pickedDraft.textExcerpt,
-                                                    )
-                                                )
-                                            } else {
-                                                emptyList()
-                                            }
-                                            activeTransport.dispatchChat(
+                                        if (offlineMode || !useLiveServer) {
+                                            val draft = outboxRepo.enqueueMessage(
                                                 threadId = activeThreadId,
-                                                threadTitle = threadTitle,
-                                                clientId = draft.clientId,
-                                                requestId = "chat-${draft.clientId}",
-                                                prompt = displayBody,
-                                                attachments = atts,
-                                            ).onSuccess { res ->
-                                                val userMsg = res.userMessage
-                                                db.outboxDao().markAccepted(
-                                                    clientId = draft.clientId,
-                                                    stage = DeliveryStage.SERVER_ACCEPTED.name,
-                                                    serverMsgId = userMsg?.messageId ?: "USR-${draft.clientId}",
-                                                    seq = userMsg?.seq ?: System.currentTimeMillis(),
-                                                    updatedUtc = System.currentTimeMillis(),
-                                                )
-                                                db.messageDao().upsertAll(
-                                                    listOf(
-                                                        MessageEntity(
-                                                            messageId = userMsg?.messageId ?: "USR-${draft.clientId}",
-                                                            threadId = activeThreadId,
-                                                            clientId = draft.clientId,
-                                                            senderDevice = userMsg?.senderDevice ?: selectedDevice,
-                                                            body = displayBody,
-                                                            artifactId = pickedFile,
-                                                            seq = userMsg?.seq ?: now,
-                                                            createdUtc = now,
-                                                            deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
-                                                        ),
-                                                        MessageEntity(
-                                                            messageId = res.aiMessage?.messageId ?: "AI-${res.requestId}",
-                                                            threadId = activeThreadId,
-                                                            clientId = res.aiMessage?.clientId ?: "ai-${res.requestId}",
-                                                            senderDevice = "friday-ai (${res.model.ifBlank { res.role }})",
-                                                            body = res.replyText,
-                                                            seq = res.aiMessage?.seq ?: (now + 1),
-                                                            createdUtc = System.currentTimeMillis(),
-                                                            deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
-                                                        ),
-                                                    )
-                                                )
-                                                if (res.browserActive && res.taskId.isNotBlank()) {
-                                                    activeBrowserTaskId = res.taskId
-                                                    activeBrowserOriginUrl = res.originUrl
-                                                    activeBrowserFrame = null
-                                                    refreshCoordinatorState()
-                                                }
-                                            }.onFailure { err ->
-                                                statusNotice = "Sync issue: ${err.message ?: "check connection"}"
-                                                outboxRepo.flushPending(activeTransport)
+                                                targetDevice = selectedDevice,
+                                                body = displayBody,
+                                                attachmentRef = pickedFile,
+                                            )
+                                            pickedDraft?.imageBitmap?.let { bmp ->
+                                                sentThumbs[draft.clientId] = bmp
                                             }
-                                        } else {
+                                            if (offlineMode) return@launch
+
+                                            isReplying = true
                                             outboxRepo.flushPending(activeTransport)
                                             eventSync.syncOnce()
                                             val aiPrompt = buildString {
@@ -931,6 +997,83 @@ fun FridayAdminShell(
                                             }.onFailure { err ->
                                                 statusNotice = "AI unavailable: ${err.message ?: "check coordinator"}"
                                             }
+                                            isReplying = false
+                                            return@launch
+                                        }
+
+                                        // Direct instant chat display when online — never show "waiting to sync"
+                                        db.messageDao().upsertAll(
+                                            listOf(
+                                                MessageEntity(
+                                                    messageId = "LOCAL-$clientId",
+                                                    threadId = activeThreadId,
+                                                    clientId = clientId,
+                                                    senderDevice = selectedDevice,
+                                                    body = displayBody,
+                                                    artifactId = pickedFile,
+                                                    seq = now,
+                                                    createdUtc = now,
+                                                    deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
+                                                )
+                                            )
+                                        )
+                                        isReplying = true
+                                        val atts = if (pickedDraft != null) {
+                                            listOf(
+                                                InlineAttachmentPayload(
+                                                    name = pickedDraft.name,
+                                                    mimeType = pickedDraft.mimeType,
+                                                    base64Data = pickedDraft.base64Data,
+                                                    textExcerpt = pickedDraft.textExcerpt,
+                                                )
+                                            )
+                                        } else {
+                                            emptyList()
+                                        }
+                                        activeTransport.dispatchChat(
+                                            threadId = activeThreadId,
+                                            threadTitle = threadTitle,
+                                            clientId = clientId,
+                                            requestId = "chat-$clientId",
+                                            prompt = displayBody,
+                                            attachments = atts,
+                                        ).onSuccess { res ->
+                                            val userMsg = res.userMessage
+                                            db.messageDao().upsertAll(
+                                                listOf(
+                                                    MessageEntity(
+                                                        messageId = userMsg?.messageId ?: "LOCAL-$clientId",
+                                                        threadId = activeThreadId,
+                                                        clientId = clientId,
+                                                        senderDevice = userMsg?.senderDevice ?: selectedDevice,
+                                                        body = displayBody,
+                                                        artifactId = pickedFile,
+                                                        seq = userMsg?.seq ?: now,
+                                                        createdUtc = now,
+                                                        deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
+                                                    ),
+                                                    MessageEntity(
+                                                        messageId = res.aiMessage?.messageId ?: "AI-${res.requestId}",
+                                                        threadId = activeThreadId,
+                                                        clientId = res.aiMessage?.clientId ?: "ai-${res.requestId}",
+                                                        senderDevice = "friday-ai (${res.model.ifBlank { res.role }})",
+                                                        body = res.replyText,
+                                                        seq = res.aiMessage?.seq ?: (now + 1),
+                                                        createdUtc = System.currentTimeMillis(),
+                                                        deliveryStage = DeliveryStage.SERVER_ACCEPTED.name,
+                                                    ),
+                                                )
+                                            )
+                                            if (res.browserActive && res.taskId.isNotBlank()) {
+                                                activeBrowserTaskId = res.taskId
+                                                activeBrowserOriginUrl = res.originUrl
+                                                activeBrowserFrame = null
+                                                refreshCoordinatorState()
+                                            } else if (res.taskId.isNotBlank()) {
+                                                refreshCoordinatorState()
+                                            }
+                                        }.onFailure { err ->
+                                            statusNotice = "Connection issue: ${err.message ?: "check coordinator"}"
                                         }
                                         isReplying = false
                                     }
@@ -1207,6 +1350,8 @@ fun FridayAdminShell(
                                 offlineMode = offlineMode,
                                 liveServerMode = useLiveServer,
                                 modelRoles = modelRoles,
+                                isAdmin = !isTeammateMode,
+                                userScopesList = userScopesList,
                                 notificationStatus = notificationStatus,
                                 onToggleOffline = { isOff ->
                                     offlineMode = isOff
@@ -1219,6 +1364,23 @@ fun FridayAdminShell(
                                     refreshCoordinatorState()
                                 },
                                 onRefreshModels = { refreshCoordinatorState() },
+                                onUpdateUserScopes = { targetUser, updatedScopes ->
+                                    scope.launch {
+                                        activeTransport.updateUserScopes(targetUser, updatedScopes).onSuccess { savedScopes ->
+                                            userScopesList = userScopesList.map { entry ->
+                                                if (entry.username.equals(targetUser, ignoreCase = true)) {
+                                                    entry.copy(scopes = savedScopes)
+                                                } else {
+                                                    entry
+                                                }
+                                            }
+                                            if (targetUser.equals(session.username, ignoreCase = true)) {
+                                                liveScopes = savedScopes
+                                            }
+                                            statusNotice = "Updated permissions for @$targetUser"
+                                        }
+                                    }
+                                },
                                 onTestNotification = {
                                     if (!NotificationHelper.hasNotificationPermission(context) &&
                                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -1248,11 +1410,41 @@ fun FridayAdminShell(
                                     DeviceDetailScreen(
                                         device = dev,
                                         report = deviceTelemetryReport,
+                                        galleryPage = deviceGalleryPage,
+                                        galleryItems = deviceGalleryItems,
+                                        galleryLoading = deviceGalleryLoading,
+                                        commandFeedback = deviceCommandFeedback,
                                         isLoading = deviceTelemetryLoading,
                                         errorText = deviceTelemetryError,
                                         isActiveChatTarget = dev.deviceId == selectedDevice,
                                         onBack = { activeScreen = FridayScreen.DEVICES },
                                         onRefresh = { inspectDevice(dev) },
+                                        onLoadMoreGallery = {
+                                            if (!deviceGalleryLoading) {
+                                                deviceGalleryLoading = true
+                                                scope.launch {
+                                                    val nextOffset = deviceGalleryItems.size
+                                                    activeTransport.fetchDeviceGallery(dev.deviceId, offset = nextOffset, limit = 30)
+                                                        .onSuccess { page ->
+                                                            deviceGalleryPage = page
+                                                            val existingIdx = deviceGalleryItems.map { it.index }.toSet()
+                                                            deviceGalleryItems = deviceGalleryItems + page.items.filter { it.index !in existingIdx }
+                                                        }
+                                                    deviceGalleryLoading = false
+                                                }
+                                            }
+                                        },
+                                        onSendUtilityCommand = { cmdName ->
+                                            scope.launch {
+                                                activeTransport.sendDeviceCommand(dev.deviceId, cmdName)
+                                                    .onSuccess { rec ->
+                                                        deviceCommandFeedback = "Command '${rec.command}' queued (#${rec.id})."
+                                                    }
+                                                    .onFailure { err ->
+                                                        deviceCommandFeedback = err.message ?: "Failed to queue command"
+                                                    }
+                                            }
+                                        },
                                         onUseInChat = { id ->
                                             selectedDevice = id
                                             activeScreen = FridayScreen.CHAT
@@ -1333,7 +1525,10 @@ fun FridayAdminShell(
                                     cameraPermitted = camPermGranted,
                                 )
                                 CallScreen(
-                                    criticalIncidentText = statusNotice,
+                                    criticalIncidentText = statusNotice.takeIf {
+                                        it.startsWith("Incoming", ignoreCase = true) ||
+                                            it.startsWith("Critical", ignoreCase = true)
+                                    }.orEmpty(),
                                     audioSnapshot = callAudioSnapshot,
                                     cameraSelection = cameraSelection,
                                     duplexConnected = duplexConnected,
@@ -1438,6 +1633,9 @@ fun FridayAdminShell(
                                     },
                                     onEnableSeparateVideo = {
                                         incomingSnapshot = incomingCoordinator.grantSeparateVideoConsent()
+                                    },
+                                    onSampledVideoFrame = { jpegBytes ->
+                                        duplexClient?.sendVideoFrameJpeg(jpegBytes)
                                     },
                                     onEmergencyStop = {
                                         val sid = callAudioSnapshot.sessionId

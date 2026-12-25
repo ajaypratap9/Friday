@@ -251,29 +251,45 @@ func run(args []string) error {
 				workerCoordURL = "http://" + *listen
 			}
 		}
+		api.StartProactiveLoop(sigCtx)
 		api.SetTaskLauncher(func(req httpapi.TaskLaunchRequest) {
 			go func() {
-				scriptPath := filepath.Join("workers", "jobs", "live_browser_agent.ts")
-				if _, statErr := os.Stat(scriptPath); statErr != nil {
-					logger.Warn("live_browser_agent_missing", "path", scriptPath)
-					return
+				var cmd *exec.Cmd
+				if strings.HasPrefix(req.Operation, "desktop.") {
+					scriptPath := filepath.Join("workers", "jobs", "vision_desktop_agent.py")
+					if _, statErr := os.Stat(scriptPath); statErr != nil {
+						logger.Warn("vision_desktop_agent_missing", "path", scriptPath)
+						return
+					}
+					cmd = exec.Command("python3", scriptPath,
+						"--coord-url", workerCoordURL,
+						"--task-id", req.TaskID,
+						"--prompt", req.Prompt,
+					)
+				} else {
+					scriptPath := filepath.Join("workers", "jobs", "live_browser_agent.ts")
+					if _, statErr := os.Stat(scriptPath); statErr != nil {
+						logger.Warn("live_browser_agent_missing", "path", scriptPath)
+						return
+					}
+					cmd = exec.Command("node", "--experimental-strip-types", scriptPath,
+						"--coord-url", workerCoordURL,
+						"--task-id", req.TaskID,
+						"--operation", req.Operation,
+						"--prompt", req.Prompt,
+						"--url", req.URL,
+					)
 				}
-				cmd := exec.Command("node", "--experimental-strip-types", scriptPath,
-					"--coord-url", workerCoordURL,
-					"--task-id", req.TaskID,
-					"--operation", req.Operation,
-					"--prompt", req.Prompt,
-					"--url", req.URL,
-				)
-				cmd.Env = append(os.Environ(), "FRIDAY_WORKER_TOKEN="+token)
+				env := append(os.Environ(), "FRIDAY_WORKER_TOKEN="+token)
 				if req.UseBrave {
-					cmd.Env = append(cmd.Env, "FRIDAY_USE_BRAVE=1")
+					env = append(env, "FRIDAY_USE_BRAVE=1")
 				}
+				cmd.Env = env
 				out, runErr := cmd.CombinedOutput()
 				if runErr != nil {
-					logger.Warn("live_browser_agent_failed", "task_id", req.TaskID, "err", runErr.Error(), "out", strings.TrimSpace(string(out)))
+					logger.Warn("vision_agent_failed", "task_id", req.TaskID, "op", req.Operation, "err", runErr.Error(), "out", strings.TrimSpace(string(out)))
 				} else {
-					logger.Info("live_browser_agent_done", "task_id", req.TaskID)
+					logger.Info("vision_agent_done", "task_id", req.TaskID, "op", req.Operation)
 				}
 			}()
 		})

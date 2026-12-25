@@ -2,6 +2,34 @@ package com.ajay.friday.data
 
 import android.content.Context
 
+data class UserScopes(
+    val canChat: Boolean = true,
+    val canCall: Boolean = true,
+    val canBrowserTask: Boolean = true,
+    val canDesktopControl: Boolean = false,
+    val canMemory: Boolean = false,
+    val canDevices: Boolean = false,
+    val canTakeover: Boolean = false,
+    val canProactiveNotify: Boolean = true,
+) {
+    companion object {
+        fun defaultsForRole(role: String): UserScopes = if (role == "admin") {
+            UserScopes(
+                canChat = true,
+                canCall = true,
+                canBrowserTask = true,
+                canDesktopControl = true,
+                canMemory = true,
+                canDevices = true,
+                canTakeover = true,
+                canProactiveNotify = true,
+            )
+        } else {
+            UserScopes()
+        }
+    }
+}
+
 data class AdminSession(
     val owner: String,
     val username: String,
@@ -10,6 +38,7 @@ data class AdminSession(
     val accessToken: String,
     val coordinatorUrl: String,
     val isLiveCoordinator: Boolean = true,
+    val scopes: UserScopes = UserScopes.defaultsForRole(role),
 )
 
 /**
@@ -28,6 +57,7 @@ object SessionStore {
     private const val KEY_TEAMMATE_WELCOME_PREFIX = "teammate_welcome_"
     private const val KEY_TEAMMATE_WELCOME_ONCE = "teammate_welcome_shown_once"
     private const val KEY_DEVICE_ID = "local_device_id"
+    private const val KEY_SCOPES_JSON = "scopes_json"
     private const val KEY_SESSION_VERSION = "session_schema_version"
     private const val CURRENT_SESSION_VERSION = 2
     const val DEFAULT_COORDINATOR_URL = "https://192.168.1.13:18443"
@@ -55,16 +85,41 @@ object SessionStore {
         val token = prefs.getString(KEY_TOKEN, "")?.trim().orEmpty()
         val owner = prefs.getString(KEY_OWNER, "")?.trim().orEmpty()
         if (owner.isEmpty() || token.isEmpty()) return null
+        var loadedUrl = prefs.getString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
+            ?.trim().orEmpty().ifEmpty { DEFAULT_COORDINATOR_URL }
+        if (loadedUrl.contains("127.0.0.1") || loadedUrl.contains("localhost")) {
+            loadedUrl = DEFAULT_COORDINATOR_URL
+            prefs.edit().putString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL).apply()
+        }
+        val role = prefs.getString(KEY_ROLE, "admin").orEmpty()
         return AdminSession(
             owner = owner,
             username = prefs.getString(KEY_USERNAME, owner).orEmpty(),
             displayName = prefs.getString(KEY_DISPLAY_NAME, owner).orEmpty(),
-            role = prefs.getString(KEY_ROLE, "admin").orEmpty(),
+            role = role,
             accessToken = token,
-            coordinatorUrl = prefs.getString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
-                ?.trim().orEmpty().ifEmpty { DEFAULT_COORDINATOR_URL },
+            coordinatorUrl = loadedUrl,
             isLiveCoordinator = prefs.getBoolean(KEY_LIVE, true),
+            scopes = decodeScopes(prefs.getString(KEY_SCOPES_JSON, ""), role),
         )
+    }
+
+    private fun decodeScopes(raw: String?, role: String): UserScopes {
+        if (raw.isNullOrBlank()) return UserScopes.defaultsForRole(role)
+        return runCatching {
+            val obj = org.json.JSONObject(raw)
+            val d = UserScopes.defaultsForRole(role)
+            UserScopes(
+                canChat = obj.optBoolean("can_chat", d.canChat),
+                canCall = obj.optBoolean("can_call", d.canCall),
+                canBrowserTask = obj.optBoolean("can_browser_task", d.canBrowserTask),
+                canDesktopControl = obj.optBoolean("can_desktop_control", d.canDesktopControl),
+                canMemory = obj.optBoolean("can_memory", d.canMemory),
+                canDevices = obj.optBoolean("can_devices", d.canDevices),
+                canTakeover = obj.optBoolean("can_takeover", d.canTakeover),
+                canProactiveNotify = obj.optBoolean("can_proactive_notify", d.canProactiveNotify),
+            )
+        }.getOrDefault(UserScopes.defaultsForRole(role))
     }
 
     fun loadCoordinatorUrl(context: Context): String {
@@ -75,11 +130,26 @@ object SessionStore {
                 .apply()
             return DEFAULT_COORDINATOR_URL
         }
-        return prefs.getString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
+        var saved = prefs.getString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
             ?.trim().orEmpty().ifEmpty { DEFAULT_COORDINATOR_URL }
+        if (saved.contains("127.0.0.1") || saved.contains("localhost")) {
+            saved = DEFAULT_COORDINATOR_URL
+            prefs.edit().putString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL).apply()
+        }
+        return saved
     }
 
     fun save(context: Context, session: AdminSession) {
+        val scopesJson = org.json.JSONObject().apply {
+            put("can_chat", session.scopes.canChat)
+            put("can_call", session.scopes.canCall)
+            put("can_browser_task", session.scopes.canBrowserTask)
+            put("can_desktop_control", session.scopes.canDesktopControl)
+            put("can_memory", session.scopes.canMemory)
+            put("can_devices", session.scopes.canDevices)
+            put("can_takeover", session.scopes.canTakeover)
+            put("can_proactive_notify", session.scopes.canProactiveNotify)
+        }.toString()
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putInt(KEY_SESSION_VERSION, CURRENT_SESSION_VERSION)
             .putString(KEY_OWNER, session.owner)
@@ -89,6 +159,7 @@ object SessionStore {
             .putString(KEY_TOKEN, session.accessToken)
             .putString(KEY_COORDINATOR_URL, session.coordinatorUrl.ifBlank { DEFAULT_COORDINATOR_URL })
             .putBoolean(KEY_LIVE, session.isLiveCoordinator)
+            .putString(KEY_SCOPES_JSON, scopesJson)
             .apply()
     }
 

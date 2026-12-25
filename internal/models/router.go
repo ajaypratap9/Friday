@@ -148,6 +148,11 @@ func NewLiveRouter(cfg policy.ProvidersConfig, resolver policy.SecretResolver, c
 	return NewRouter(cfg, adapters, clk)
 }
 
+// Mode reports the configured provider mode ("mock" or "live").
+func (r *Router) Mode() string {
+	return r.cfg.Mode
+}
+
 // RoleStatuses returns non-secret circuit breaker and model status for all 4 roles.
 func (r *Router) RoleStatuses() []RoleStatus {
 	r.mu.Lock()

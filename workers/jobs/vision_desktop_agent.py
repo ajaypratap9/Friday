@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""
+FRIDAY True Vision-Guided Computer-Use Agent ("Screen Dekh Ke Kaam Kare").
+- Captures real desktop frames via XDG Desktop Portal (`org.freedesktop.portal.Screenshot`)
+- Decides next concrete action using Gemini Vision (`GEMINI_CHAT_KEY` / `GEMINI_PLAN_KEY`)
+- Executes real pointer moves, clicks, hotkeys, and typing via Linux `/dev/uinput`
+- Streams live desktop frames and executes Admin Takeover remote inputs via coordinator API
+"""
+
+import argparse
+import base64
+import fcntl
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from PIL import Image
+
+# Linux input-event-codes constants
+EV_SYN, EV_KEY, EV_REL, EV_ABS = 0x00, 0x01, 0x02, 0x03
+SYN_REPORT = 0
+ABS_X, ABS_Y = 0x00, 0x01
+REL_WHEEL = 0x08
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_RELBIT = 0x40045566
+UI_SET_ABSBIT = 0x40045567
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_ABS_SETUP = 0x401C5504
+
+KEY_ESC = 1
+KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0 = range(2, 12)
+KEY_MINUS, KEY_EQUAL, KEY_BACKSPACE, KEY_TAB = 12, 13, 14, 15
+KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P = range(16, 26)
+KEY_LEFTBRACE, KEY_RIGHTBRACE, KEY_ENTER, KEY_LEFTCTRL = 26, 27, 28, 29
+KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L = range(30, 39)
+KEY_SEMICOLON, KEY_APOSTROPHE, KEY_GRAVE, KEY_LEFTSHIFT, KEY_BACKSLASH = 39, 40, 41, 42, 43
+KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M = range(44, 51)
+KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_LEFTALT, KEY_SPACE = 51, 52, 53, 56, 57
+KEY_UP, KEY_PAGEUP, KEY_LEFT, KEY_RIGHT, KEY_END, KEY_DOWN, KEY_PAGEDOWN = 103, 104, 105, 106, 107, 108, 109
+KEY_DELETE, KEY_LEFTMETA = 111, 125
+
+CHAR_MAP = {
+    "a": (KEY_A, False), "b": (KEY_B, False), "c": (KEY_C, False), "d": (KEY_D, False),
+    "e": (KEY_E, False), "f": (KEY_F, False), "g": (KEY_G, False), "h": (KEY_H, False),
+    "i": (KEY_I, False), "j": (KEY_J, False), "k": (KEY_K, False), "l": (KEY_L, False),
+    "m": (KEY_M, False), "n": (KEY_N, False), "o": (KEY_O, False), "p": (KEY_P, False),
+    "q": (KEY_Q, False), "r": (KEY_R, False), "s": (KEY_S, False), "t": (KEY_T, False),
+    "u": (KEY_U, False), "v": (KEY_V, False), "w": (KEY_W, False), "x": (KEY_X, False),
+    "y": (KEY_Y, False), "z": (KEY_Z, False),
+    "0": (KEY_0, False), "1": (KEY_1, False), "2": (KEY_2, False), "3": (KEY_3, False),
+    "4": (KEY_4, False), "5": (KEY_5, False), "6": (KEY_6, False), "7": (KEY_7, False),
+    "8": (KEY_8, False), "9": (KEY_9, False),
+    " ": (KEY_SPACE, False), "\n": (KEY_ENTER, False), "\t": (KEY_TAB, False),
+    "-": (KEY_MINUS, False), "_": (KEY_MINUS, True),
+    "=": (KEY_EQUAL, False), "+": (KEY_EQUAL, True),
+    "[": (KEY_LEFTBRACE, False), "{": (KEY_LEFTBRACE, True),
+    "]": (KEY_RIGHTBRACE, False), "}": (KEY_RIGHTBRACE, True),
+    ";": (KEY_SEMICOLON, False), ":": (KEY_SEMICOLON, True),
+    "'": (KEY_APOSTROPHE, False), '"': (KEY_APOSTROPHE, True),
+    "`": (KEY_GRAVE, False), "~": (KEY_GRAVE, True),
+    "\\": (KEY_BACKSLASH, False), "|": (KEY_BACKSLASH, True),
+    ",": (KEY_COMMA, False), "<": (KEY_COMMA, True),
+    ".": (KEY_DOT, False), ">": (KEY_DOT, True),
+    "/": (KEY_SLASH, False), "?": (KEY_SLASH, True),
+    "!": (KEY_1, True), "@": (KEY_2, True), "#": (KEY_3, True), "$": (KEY_4, True),
+    "%": (KEY_5, True), "^": (KEY_6, True), "&": (KEY_7, True), "*": (KEY_8, True),
+    "(": (KEY_9, True), ")": (KEY_0, True),
+}
+for ch in "abcdefghijklmnopqrstuvwxyz":
+    CHAR_MAP[ch.upper()] = (CHAR_MAP[ch][0], True)
+
+SPECIAL_KEYS = {
+    "enter": KEY_ENTER, "return": KEY_ENTER, "tab": KEY_TAB, "esc": KEY_ESC, "escape": KEY_ESC,
+    "space": KEY_SPACE, "backspace": KEY_BACKSPACE, "delete": KEY_DELETE,
+    "ctrl": KEY_LEFTCTRL, "control": KEY_LEFTCTRL, "alt": KEY_LEFTALT,
+    "shift": KEY_LEFTSHIFT, "super": KEY_LEFTMETA, "meta": KEY_LEFTMETA, "win": KEY_LEFTMETA,
+    "up": KEY_UP, "down": KEY_DOWN, "left": KEY_LEFT, "right": KEY_RIGHT,
+    "pageup": KEY_PAGEUP, "pagedown": KEY_PAGEDOWN, "end": KEY_END,
+}
+
+
+class VirtualDesktopInput:
+    """Real Linux kernel uinput pointer + keyboard compatible with Wayland GNOME & XWayland."""
+
+    def __init__(self):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_REL)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_ABS)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_WHEEL)
+        fcntl.ioctl(self.fd, UI_SET_ABSBIT, ABS_X)
+        fcntl.ioctl(self.fd, UI_SET_ABSBIT, ABS_Y)
+
+        all_keys = set([BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]) | {k for k, _ in CHAR_MAP.values()} | set(SPECIAL_KEYS.values())
+        for code in all_keys:
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
+
+        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("H6i", ABS_X, 0, 0, 32767, 0, 0, 1))
+        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("H6i", ABS_Y, 0, 0, 32767, 0, 0, 1))
+        setup = struct.pack("HHHH80sI", 0x03, 0x1D50, 0xF001, 1, b"FRIDAY Virtual Desktop Input", 0)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        time.sleep(0.35)
+        self.cur_x = 0.5
+        self.cur_y = 0.5
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        except Exception:
+            pass
+        try:
+            os.close(self.fd)
+        except Exception:
+            pass
+
+    def _emit(self, etype: int, code: int, val: int):
+        os.write(self.fd, struct.pack("llHHi", 0, 0, etype, code, val))
+
+    def move_norm(self, nx: float, ny: float, steps: int = 16):
+        nx = max(0.0, min(1.0, nx))
+        ny = max(0.0, min(1.0, ny))
+        sx, sy = self.cur_x, self.cur_y
+        for i in range(1, steps + 1):
+            t = i / steps
+            ix = sx + (nx - sx) * t
+            iy = sy + (ny - sy) * t
+            self._emit(EV_ABS, ABS_X, int(ix * 32767))
+            self._emit(EV_ABS, ABS_Y, int(iy * 32767))
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.014)
+        self.cur_x, self.cur_y = nx, ny
+
+    def click_norm(self, nx: float, ny: float, button: int = BTN_LEFT, clicks: int = 1):
+        self.move_norm(nx, ny, steps=16)
+        time.sleep(0.06)
+        for _ in range(clicks):
+            self._emit(EV_KEY, button, 1)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.045)
+            self._emit(EV_KEY, button, 0)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.07)
+
+    def press_key(self, name: str):
+        code = SPECIAL_KEYS.get(name.strip().lower())
+        if code is None:
+            pair = CHAR_MAP.get(name.strip().lower())
+            code = pair[0] if pair else None
+        if code is None:
+            return
+        self._emit(EV_KEY, code, 1)
+        self._emit(EV_SYN, SYN_REPORT, 0)
+        time.sleep(0.04)
+        self._emit(EV_KEY, code, 0)
+        self._emit(EV_SYN, SYN_REPORT, 0)
+
+    def hotkey(self, keys: list[str]):
+        codes = []
+        for k in keys:
+            kl = k.strip().lower()
+            code = SPECIAL_KEYS.get(kl) or (CHAR_MAP[kl][0] if kl in CHAR_MAP else None)
+            if code is not None:
+                codes.append(code)
+        for c in codes:
+            self._emit(EV_KEY, c, 1)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.03)
+        for c in reversed(codes):
+            self._emit(EV_KEY, c, 0)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.025)
+
+    def type_text(self, text: str, press_enter: bool = False):
+        for ch in text:
+            spec = CHAR_MAP.get(ch)
+            if not spec:
+                continue
+            code, need_shift = spec
+            if need_shift:
+                self._emit(EV_KEY, KEY_LEFTSHIFT, 1)
+                self._emit(EV_SYN, SYN_REPORT, 0)
+            self._emit(EV_KEY, code, 1)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.02)
+            self._emit(EV_KEY, code, 0)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            if need_shift:
+                self._emit(EV_KEY, KEY_LEFTSHIFT, 0)
+                self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.015)
+        if press_enter:
+            self.press_key("enter")
+
+    def scroll(self, nx: float, ny: float, delta: int):
+        self.move_norm(nx, ny, steps=6)
+        ticks = max(-8, min(8, int(delta)))
+        step_dir = 1 if ticks > 0 else -1
+        for _ in range(abs(ticks)):
+            self._emit(EV_REL, REL_WHEEL, step_dir)
+            self._emit(EV_SYN, SYN_REPORT, 0)
+            time.sleep(0.04)
+
+
+def capture_portal_desktop() -> tuple[bytes, int, int]:
+    """Captures the live GNOME Wayland desktop via XDG Desktop Portal Screenshot."""
+    import dbus
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    portal = bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
+    iface = dbus.Interface(portal, "org.freedesktop.portal.Screenshot")
+    loop = GLib.MainLoop()
+    result_uri = {"uri": ""}
+
+    def on_resp(code, results):
+        if int(code) == 0 and "uri" in results:
+            result_uri["uri"] = str(results["uri"])
+        loop.quit()
+
+    handle = iface.Screenshot("", {"interactive": dbus.Boolean(False)})
+    bus.add_signal_receiver(on_resp, signal_name="Response", dbus_interface="org.freedesktop.portal.Request", path=handle)
+    GLib.timeout_add(7000, loop.quit)
+    loop.run()
+
+    uri = result_uri["uri"]
+    if not uri.startswith("file://"):
+        raise RuntimeError("Portal screenshot failed or returned empty URI")
+    file_path = urllib.parse.unquote(uri[len("file://"):])
+    try:
+        img = Image.open(file_path).convert("RGB")
+    finally:
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+
+    orig_w, orig_h = img.size
+    max_w = 1440
+    if orig_w > max_w:
+        scale = max_w / float(orig_w)
+        img = img.resize((max_w, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=68)
+    return buf.getvalue(), orig_w, orig_h
+
+
+def coord_request(coord_url: str, token: str, method: str, path: str, body: dict | None = None) -> dict:
+    url = coord_url.rstrip("/") + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else {}
+
+
+def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, history: list[str], step: int, orig_w: int, orig_h: int) -> dict:
+    sys_prompt = (
+        "You are FRIDAY Desktop Computer-Use Vision Agent controlling Ajay's Linux GNOME desktop visually (just like Skydive). "
+        "Examine the live desktop screenshot carefully and output ONLY a single raw JSON object (no markdown fences) for the next atomic action.\n"
+        f"Desktop resolution shown in screenshot: {orig_w}x{orig_h} across monitors.\n"
+        "Normalized coordinate space for x and y is 0..1000 (where x=0 is left edge, x=1000 is right edge, y=0 is top edge, y=1000 is bottom edge).\n"
+        "Allowed actions:\n"
+        '1) {"thought":"...","action":"open_app","app":"brave-browser | google-chrome | code | nautilus | gnome-calculator | gnome-terminal","url":"optional https://...","status":"..."}\n'
+        '2) {"thought":"...","action":"click","x":500,"y":500,"button":"left|right|double","status":"..."}\n'
+        '3) {"thought":"...","action":"type","x":500,"y":500,"text":"...","press_enter":true,"status":"..."} (x,y optional if field is already focused)\n'
+        '4) {"thought":"...","action":"hotkey","keys":["ctrl","l"],"status":"..."}\n'
+        '5) {"thought":"...","action":"key","key":"enter|escape|tab|super|backspace|space|up|down","status":"..."}\n'
+        '6) {"thought":"...","action":"scroll","x":500,"y":500,"delta":-4,"status":"..."} (negative scrolls down, positive up)\n'
+        '7) {"thought":"...","action":"wait","seconds":2,"status":"..."}\n'
+        '8) {"thought":"...","action":"done","summary":"Exact verified observation of completion","status":"Completed"}\n'
+        '9) {"thought":"...","action":"error","summary":"Reason why task cannot proceed"}\n'
+        "Rules:\n"
+        "- Never claim done until the screenshot actually shows the requested result.\n"
+        "- Prefer direct visual clicking, keyboard typing, and shortcuts on screen cleanly.\n"
+        "- If asked to open any site/app, use open_app OR click the app/browser address bar cleanly."
+    )
+    hist_text = "\n".join(history[-8:]) if history else "None yet."
+    user_text = f"Goal: {goal}\nStep: {step}/22\nRecent actions:\n{hist_text}\nLook at the current screenshot and return JSON:"
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": sys_prompt}]},
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": user_text},
+                    {
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": base64.b64encode(jpeg_bytes).decode(),
+                        }
+                    },
+                ],
+            }
+        ],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+
+    req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=35) as resp:
+        d = json.loads(resp.read())
+    txt = d["candidates"][0]["content"]["parts"][0]["text"].strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.DOTALL).strip()
+    return json.loads(txt)
+
+
+def safe_launch_app(app_name: str, opt_url: str = ""):
+    allowed = {
+        "brave": "brave-browser",
+        "brave-browser": "brave-browser",
+        "chrome": "google-chrome",
+        "google-chrome": "google-chrome",
+        "chromium": "chromium",
+        "files": "nautilus",
+        "nautilus": "nautilus",
+        "calculator": "gnome-calculator",
+        "gnome-calculator": "gnome-calculator",
+        "terminal": "gnome-terminal",
+        "gnome-terminal": "gnome-terminal",
+        "vscode": "code",
+        "code": "code",
+        "settings": "gnome-control-center",
+        "gedit": "gnome-text-editor",
+    }
+    key = app_name.strip().lower().split()[0]
+    exe_name = allowed.get(key, key)
+    exe = shutil.which(exe_name) or shutil.which(app_name.strip())
+    if not exe or "/" in app_name.strip().replace(exe or "", ""):
+        raise RuntimeError(f"Requested app '{app_name}' not found or disallowed")
+    cmd = [exe]
+    if opt_url and (opt_url.startswith("https://") or opt_url.startswith("http://")):
+        cmd.append(opt_url)
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def run_agent(coord_url: str, token: str, task_id: str, goal: str):
+    api_key = (os.environ.get("GEMINI_CHAT_KEY") or os.environ.get("GEMINI_PLAN_KEY") or "").strip()
+    model = os.environ.get("FRIDAY_VISION_MODEL", "gemini-3-flash-preview").strip()
+    if not api_key:
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": "Missing GEMINI_CHAT_KEY"})
+        return
+
+    coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "running", "receipt": f"Starting desktop vision agent ({model})"})
+    vdev = VirtualDesktopInput()
+    history: list[str] = []
+    last_url = "desktop://linux"
+
+    try:
+        for step in range(1, 23):
+            # 1. Poll takeover pause/stop & relay human inputs
+            while True:
+                try:
+                    st = coord_request(coord_url, token, "GET", f"/v1/tasks/{task_id}/takeover")
+                except urllib.error.HTTPError:
+                    st = {}
+                t_state = st.get("state", "automated")
+                if t_state == "stopped":
+                    coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "cancelled", "receipt": "Stopped by Admin"})
+                    return
+                try:
+                    ins = coord_request(coord_url, token, "GET", f"/v1/tasks/{task_id}/takeover/inputs")
+                    for ev in ins.get("inputs", []):
+                        k = ev.get("kind")
+                        if k == "tap":
+                            vdev.click_norm(float(ev.get("x_norm", 0.5)), float(ev.get("y_norm", 0.5)))
+                        elif k == "type":
+                            txt = ev.get("text_value", "")
+                            vdev.type_text(txt.rstrip("\n"), press_enter=txt.endswith("\n"))
+                        elif k == "scroll":
+                            vdev.scroll(0.5, 0.5, -int(round(float(ev.get("y_norm", 0.4)) * 6)))
+                        elif k == "navigate" and ev.get("url_value"):
+                            safe_launch_app("brave-browser", ev["url_value"])
+                        elif k == "back":
+                            vdev.hotkey(["alt", "left"])
+                except Exception:
+                    pass
+                if t_state != "takeover_paused":
+                    break
+                # Stream frame while paused in human takeover
+                try:
+                    shot, _, _ = capture_portal_desktop()
+                    coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
+                        "current_url": last_url,
+                        "status_text": "Takeover active (your control)",
+                        "frame_jpeg_base64": base64.b64encode(shot).decode(),
+                    })
+                except Exception:
+                    pass
+                time.sleep(0.75)
+
+            # 2. Capture live desktop screenshot & stream to mobile
+            jpeg_bytes, orig_w, orig_h = capture_portal_desktop()
+            coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
+                "current_url": last_url,
+                "status_text": f"Step {step}: Inspecting screen...",
+                "frame_jpeg_base64": base64.b64encode(jpeg_bytes).decode(),
+            })
+
+            # 3. Ask Gemini Vision for the next screen action
+            try:
+                plan = ask_gemini_vision(api_key, model, goal, jpeg_bytes, history, step, orig_w, orig_h)
+            except Exception as exc:
+                history.append(f"Step {step} vision error: {exc}")
+                time.sleep(1.2)
+                continue
+
+            act = str(plan.get("action", "")).lower().strip()
+            status_txt = str(plan.get("status") or plan.get("thought") or act)[:140]
+            coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
+                "current_url": str(plan.get("url") or last_url),
+                "status_text": status_txt,
+                "frame_jpeg_base64": "",
+            })
+
+            if act == "done":
+                summary = str(plan.get("summary") or "Completed desktop goal.")
+                try:
+                    final_shot, _, _ = capture_portal_desktop()
+                    Path("/tmp/friday-desktop-final.jpg").write_bytes(final_shot)
+                    coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
+                        "current_url": last_url,
+                        "status_text": summary[:140],
+                        "frame_jpeg_base64": base64.b64encode(final_shot).decode(),
+                    })
+                except Exception:
+                    pass
+                coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "succeeded", "receipt": summary[:220]})
+                return
+
+            if act == "error":
+                coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": str(plan.get("summary", "Blocked"))[:220]})
+                return
+
+            if act == "open_app":
+                app = str(plan.get("app") or "")
+                opt_url = str(plan.get("url") or "")
+                if opt_url:
+                    last_url = opt_url
+                safe_launch_app(app, opt_url)
+                history.append(f"Step {step}: opened app {app} {opt_url}".strip())
+                time.sleep(2.4)
+            elif act == "click":
+                nx = float(plan.get("x", 500)) / 1000.0
+                ny = float(plan.get("y", 500)) / 1000.0
+                btn_str = str(plan.get("button", "left")).lower()
+                btn = BTN_RIGHT if btn_str == "right" else BTN_LEFT
+                clicks = 2 if btn_str == "double" else 1
+                vdev.click_norm(nx, ny, button=btn, clicks=clicks)
+                history.append(f"Step {step}: {btn_str} click at ({plan.get('x')},{plan.get('y')}) - {status_txt}")
+                time.sleep(1.1)
+            elif act == "type":
+                if "x" in plan and "y" in plan and plan["x"] is not None:
+                    vdev.click_norm(float(plan["x"]) / 1000.0, float(plan["y"]) / 1000.0)
+                    time.sleep(0.2)
+                text = str(plan.get("text", ""))
+                vdev.type_text(text, press_enter=bool(plan.get("press_enter", False)))
+                history.append(f"Step {step}: typed '{text[:40]}'")
+                time.sleep(1.3)
+            elif act == "hotkey":
+                keys = [str(k) for k in plan.get("keys", [])]
+                vdev.hotkey(keys)
+                history.append(f"Step {step}: hotkey {keys}")
+                time.sleep(1.0)
+            elif act == "key":
+                key_name = str(plan.get("key", ""))
+                vdev.press_key(key_name)
+                history.append(f"Step {step}: key {key_name}")
+                time.sleep(1.0)
+            elif act == "scroll":
+                nx = float(plan.get("x", 500)) / 1000.0
+                ny = float(plan.get("y", 500)) / 1000.0
+                delta = int(plan.get("delta", -4))
+                vdev.scroll(nx, ny, delta)
+                history.append(f"Step {step}: scroll {delta}")
+                time.sleep(0.8)
+            else:
+                time.sleep(float(plan.get("seconds", 1.5)))
+                history.append(f"Step {step}: wait")
+
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "succeeded", "receipt": "Desktop steps completed (22 steps)"})
+    except Exception as exc:
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": str(exc)[:220]})
+    finally:
+        vdev.close()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--coord-url", default="http://127.0.0.1:18080")
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--prompt", required=True)
+    args = p.parse_args()
+    tok = os.environ.get("FRIDAY_WORKER_TOKEN", "").strip()
+    if not tok:
+        print("FRIDAY_WORKER_TOKEN required", file=sys.stderr)
+        sys.exit(2)
+    run_agent(args.coord_url, tok, args.task_id, args.prompt)

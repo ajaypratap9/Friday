@@ -105,6 +105,7 @@ fun ChatScreen(
     activeBrowserFrame: RemoteTakeoverFrame? = null,
     activeBrowserOriginUrl: String = "",
     isAdmin: Boolean = true,
+    offlineMode: Boolean = false,
     isReplying: Boolean,
     statusNotice: String,
     onDismissNotice: () -> Unit,
@@ -134,10 +135,11 @@ fun ChatScreen(
         val maxComposerHeight = (maxHeight * 0.48f).coerceAtLeast(120.dp)
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // Subtle status pill only when queued offline or status error exists
-            AnimatedVisibility(visible = pendingOutboxCount > 0 || statusNotice.isNotBlank()) {
+            // Subtle status pill ONLY when offline mode has queued drafts, or an explicit error notice exists
+            val showSyncBanner = offlineMode && pendingOutboxCount > 0
+            AnimatedVisibility(visible = showSyncBanner || statusNotice.isNotBlank()) {
                 Surface(
-                    color = if (pendingOutboxCount > 0) AmberBg else MarvelSoftRed,
+                    color = if (showSyncBanner) AmberBg else MarvelSoftRed,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -149,12 +151,12 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = if (pendingOutboxCount > 0) "$pendingOutboxCount message waiting to sync" else statusNotice,
-                            color = if (pendingOutboxCount > 0) AmberPending else MarvelDarkRed,
+                            text = if (showSyncBanner) "$pendingOutboxCount message waiting to sync" else statusNotice,
+                            color = if (showSyncBanner) AmberPending else MarvelDarkRed,
                             style = MaterialTheme.typography.labelLarge,
                             modifier = Modifier.weight(1f),
                         )
-                        if (pendingOutboxCount > 0) {
+                        if (showSyncBanner) {
                             TextButton(onClick = onRetryOrClearSync) {
                                 Text("Clear", color = AmberPending, style = MaterialTheme.typography.labelMedium)
                             }
@@ -181,14 +183,10 @@ fun ChatScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.friday_profile),
-                            contentDescription = "FRIDAY profile picture",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(96.dp)
-                                .clip(CircleShape)
-                                .border(2.dp, MarvelRed, CircleShape),
+                        LoopingVideoAvatar(
+                            rawResId = R.raw.friday_live,
+                            size = 116.dp,
+                            contentDescriptionText = "FRIDAY profile picture",
                         )
                         Spacer(Modifier.height(18.dp))
                         Text(

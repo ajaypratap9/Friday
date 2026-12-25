@@ -39,6 +39,24 @@ class EventSync(
     private suspend fun applySnapshotTransaction(snap: RemoteSnapshot): Result<SyncOutcome> {
         val conflicts = mutableListOf<String>()
         db.withTransaction {
+            val latestPreviewByThread = snap.messages
+                .filter { it.deletedUtc == null }
+                .groupBy { it.threadId }
+                .mapValues { (_, list) ->
+                    list.maxByOrNull { it.seq }?.body?.take(80).orEmpty()
+                }
+            val threadEntities = snap.threads.map { tr ->
+                com.ajay.friday.data.ChatThreadEntity(
+                    threadId = tr.threadId,
+                    title = tr.title.ifBlank { "Chat" },
+                    lastPreview = latestPreviewByThread[tr.threadId].orEmpty(),
+                    createdUtc = tr.updatedUtc,
+                    updatedUtc = tr.updatedUtc,
+                )
+            }
+            for (te in threadEntities) {
+                db.threadDao().upsert(te)
+            }
             val messageEntities = mutableListOf<MessageEntity>()
             for (rm in snap.messages) {
                 val existing = db.messageDao().findById(rm.messageId)
@@ -106,6 +124,15 @@ class EventSync(
                         if (existing?.deletedUtc != null || rm.deletedUtc != null) {
                             conflicts.add("Ignored stale edit for deleted message ${rm.messageId}")
                         } else {
+                            db.threadDao().upsert(
+                                com.ajay.friday.data.ChatThreadEntity(
+                                    threadId = rm.threadId,
+                                    title = if (rm.threadId == "thread-proactive") "FRIDAY Proactive" else rm.body.take(36).ifBlank { "Chat" },
+                                    lastPreview = rm.body.take(80),
+                                    createdUtc = rm.createdUtc,
+                                    updatedUtc = rm.createdUtc,
+                                )
+                            )
                             db.messageDao().upsertAll(
                                 listOf(
                                     MessageEntity(

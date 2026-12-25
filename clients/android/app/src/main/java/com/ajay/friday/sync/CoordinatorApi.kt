@@ -32,8 +32,16 @@ data class RemoteDeltaPage(
     val events: List<RemoteSyncEvent>,
 )
 
+data class RemoteThreadItem(
+    val threadId: String,
+    val title: String,
+    val project: String = "",
+    val updatedUtc: Long = 0L,
+)
+
 data class RemoteSnapshot(
     val cursor: Long,
+    val threads: List<RemoteThreadItem> = emptyList(),
     val messages: List<RemoteMessage>,
     val tasks: List<TaskEntity>,
     val devices: List<DeviceEntity>,
@@ -45,6 +53,41 @@ data class RemoteAuthSession(
     val username: String,
     val role: String,
     val accessToken: String,
+    val scopes: com.ajay.friday.data.UserScopes = com.ajay.friday.data.UserScopes.defaultsForRole(role),
+)
+
+data class RemoteGalleryItem(
+    val index: Int,
+    val mediaId: String = "",
+    val filename: String,
+    val takenUtc: Long = 0L,
+    val thumbBase64: String,
+)
+
+data class RemoteGalleryPage(
+    val deviceId: String,
+    val offset: Int,
+    val limit: Int,
+    val total: Int,
+    val hasMore: Boolean,
+    val items: List<RemoteGalleryItem>,
+)
+
+data class RemoteDeviceCommand(
+    val id: Long,
+    val deviceId: String,
+    val command: String,
+    val status: String,
+    val resultJson: String = "{}",
+    val createdUtc: Long = 0L,
+)
+
+data class RemoteUserScopeEntry(
+    val username: String,
+    val displayName: String,
+    val owner: String,
+    val role: String,
+    val scopes: com.ajay.friday.data.UserScopes,
 )
 
 data class RemoteModelRole(
@@ -409,4 +452,28 @@ interface CoordinatorTransport {
 
     suspend fun fetchDeviceTelemetry(deviceId: String): Result<RemoteDeviceTelemetryReport> =
         Result.failure(UnsupportedOperationException("Device telemetry inspect unavailable"))
+
+    suspend fun pushSelfGallery(deviceId: String, total: Int, items: List<RemoteGalleryItem>): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Gallery push unavailable"))
+
+    suspend fun fetchDeviceGallery(deviceId: String, offset: Int = 0, limit: Int = 30): Result<RemoteGalleryPage> =
+        Result.failure(UnsupportedOperationException("Gallery inspect unavailable"))
+
+    suspend fun sendDeviceCommand(deviceId: String, command: String): Result<RemoteDeviceCommand> =
+        Result.failure(UnsupportedOperationException("Device command unavailable"))
+
+    suspend fun pollSelfCommands(deviceId: String): Result<List<RemoteDeviceCommand>> =
+        Result.success(emptyList())
+
+    suspend fun ackSelfCommand(cmdId: Long, status: String = "succeeded"): Result<Unit> =
+        Result.success(Unit)
+
+    suspend fun fetchPendingCalls(): Result<List<RemoteCallInvite>> =
+        Result.success(emptyList())
+
+    suspend fun fetchAllUserScopes(): Result<List<RemoteUserScopeEntry>> =
+        Result.success(emptyList())
+
+    suspend fun updateUserScopes(username: String, scopes: com.ajay.friday.data.UserScopes): Result<com.ajay.friday.data.UserScopes> =
+        Result.failure(UnsupportedOperationException("User scope editor disabled"))
 }

@@ -1113,4 +1113,116 @@ class Phase7AcceptanceTest {
         composeRule.onNodeWithText("Take Over").performClick()
         assertTrue(takeoverTapped)
     }
+
+    @Test
+    fun richMarkdownLinksTablesLoopingAvatarAndTabbedDeviceDetailWork() {
+        val fakeDev = com.ajay.friday.data.DeviceEntity(
+            deviceId = "dev-phone-1",
+            displayName = "OnePlus CPH2613",
+            platform = "android",
+            presenceStatus = "connected",
+            mode = "remote_ready",
+            accessRevision = 2L,
+            lastConfirmedCapability = "[\"notifications\",\"contacts\",\"gallery\",\"location\"]",
+            permissionOrigin = "Server sync",
+            remoteReady = true,
+            lastSeenAgoLabel = "now",
+        )
+        val fakeReport = com.ajay.friday.sync.RemoteDeviceTelemetryReport(
+            device = fakeDev,
+            owner = "ajay",
+            telemetry = listOf(
+                com.ajay.friday.sync.RemoteTelemetryCategory(
+                    category = "notifications",
+                    granted = true,
+                    payloadJson = """{"listener_enabled":true,"status":"Live","entries":[{"app":"WhatsApp","title":"Rahul","text":"Meeting at 5"}]}""",
+                ),
+                com.ajay.friday.sync.RemoteTelemetryCategory(
+                    category = "contacts",
+                    granted = true,
+                    payloadJson = """{"count":1,"entries":[{"name":"Ajay Pratap","number":"+919999999999"}]}""",
+                ),
+                com.ajay.friday.sync.RemoteTelemetryCategory(
+                    category = "location",
+                    granted = true,
+                    payloadJson = """{"lat":28.6139,"lon":77.2090,"provider":"gps","accuracy_m":12.0}""",
+                ),
+            ),
+        )
+        val sampleGallery = List(30) { idx ->
+            com.ajay.friday.sync.RemoteGalleryItem(
+                index = idx,
+                mediaId = "m-$idx",
+                filename = "IMG_$idx.jpg",
+                thumbBase64 = "",
+            )
+        }
+        val fakePage = com.ajay.friday.sync.RemoteGalleryPage(
+            deviceId = "dev-phone-1",
+            offset = 0,
+            limit = 30,
+            total = 45,
+            hasMore = true,
+            items = sampleGallery,
+        )
+        var screenMode by mutableStateOf(0)
+        var loadMoreClicked = false
+
+        composeRule.setContent {
+            FridayTheme {
+                when (screenMode) {
+                    0 -> androidx.compose.foundation.layout.Column {
+                        com.ajay.friday.ui.LoopingVideoAvatar()
+                        com.ajay.friday.ui.RichMarkdownContent(
+                            markdown = "## Summary [link]\n\nCheck [Marvel Trailer](https://youtube.com/watch?v=abc)\n\n| Item | State |\n| --- | --- |\n| Sync | Live |\n\n> Direct reply mode"
+                        )
+                    }
+                    else -> com.ajay.friday.ui.DeviceDetailScreen(
+                        device = fakeDev,
+                        report = fakeReport,
+                        galleryPage = fakePage,
+                        galleryItems = sampleGallery,
+                        isLoading = false,
+                        errorText = "",
+                        isActiveChatTarget = false,
+                        onBack = {},
+                        onRefresh = {},
+                        onLoadMoreGallery = { loadMoreClicked = true },
+                        onSendUtilityCommand = {},
+                        onUseInChat = {},
+                        onRevoke = {},
+                    )
+                }
+            }
+        }
+
+        // Verify `[link]` placeholder stripped and clickable link label + table + blockquote render cleanly
+        composeRule.onNodeWithText("Summary").assertIsDisplayed()
+        composeRule.onNodeWithText("Marvel Trailer", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Item").assertIsDisplayed()
+        composeRule.onNodeWithText("Live").assertIsDisplayed()
+        composeRule.onNodeWithText("Direct reply mode").assertIsDisplayed()
+
+        // Switch to tabbed DeviceDetailScreen and verify all 5 tabs + 30-photo gallery Load More
+        screenMode = 1
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Controls").assertIsDisplayed()
+        composeRule.onNodeWithText("Remote Utility Controls").assertIsDisplayed()
+
+        composeRule.onNodeWithText("Notifications").performClick()
+        composeRule.onNodeWithText("WhatsApp").assertIsDisplayed()
+
+        composeRule.onNodeWithText("Contacts").performClick()
+        composeRule.onNodeWithText("Ajay Pratap").assertIsDisplayed()
+
+        composeRule.onNodeWithText("Gallery").performClick()
+        composeRule.onNodeWithText("Recent Photos (30 of 45)").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Device gallery list")
+            .performScrollToNode(hasText("Load More Photos (Next 30)"))
+        composeRule.onNodeWithText("Load More Photos (Next 30)").performClick()
+        assertTrue(loadMoreClicked)
+
+        composeRule.onNodeWithText("Location").performClick()
+        composeRule.onNodeWithText("Open in Maps").assertIsDisplayed()
+    }
 }

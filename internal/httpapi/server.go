@@ -227,6 +227,9 @@ func (s *Server) routes() {
 
 	// Pairing claim, admin pre-provisioned login, and session refresh authenticate explicitly.
 	s.mux.HandleFunc("POST /v1/auth/login", s.handleAdminLogin)
+	s.mux.HandleFunc("GET /v1/auth/scopes", s.requireAuthWithRole(s.handleGetCallerScopes))
+	s.mux.HandleFunc("GET /v1/users/scopes", s.requireAdmin(s.handleListAllUserScopes))
+	s.mux.HandleFunc("PUT /v1/users/scopes", s.requireAdmin(s.handleUpdateUserScopes))
 	s.mux.HandleFunc("POST /v1/pairings/{id}/claim", s.handleClaimPairing)
 	s.mux.HandleFunc("POST /v1/sessions/refresh", s.handleRefreshSession)
 
@@ -237,7 +240,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /v1/devices/self/capabilities", s.requireAdmin(s.handleUpdateCapabilities))
 	s.mux.HandleFunc("POST /v1/devices/self/heartbeat", s.requireAdmin(s.handleHeartbeat))
 	s.mux.HandleFunc("POST /v1/devices/self/telemetry", s.requireAuthWithRole(s.handlePushSelfTelemetry))
+	s.mux.HandleFunc("POST /v1/devices/self/gallery", s.requireAuthWithRole(s.handlePushSelfGallery))
+	s.mux.HandleFunc("GET /v1/devices/self/commands", s.requireAuthWithRole(s.handlePollSelfCommands))
+	s.mux.HandleFunc("POST /v1/devices/self/commands/{cmd_id}/ack", s.requireAuthWithRole(s.handleAckSelfCommand))
 	s.mux.HandleFunc("GET /v1/devices/{id}/telemetry", s.requireAdmin(s.handleGetDeviceTelemetry))
+	s.mux.HandleFunc("GET /v1/devices/{id}/gallery", s.requireAdmin(s.handleGetDeviceGallery))
+	s.mux.HandleFunc("POST /v1/devices/{id}/commands", s.requireAdmin(s.handleCreateDeviceCommand))
+	s.mux.HandleFunc("GET /v1/devices/{id}/commands", s.requireAdmin(s.handleListDeviceCommands))
 	s.mux.HandleFunc("DELETE /v1/devices/{id}", s.requireAdmin(s.handleRevokeDevice))
 	s.mux.HandleFunc("POST /v1/grants", s.requireAdmin(s.handleIssueGrant))
 	s.mux.HandleFunc("POST /v1/decisions", s.requireAdmin(s.handleSubmitDecision))
@@ -257,10 +266,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/alerts/incidents", s.requireAdmin(s.handleListIncidents))
 	s.mux.HandleFunc("POST /v1/alerts/signals", s.requireAdmin(s.handleIngestSignal))
 	s.mux.HandleFunc("GET /v1/calls", s.requireAdmin(s.handleListCalls))
+	s.mux.HandleFunc("GET /v1/calls/pending", s.requireAuthWithRole(s.handlePendingCalls))
 	s.mux.HandleFunc("POST /v1/calls", s.requireAdmin(s.handleCreateCallInvite))
-	s.mux.HandleFunc("POST /v1/calls/{id}/accept", s.requireAdmin(s.handleAcceptCall))
-	s.mux.HandleFunc("POST /v1/calls/{id}/decline", s.requireAdmin(s.handleDeclineCall))
-	s.mux.HandleFunc("POST /v1/calls/{id}/end", s.requireAdmin(s.handleEndCall))
+	s.mux.HandleFunc("POST /v1/calls/{id}/accept", s.requireAuth(s.handleAcceptCall))
+	s.mux.HandleFunc("POST /v1/calls/{id}/decline", s.requireAuth(s.handleDeclineCall))
+	s.mux.HandleFunc("POST /v1/calls/{id}/end", s.requireAuth(s.handleEndCall))
+	s.mux.HandleFunc("POST /v1/proactive/tick", s.requireAdmin(s.handleProactiveTick))
+	s.mux.HandleFunc("POST /v1/proactive/trigger", s.requireAdmin(s.handleProactiveTrigger))
 
 	s.mux.HandleFunc("POST /v1/messages", s.requireAuth(s.handlePostMessage))
 	s.mux.HandleFunc("PATCH /v1/messages/{id}", s.requireAuth(s.handleEditMessage))
@@ -467,12 +479,14 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 			if role == "" {
 				role = "admin"
 			}
-			writeJSON(w, http.StatusOK, map[string]string{
+			scopes := s.resolveUserScopes(r.Context(), acc.Username, role)
+			writeJSON(w, http.StatusOK, map[string]any{
 				"owner":        acc.Owner,
 				"display_name": display,
 				"username":     acc.Username,
 				"role":         role,
 				"access_token": acc.AccessToken,
+				"scopes":       scopes,
 			})
 			return
 		}

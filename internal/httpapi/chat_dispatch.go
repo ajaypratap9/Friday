@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"regexp"
@@ -38,6 +39,13 @@ type chatDispatchInput struct {
 	Attachments []policy.InlineAttachment `json:"attachments,omitempty"`
 }
 
+type intentDecision struct {
+	Route      string `json:"route"` // "chat" | "browser" | "desktop" | "memory_save" | "proactive_call"
+	Goal       string `json:"goal"`
+	TargetURL  string `json:"target_url"`
+	MemoryFact string `json:"memory_fact"`
+}
+
 func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owner, device, role string) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4*1024*1024)
 	var in chatDispatchInput
@@ -61,6 +69,12 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		reqID = "chat-" + uuid.NewString()[:10]
 	}
 
+	scopes := s.resolveCallerScopes(r, owner, device, role)
+	if !scopes.CanChat {
+		writeErr(w, http.StatusForbidden, "SCOPE_FORBIDDEN", "chat capability disabled for this user")
+		return
+	}
+
 	var userMsg *chat.MessageRecord
 	if strings.TrimSpace(in.ClientID) != "" {
 		msg, err := s.chatSvc.PostMessage(r.Context(), chat.PostMessageInput{
@@ -76,20 +90,19 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		}
 	}
 
-	actionKind, targetURL := classifyChatIntent(prompt, in.Purpose, len(in.Attachments) > 0)
 	isAdmin := role == "admin"
 
-	// Role-based access boundary for desktop/private owner requests
-	if !isAdmin && isRestrictedPrivateOrHostPrompt(prompt) {
-		reply := "This action requires Ajay's Admin permissions. As an approved teammate, you can chat with me, attach files for help, start a voice call, or ask me to run public browser searches."
+	// Role-based access check for explicitly restricted Admin host/private requests
+	if !scopes.CanDesktopControl && isRestrictedPrivateOrHostPrompt(prompt) {
+		reply := "This action requires desktop/admin permissions (`can_desktop_control` / `can_devices`). You can chat, call FRIDAY, attach files, or ask me to run isolated browser tasks."
 		aiMsg := s.persistAIReply(r, owner, threadID, reqID, "policy", reply)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"request_id":     reqID,
 			"action_type":    "restricted",
-			"intent_summary": "Admin permission required",
+			"intent_summary": "Permission required",
 			"reply_text":     reply,
 			"model":          "policy-guard",
-			"role":           "chat",
+			"role":           role,
 			"browser_active": false,
 			"user_message":   userMsg,
 			"ai_message":     aiMsg,
@@ -97,31 +110,85 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
-	if actionKind == "desktop_brave" || actionKind == "browser_task" {
-		op := "browser.agent"
+	decided := s.decideIntent(r.Context(), reqID, owner, prompt, in.Purpose, len(in.Attachments) > 0, isAdmin)
+
+	// Optional explicit memory persistence
+	if decided.Route == "memory_save" && scopes.CanMemory && strings.TrimSpace(decided.MemoryFact) != "" {
+		_, _ = s.memory.Write(r.Context(), memory.WriteInput{
+			Owner:       owner,
+			RecordType:  "fact",
+			Project:     "personal",
+			Sensitivity: policy.DataShared,
+			ContentText: decided.MemoryFact,
+			SourceRef:   "chat:" + threadID,
+		})
+	}
+
+	// Self-initiated proactive call requested via chat ("call me ..." / "abhi call karo")
+	if decided.Route == "proactive_call" && scopes.CanCall {
+		res := s.InitiateProactiveOutreach(r.Context(), owner, threadID,
+			"Initiating a live voice call with you now.", true, prompt)
+		reply := "Calling your phone now..."
+		writeJSON(w, http.StatusOK, map[string]any{
+			"request_id":     reqID,
+			"action_type":    "proactive_call",
+			"intent_summary": "proactive_call",
+			"reply_text":     reply,
+			"model":          "friday-proactive",
+			"role":           role,
+			"browser_active": false,
+			"call_invite":    res["call_invite"],
+			"user_message":   userMsg,
+			"ai_message":     res["message"],
+		})
+		return
+	}
+
+	if decided.Route == "desktop" || decided.Route == "browser" {
+		useDesktop := decided.Route == "desktop" && scopes.CanDesktopControl
+		if decided.Route == "desktop" && !scopes.CanDesktopControl {
+			// If user doesn't have host desktop permission but asks for browser/web or lacks browser permission
+			if !scopes.CanBrowserTask {
+				reply := "Desktop or browser automation is disabled for your user scope."
+				aiMsg := s.persistAIReply(r, owner, threadID, reqID, "policy", reply)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"request_id": reqID, "action_type": "restricted", "reply_text": reply,
+					"model": "policy-guard", "role": role, "browser_active": false, "user_message": userMsg, "ai_message": aiMsg,
+				})
+				return
+			}
+		}
+
+		op := "browser.vision_agent"
 		target := "cloud-worker-01"
-		useBrave := false
-		if actionKind == "desktop_brave" && isAdmin {
-			op = "desktop.brave_youtube"
+		actionType := "browser_task"
+		if useDesktop {
+			op = "desktop.vision_agent"
 			target = "desktop-linux"
-			useBrave = true
+			actionType = "desktop_vision"
 		} else if !isAdmin {
 			op = "browser.search"
 			target = "cloud-worker-01"
 		}
 
+		goalText := decided.Goal
+		if strings.TrimSpace(goalText) == "" {
+			goalText = prompt
+		}
+		targetURL := decided.TargetURL
+
 		payloadJSON, _ := json.Marshal(map[string]any{
-			"prompt":    prompt,
-			"url":       targetURL,
-			"use_brave": useBrave,
-			"role":      role,
+			"prompt":     goalText,
+			"url":        targetURL,
+			"use_vision": true,
+			"role":       role,
 		})
 		created, err := s.tasks.CreateTask(r.Context(), tasks.CreateTaskInput{
 			Owner:         owner,
 			RequestKey:    "chat-task-" + reqID,
 			Operation:     op,
 			Target:        target,
-			Project:       "live-agent",
+			Project:       "vision-agent",
 			InputRevision: "v1",
 			Payload:       payloadJSON,
 			StepName:      "execute",
@@ -138,22 +205,20 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 				TaskID:    created.TaskID,
 				Operation: op,
 				Target:    target,
-				Prompt:    prompt,
+				Prompt:    goalText,
 				URL:       targetURL,
-				UseBrave:  useBrave,
+				UseBrave:  useDesktop,
 			})
 		}
 
-		statusLine := "Browser task started (`" + created.TaskID + "`). Opening live browser view..."
-		if useBrave {
-			statusLine = "## Live Desktop & Brave Task Started (`" + created.TaskID + "`)\nI am opening Brave on your Linux desktop now and executing your request with live screen updates."
-		} else {
-			statusLine = "## Live Browser Task Started (`" + created.TaskID + "`)\nRunning isolated browser automation. Watch live progress in the card below."
+		statusLine := "## Live Browser Vision Agent (`" + created.TaskID + "`)\nInspecting pages visually and performing your task now."
+		if useDesktop {
+			statusLine = "## Live Desktop Vision Agent (`" + created.TaskID + "`)\nObserving your Linux screen visually and controlling the cursor & keyboard to complete your task."
 		}
 		aiMsg := s.persistAIReply(r, owner, threadID, reqID, op, statusLine)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"request_id":     reqID,
-			"action_type":    actionKind,
+			"action_type":    actionType,
 			"intent_summary": op,
 			"reply_text":     statusLine,
 			"model":          op,
@@ -168,7 +233,6 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
-	// Default conversational / analytical / coding / file / formula inference via fixed-role Router
 	if s.router == nil {
 		writeErr(w, http.StatusServiceUnavailable, "ROUTER_NOT_CONFIGURED", "model router is disabled")
 		return
@@ -176,23 +240,16 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 
 	purpose := policy.PurposeSimpleQA
 	modality := policy.ModalityText
-	if len(in.Attachments) > 0 {
-		for _, a := range in.Attachments {
-			if a.Base64Data != "" && !strings.HasPrefix(strings.ToLower(a.MimeType), "text/") {
-				modality = policy.ModalityMultimodal
-				purpose = policy.PurposeMultimodal
-				break
-			}
+	for _, a := range in.Attachments {
+		if a.Base64Data != "" && !strings.HasPrefix(strings.ToLower(a.MimeType), "text/") {
+			modality = policy.ModalityMultimodal
+			purpose = policy.PurposeMultimodal
+			break
 		}
 	}
-	if strings.Contains(strings.ToLower(prompt), "code") || strings.Contains(strings.ToLower(prompt), "plan") {
-		if isAdmin && modality == policy.ModalityText {
-			purpose = policy.PurposeComplexPlan
-		}
-	}
-	if !isAdmin {
-		purpose = policy.PurposeSimpleQA
-		modality = policy.ModalityText
+	if scopes.CanDesktopControl && modality == policy.ModalityText &&
+		(strings.Contains(strings.ToLower(prompt), "code") || strings.Contains(strings.ToLower(prompt), "plan")) {
+		purpose = policy.PurposeComplexPlan
 	}
 
 	raw := policy.RawModelRequest{
@@ -206,11 +263,11 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		Prompt:        prompt,
 		Attachments:   in.Attachments,
 	}
-	if isAdmin {
+	if scopes.CanMemory {
 		if memRes, err := s.memory.Search(r.Context(), memory.QueryInput{Owner: owner, Query: prompt}); err == nil && len(memRes.Hits) > 0 {
 			max := len(memRes.Hits)
-			if max > 3 {
-				max = 3
+			if max > 4 {
+				max = 4
 			}
 			for _, h := range memRes.Hits[:max] {
 				raw.ContextItems = append(raw.ContextItems, policy.ContextItem{
@@ -261,33 +318,76 @@ func (s *Server) persistAIReply(r *http.Request, owner, threadID, reqID, modelTa
 	return &msg
 }
 
-func classifyChatIntent(prompt, explicitPurpose string, hasAttachment bool) (actionKind, url string) {
+func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explicitPurpose string, hasAttachment, isAdmin bool) intentDecision {
 	if hasAttachment || strings.EqualFold(explicitPurpose, "chat_only") {
-		return "chat", ""
+		return intentDecision{Route: "chat", Goal: prompt}
 	}
+	urlMatch := urlExtractor.FindString(prompt)
 	lower := strings.ToLower(prompt)
-	if match := urlExtractor.FindString(prompt); match != "" {
-		url = match
+
+	// Fast proactive call cue
+	if containsAny(lower, "call me right now", "call me now", "mujhe call karo", "phone me now") {
+		return intentDecision{Route: "proactive_call", Goal: prompt}
+	}
+	// Explicit memory save cue
+	if isAdmin && containsAny(lower, "remember that", "remember this", "yaad rakhna", "save to memory") {
+		return intentDecision{Route: "memory_save", Goal: prompt, MemoryFact: prompt}
 	}
 
-	// Only classify as browser/desktop action when there is an unmistakable action verb + web/browser/desktop target.
-	actionVerb := containsAny(lower, "open ", "launch ", "play ", "watch ", "search youtube", "on youtube", "in brave", "open brave", "browse ", "visit ", "go to ", "kholo", "chalao", "search karo", "youtube pe", "youtube par", "trailer play", "layout check")
-	desktopHint := containsAny(lower, "brave", "my laptop", "desktop", "screen", "cursor", "keyboard", "laptop me", "pc me", "system me")
-	youtubeOrWebHint := url != "" || containsAny(lower, "youtube", "website", "browser", "marvel", "trailer", "google.com", "github.com")
+	// Deterministic mock fallback for automated tests (never calls external live network)
+	if s.router == nil || !s.isLiveModelMode() {
+		actionVerb := containsAny(lower, "open ", "launch ", "play ", "watch ", "use ", "control ", "search ", "browse ", "visit ", "click ", "type ", "kholo", "chalao")
+		desktopHint := containsAny(lower, "desktop", "pc", "laptop", "screen", "brave", "cursor", "keyboard", "terminal", "files", "calculator", "vs code", "app")
+		browserHint := urlMatch != "" || containsAny(lower, "browser", "website", "youtube", "web ", "chrome", "page")
+		if actionVerb && desktopHint {
+			return intentDecision{Route: "desktop", Goal: prompt, TargetURL: urlMatch}
+		}
+		if actionVerb && browserHint {
+			return intentDecision{Route: "browser", Goal: prompt, TargetURL: urlMatch}
+		}
+		return intentDecision{Route: "chat", Goal: prompt}
+	}
 
-	if actionVerb && desktopHint {
-		if url == "" && strings.Contains(lower, "youtube") {
-			url = "https://www.youtube.com"
+	// Live LLM zero-hardcoding intent classification via Gemini
+	clfPrompt := "Classify this user request into ONE JSON object only (no markdown).\n" +
+		"Routes:\n" +
+		`- "desktop": User wants FRIDAY to control their Linux PC/screen, open or interact with desktop apps (Brave, Chrome, Files, Terminal, VS Code, Calculator, system UI), move mouse/cursor/keyboard, or do multi-step desktop actions.` + "\n" +
+		`- "browser": User specifically wants an isolated headless browser task (checking a public website, searching a web page, filling a form) without mentioning their laptop/PC apps.` + "\n" +
+		`- "proactive_call": User explicitly wants FRIDAY to ring/call their phone right now.` + "\n" +
+		`- "chat": Normal question, coding help, formula, reasoning, explanation, or conversation.` + "\n" +
+		`Return JSON: {"route":"chat|browser|desktop|proactive_call","goal":"clean imperative goal","target_url":"optional https://... if explicitly mentioned"}` + "\n" +
+		"User message: " + prompt
+
+	res := s.router.Route(ctx, policy.RawModelRequest{
+		RequestID:     "clf-" + reqID,
+		Owner:         owner,
+		Purpose:       policy.PurposeClassification,
+		Modality:      policy.ModalityText,
+		Sensitivity:   policy.DataShared,
+		ProviderGrant: true,
+		ReadOnly:      false,
+		Prompt:        clfPrompt,
+	})
+	raw := strings.TrimSpace(res.VisibleText)
+	raw = strings.TrimPrefix(raw, "```json")
+	raw = strings.TrimPrefix(raw, "```")
+	raw = strings.TrimSuffix(raw, "```")
+	raw = strings.TrimSpace(raw)
+	var out intentDecision
+	if err := json.Unmarshal([]byte(raw), &out); err == nil && out.Route != "" {
+		if out.TargetURL == "" {
+			out.TargetURL = urlMatch
 		}
-		return "desktop_brave", url
-	}
-	if actionVerb && youtubeOrWebHint {
-		if url == "" && strings.Contains(lower, "youtube") {
-			url = "https://www.youtube.com"
+		if out.Goal == "" {
+			out.Goal = prompt
 		}
-		return "browser_task", url
+		return out
 	}
-	return "chat", ""
+	return intentDecision{Route: "chat", Goal: prompt, TargetURL: urlMatch}
+}
+
+func (s *Server) isLiveModelMode() bool {
+	return s.router != nil && s.router.Mode() == "live"
 }
 
 func isRestrictedPrivateOrHostPrompt(prompt string) bool {
@@ -296,6 +396,7 @@ func isRestrictedPrivateOrHostPrompt(prompt string) bool {
 		"my laptop", "ajay's laptop", "ajay laptop", "his desktop", "other devices",
 		"connected devices", "show devices", "device data", "contacts of ajay",
 		"ajay's memory", "private notes", "open brave on laptop", "brave on ajay",
+		"control this pc", "control my pc",
 	)
 }
 

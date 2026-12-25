@@ -49,8 +49,10 @@ var AllowedOperations = map[string]bool{
 	"browser.session":       true,
 	"browser.agent":         true,
 	"browser.search":        true,
+	"browser.vision_agent":  true,
 	"desktop.brave_youtube": true,
 	"desktop.action":        true,
+	"desktop.vision_agent":  true,
 }
 
 // CreateTaskInput defines a validated typed goal submitted by an owner device.

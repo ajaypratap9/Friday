@@ -76,6 +76,17 @@ class LiveAudioDuplexClient(
         }.start()
     }
 
+    fun sendVideoFrameJpeg(jpegBytes: ByteArray) {
+        if (!running.get() || jpegBytes.isEmpty()) return
+        val json = JSONObject().apply {
+            put("type", "image_jpeg")
+            put("data", Base64.encodeToString(jpegBytes, Base64.NO_WRAP))
+        }.toString()
+        Thread {
+            runCatching { sendWsFrame(0x1, json.toByteArray(Charsets.UTF_8)) }
+        }.start()
+    }
+
     fun start(startMuted: Boolean = false) {
         if (!running.compareAndSet(false, true)) return
         muted.set(startMuted)

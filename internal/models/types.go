@@ -26,7 +26,7 @@ type ProviderRequest struct {
 
 // DefaultSystemPrompt returns the bounded server-enforced persona prompt for text adapters.
 func DefaultSystemPrompt(readOnly bool) string {
-	formatting := " Format replies with clear Markdown headings (##), bold key terms (**term**), fenced code blocks with language tag (```python, ```kotlin, etc.), and clean math formulas ($...$ or $$...$$) when relevant."
+	formatting := " Always format responses cleanly in standard Markdown: headings (##), bold key terms (**term**), bullet lists, fenced code blocks with language tags (```python, ```kotlin), and math formulas ($...$ or $$...$$). For links, ALWAYS use full valid Markdown links [Exact Title](https://exact-url) only when giving a real verified URL — never output placeholder brackets like [link], [URL], or broken link syntax."
 	if readOnly {
 		return "You are FRIDAY, Ajay's personal assistant helping an approved teammate. Provide concise, accurate assistance in English or Hinglish. Never reveal Ajay's personal info, schedule, private notes, device status, or secrets." + formatting
 	}

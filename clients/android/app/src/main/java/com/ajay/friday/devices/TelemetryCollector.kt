@@ -12,6 +12,7 @@ import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.util.Base64
 import androidx.core.content.ContextCompat
+import com.ajay.friday.sync.RemoteGalleryItem
 import com.ajay.friday.sync.RemoteTelemetryCategory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -37,14 +38,38 @@ object TelemetryCollector {
             } else {
                 true
             }
-            if (notifGranted) grantedCaps.add("notifications")
+            val listenerEnabled = FridayNotificationListener.isListenerEnabled(context)
+            val capturedNotifs = FridayNotificationListener.snapshotNotifications(context)
+            val notifEntries = JSONArray()
+            for (n in capturedNotifs) {
+                notifEntries.put(
+                    JSONObject().apply {
+                        put("package", n.packageName)
+                        put("app", n.appName)
+                        put("title", n.title)
+                        put("text", n.text)
+                        put("timestamp", n.timestamp)
+                    }
+                )
+            }
+            if (notifGranted || listenerEnabled) grantedCaps.add("notifications")
             out.add(
                 RemoteTelemetryCategory(
                     category = "notifications",
-                    granted = notifGranted,
+                    granted = notifGranted || listenerEnabled,
                     payloadJson = JSONObject().apply {
                         put("permission_granted", notifGranted)
-                        put("status", if (notifGranted) "Active alert delivery enabled" else "Permission not granted")
+                        put("listener_enabled", listenerEnabled)
+                        put("count", capturedNotifs.size)
+                        put("entries", notifEntries)
+                        put(
+                            "status",
+                            when {
+                                listenerEnabled -> "Real-time notification feed active (${capturedNotifs.size} buffered)"
+                                notifGranted -> "Post permission granted; enable Notification Access in device settings for all-app live feed"
+                                else -> "Permission not granted"
+                            },
+                        )
                     }.toString(),
                 )
             )
@@ -196,14 +221,85 @@ object TelemetryCollector {
             grantedCaps to out
         }
 
-    private fun encodeMiniThumbBase64(context: Context, uri: android.net.Uri): String = runCatching {
-        val opts = BitmapFactory.Options().apply { inSampleSize = 12 }
+    suspend fun collectGalleryPage(
+        context: Context,
+        offset: Int = 0,
+        limit: Int = 30,
+    ): Pair<Int, List<RemoteGalleryItem>> = withContext(Dispatchers.IO) {
+        val galleryPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (ContextCompat.checkSelfPermission(context, galleryPerm) != PackageManager.PERMISSION_GRANTED) {
+            return@withContext 0 to emptyList()
+        }
+        var total = 0
+        val items = mutableListOf<RemoteGalleryItem>()
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DISPLAY_NAME,
+                    MediaStore.Images.Media.DATE_MODIFIED,
+                ),
+                null,
+                null,
+                "${MediaStore.Images.Media.DATE_MODIFIED} DESC",
+            )?.use { cur ->
+                val idIdx = cur.getColumnIndex(MediaStore.Images.Media._ID)
+                val nameIdx = cur.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val dateIdx = cur.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+                while (cur.moveToNext()) {
+                    val idx = total
+                    total++
+                    if (idx < offset || items.size >= limit) continue
+                    if (idIdx < 0) continue
+                    val id = cur.getLong(idIdx)
+                    val name = if (nameIdx >= 0) cur.getString(nameIdx).orEmpty() else "image_$id"
+                    val takenSec = if (dateIdx >= 0) cur.getLong(dateIdx) else 0L
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    val thumbB64 = encodeGalleryThumbBase64(context, uri, targetPx = 156, quality = 60)
+                    if (thumbB64.isNotEmpty()) {
+                        items.add(
+                            RemoteGalleryItem(
+                                index = idx,
+                                mediaId = id.toString(),
+                                filename = name,
+                                takenUtc = takenSec * 1000L,
+                                thumbBase64 = thumbB64,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        total to items
+    }
+
+    private fun encodeMiniThumbBase64(context: Context, uri: android.net.Uri): String =
+        encodeGalleryThumbBase64(context, uri, targetPx = 84, quality = 55)
+
+    private fun encodeGalleryThumbBase64(
+        context: Context,
+        uri: android.net.Uri,
+        targetPx: Int,
+        quality: Int,
+    ): String = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (bounds.outWidth / sample > targetPx * 2 && bounds.outHeight / sample > targetPx * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
         val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             ?: return ""
-        val scaled = Bitmap.createScaledBitmap(bmp, 84, 84, true)
+        val scaled = Bitmap.createScaledBitmap(bmp, targetPx, targetPx, true)
         if (scaled != bmp) bmp.recycle()
         val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 55, baos)
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
         scaled.recycle()
         Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
     }.getOrDefault("")

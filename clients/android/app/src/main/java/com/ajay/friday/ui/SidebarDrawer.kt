@@ -56,6 +56,7 @@ import com.ajay.friday.FridayScreen
 import com.ajay.friday.R
 import com.ajay.friday.data.AdminSession
 import com.ajay.friday.data.ChatThreadEntity
+import com.ajay.friday.data.UserScopes
 import com.ajay.friday.theme.HairlineBorder
 import com.ajay.friday.theme.InkBlack
 import com.ajay.friday.theme.InkMuted
@@ -78,6 +79,7 @@ fun SidebarDrawerContent(
     threads: List<ChatThreadEntity>,
     session: AdminSession,
     isTeammateMode: Boolean = false,
+    userScopes: UserScopes = session.scopes,
     onNewChat: () -> Unit,
     onSelectScreen: (FridayScreen) -> Unit,
     onSelectThread: (String) -> Unit,
