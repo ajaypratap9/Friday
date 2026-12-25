@@ -14,10 +14,14 @@ import (
 	"github.com/ajay/friday/internal/artifacts"
 )
 
-// SetArtifactsDir overrides the blob directory used for verified off-DB artifacts.
+// SetArtifactsDir overrides the blob directory used for verified off-DB artifacts and OTA updates.
 func (s *Server) SetArtifactsDir(dir string) {
 	if strings.TrimSpace(dir) != "" {
-		s.artifacts = artifacts.NewService(s.store, filepath.Clean(dir))
+		cleanDir := filepath.Clean(dir)
+		s.artifacts = artifacts.NewService(s.store, cleanDir)
+		if s.updates != nil {
+			s.updates.setDir(filepath.Join(filepath.Dir(cleanDir), "updates"))
+		}
 	}
 }
 

@@ -49,7 +49,8 @@ fi
 # Write non-secret runtime defaults (never copy .env API keys into package dirs)
 cat >"$CONF_DIR/ai-mode.env" <<'EOF'
 FRIDAY_AI_ENABLED=1
-FRIDAY_COORD_URL=http://127.0.0.1:18080
+FRIDAY_COORD_URL=https://43.204.217.190:18443
+FRIDAY_COORDINATOR_URL=https://43.204.217.190:18443
 EOF
 
 echo "INSTALLED_PREFIX=$PREFIX"

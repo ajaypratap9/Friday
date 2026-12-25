@@ -9,12 +9,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import javax.net.ssl.HttpsURLConnection
@@ -1227,6 +1231,60 @@ class HttpCoordinatorTransport(
             createdUtc = obj.optLong("created_utc", 0L),
             deletedUtc = del.takeIf { it > 0L },
         )
+    }
+
+    suspend fun getJson(path: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, text) = request("GET", path, null)
+            if (code !in 200..299) error("HTTP $code: $text")
+            text
+        }
+    }
+
+    suspend fun downloadFileVerified(path: String, destFile: File): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = (URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
+                if (this is HttpsURLConnection && customSslFactory != null) {
+                    sslSocketFactory = customSslFactory
+                }
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 120_000
+                if (bearerToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $bearerToken")
+                }
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    val errText = conn.errorStream?.use { BufferedReader(InputStreamReader(it)).readText() } ?: ""
+                    error("HTTP $code: $errText")
+                }
+                destFile.parentFile?.mkdirs()
+                val tmp = File(destFile.parentFile, destFile.name + ".tmp")
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(32 * 1024)
+                BufferedInputStream(conn.inputStream).use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            digest.update(buf, 0, n)
+                            output.write(buf, 0, n)
+                        }
+                        output.fd.sync()
+                    }
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!tmp.renameTo(destFile)) {
+                    tmp.copyTo(destFile, overwrite = true)
+                    tmp.delete()
+                }
+                digest.digest().joinToString("") { "%02x".format(it) }
+            } finally {
+                conn.disconnect()
+            }
+        }
     }
 
     private fun request(

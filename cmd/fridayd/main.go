@@ -221,28 +221,30 @@ func run(args []string) error {
 	defer stop()
 
 	if *enableLocalWorker && *devOwner != "" && token != "" {
-		devSvc := devices.NewService(st)
-		_, _ = devSvc.RegisterOrHeartbeatSelf(ctx, *devOwner, "desktop-linux", "Ajay's Linux Laptop", "linux", "remote_ready",
-			[]string{"desktop_brave", "screen_capture", "pointer_keyboard", "browser_agent"})
-		_ = devSvc.SaveTelemetry(ctx, *devOwner, "desktop-linux", []devices.TelemetryEntry{
-			{
-				Category: string(devices.TelemetrySummary),
-				Granted:  true,
-				Payload:  json.RawMessage(`{"os":"linux-wayland","browser":"brave-browser","display":":0","agent_ready":true}`),
-			},
-		})
-		go func() {
-			tk := time.NewTicker(25 * time.Second)
-			defer tk.Stop()
-			for {
-				select {
-				case <-sigCtx.Done():
-					return
-				case <-tk.C:
-					_, _ = devSvc.RecordHeartbeat(sigCtx, *devOwner, "desktop-linux")
+		if os.Getenv("FRIDAY_EXTERNAL_PC_AGENT") != "1" {
+			devSvc := devices.NewService(st)
+			_, _ = devSvc.RegisterOrHeartbeatSelf(ctx, *devOwner, "desktop-linux", "Ajay's Linux Laptop", "linux", "remote_ready",
+				[]string{"desktop_brave", "screen_capture", "pointer_keyboard", "browser_agent"})
+			_ = devSvc.SaveTelemetry(ctx, *devOwner, "desktop-linux", []devices.TelemetryEntry{
+				{
+					Category: string(devices.TelemetrySummary),
+					Granted:  true,
+					Payload:  json.RawMessage(`{"os":"linux-wayland","browser":"brave-browser","display":":0","agent_ready":true}`),
+				},
+			})
+			go func() {
+				tk := time.NewTicker(25 * time.Second)
+				defer tk.Stop()
+				for {
+					select {
+					case <-sigCtx.Done():
+						return
+					case <-tk.C:
+						_, _ = devSvc.RecordHeartbeat(sigCtx, *devOwner, "desktop-linux")
+					}
 				}
-			}
-		}()
+			}()
+		}
 		workerCoordURL := "http://" + strings.TrimSpace(*loopbackListen)
 		if strings.TrimSpace(*loopbackListen) == "" {
 			if *tlsCert != "" {

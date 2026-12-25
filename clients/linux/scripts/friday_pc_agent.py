@@ -33,7 +33,19 @@ WAKE_STATE_FILE = CONFIG_DIR / "wake_state.json"
 PC_ENV_FILE = CONFIG_DIR / "pc-agent.env"
 ENV_FILE = REPO_ROOT / ".env"
 
-SSL_CTX = ssl._create_unverified_context()
+def _build_coord_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    for ca in (
+        Path.home() / ".local" / "share" / "friday" / "certs" / "ca.crt",
+        REPO_ROOT / "clients" / "android" / "app" / "src" / "main" / "res" / "raw" / "friday_ca.crt",
+    ):
+        if ca.is_file():
+            ctx.load_verify_locations(cafile=str(ca))
+            break
+    return ctx
+
+
+SSL_CTX = _build_coord_ssl_context()
 
 
 def load_env_defaults():
@@ -363,7 +375,7 @@ class FridayPcAgent:
 def main():
     load_env_defaults()
     p = argparse.ArgumentParser()
-    p.add_argument("--coord-url", default=os.environ.get("FRIDAY_COORDINATOR_URL", "http://127.0.0.1:18080"))
+    p.add_argument("--coord-url", default=os.environ.get("FRIDAY_COORDINATOR_URL", "https://43.204.217.190:18443"))
     p.add_argument("--token", default=os.environ.get("FRIDAY_DEV_TOKEN", "personal-usb-tok"))
     p.add_argument("--toggle-wake", action="store_true")
     p.add_argument("--open-card", action="store_true")

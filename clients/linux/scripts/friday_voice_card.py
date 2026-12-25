@@ -33,6 +33,18 @@ from gi.repository import Gdk, GLib, Gst, Gtk  # noqa: E402
 Gst.init(None)
 
 
+def _build_coord_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    for ca in (
+        Path.home() / ".local" / "share" / "friday" / "certs" / "ca.crt",
+        Path(__file__).resolve().parents[3] / "clients" / "android" / "app" / "src" / "main" / "res" / "raw" / "friday_ca.crt",
+    ):
+        if ca.is_file():
+            ctx.load_verify_locations(cafile=str(ca))
+            break
+    return ctx
+
+
 def ws_connect(base_url: str, token: str):
     u = urllib.parse.urlparse(base_url.rstrip("/") + "/v1/live/duplex")
     is_tls = u.scheme in ("https", "wss")
@@ -40,7 +52,7 @@ def ws_connect(base_url: str, token: str):
     raw = socket.create_connection((u.hostname, port), timeout=10)
     raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if is_tls:
-        ctx = ssl._create_unverified_context()
+        ctx = _build_coord_ssl_context()
         sock = ctx.wrap_socket(raw, server_hostname=u.hostname)
     else:
         sock = raw
@@ -352,7 +364,7 @@ class FridayVoiceCardWindow(Gtk.Window):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--coord-url", default=os.environ.get("FRIDAY_COORDINATOR_URL", "http://127.0.0.1:18080"))
+    p.add_argument("--coord-url", default=os.environ.get("FRIDAY_COORDINATOR_URL", "https://43.204.217.190:18443"))
     p.add_argument("--token", default=os.environ.get("FRIDAY_DEV_TOKEN", ""))
     p.add_argument("--video", default="/home/ajay/Documents/FRIDAY/fridaylive.mp4")
     p.add_argument("--smoke-secs", type=float, default=0.0)

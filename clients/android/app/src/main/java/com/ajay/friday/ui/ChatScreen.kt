@@ -98,6 +98,7 @@ data class AttachmentDraft(
 fun ChatScreen(
     threadId: String,
     greetingTitle: String = "Hii Sir",
+    greetingSubtitle: String = "How can I help you?",
     messages: List<MessageEntity>,
     pendingOutboxCount: Int,
     attachmentName: String?,
@@ -200,7 +201,7 @@ fun ChatScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "How can I help you?",
+                            text = greetingSubtitle.ifBlank { "How can I help you?" },
                             color = InkMuted,
                             style = MaterialTheme.typography.bodyLarge,
                         )

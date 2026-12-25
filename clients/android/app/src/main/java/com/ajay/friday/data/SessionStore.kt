@@ -60,8 +60,8 @@ object SessionStore {
     private const val KEY_SCOPES_JSON = "scopes_json"
     private const val KEY_PRIVATE_SESSION = "private_session_enabled"
     private const val KEY_SESSION_VERSION = "session_schema_version"
-    private const val CURRENT_SESSION_VERSION = 2
-    const val DEFAULT_COORDINATOR_URL = "https://192.168.1.13:18443"
+    private const val CURRENT_SESSION_VERSION = 3
+    const val DEFAULT_COORDINATOR_URL = "https://43.204.217.190:18443"
 
     fun stableDeviceId(context: Context, prefix: String): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -103,7 +103,7 @@ object SessionStore {
         if (owner.isEmpty() || token.isEmpty()) return null
         var loadedUrl = prefs.getString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
             ?.trim().orEmpty().ifEmpty { DEFAULT_COORDINATOR_URL }
-        if (loadedUrl.contains("127.0.0.1") || loadedUrl.contains("localhost")) {
+        if (loadedUrl.contains("127.0.0.1") || loadedUrl.contains("localhost") || loadedUrl.contains("192.168.1.13")) {
             loadedUrl = DEFAULT_COORDINATOR_URL
             prefs.edit().putString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL).apply()
         }
@@ -148,7 +148,7 @@ object SessionStore {
         }
         var saved = prefs.getString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL)
             ?.trim().orEmpty().ifEmpty { DEFAULT_COORDINATOR_URL }
-        if (saved.contains("127.0.0.1") || saved.contains("localhost")) {
+        if (saved.contains("127.0.0.1") || saved.contains("localhost") || saved.contains("192.168.1.13")) {
             saved = DEFAULT_COORDINATOR_URL
             prefs.edit().putString(KEY_COORDINATOR_URL, DEFAULT_COORDINATOR_URL).apply()
         }

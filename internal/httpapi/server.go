@@ -128,6 +128,7 @@ type Server struct {
 	taskLauncher func(TaskLaunchRequest)
 	auth         Authenticator
 	accounts     []AdminLoginConfig
+	updates      *updateManager
 	logger       *slog.Logger
 	shuttingDown atomic.Bool
 	mux          *http.ServeMux
@@ -166,8 +167,10 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 	blobDir := filepath.Join(filepath.Dir(st.Path()), "artifacts")
+	updatesDir := filepath.Join(filepath.Dir(st.Path()), "updates")
 	if st.Path() == "" || st.Path() == ":memory:" {
 		blobDir = filepath.Join(os.TempDir(), "friday-artifacts")
+		updatesDir = filepath.Join(os.TempDir(), "friday-updates-"+uuid.NewString()[:8])
 	}
 	s := &Server{
 		store:     st,
@@ -185,6 +188,7 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		recipes: recipes.NewService(st),
 		live:    models.NewLiveSessionService(nil, st.Clock()),
 		auth:    authenticator,
+		updates: newUpdateManager(updatesDir),
 		logger:  logger,
 		mux:     http.NewServeMux(),
 	}
@@ -343,6 +347,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/orchestration/handoff/{id}/resume", s.requireAdmin(s.handleResumeHandoff))
 	s.mux.HandleFunc("POST /v1/incidents/workflow", s.requireAdmin(s.handleStartIncidentWorkflow))
 	s.mux.HandleFunc("POST /v1/incidents/{id}/review", s.requireAdmin(s.handleReviewIncidentWorkflow))
+
+	s.mux.HandleFunc("GET /v1/updates/runtime", s.requireAuthWithRole(s.handleGetRuntimeUpdate))
+	s.mux.HandleFunc("PUT /v1/updates/runtime", s.requireAdmin(s.handlePutRuntimeUpdate))
+	s.mux.HandleFunc("GET /v1/updates/apk/latest", s.requireAuthWithRole(s.handleGetLatestAPK))
+	s.mux.HandleFunc("GET /v1/updates/apk/download/{flavor}", s.requireAuthWithRole(s.handleDownloadAPK))
+	s.mux.HandleFunc("POST /v1/updates/admin/publish", s.handlePublishAPK)
+	s.mux.HandleFunc("POST /v1/updates/github-webhook", s.handleGithubWebhook)
 }
 
 func (s *Server) authenticateWithRole(r *http.Request) (owner, device, role string, ok bool) {

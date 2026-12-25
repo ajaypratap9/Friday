@@ -113,6 +113,7 @@ import com.ajay.friday.data.SessionStore
 import com.ajay.friday.data.SystemClock
 import com.ajay.friday.data.UserScopes
 import com.ajay.friday.devices.CapabilityRegistry
+import com.ajay.friday.update.AutoUpdateManager
 import com.ajay.friday.devices.ContactActions
 import com.ajay.friday.devices.ContactCandidate
 import com.ajay.friday.devices.ContactResolution
@@ -317,6 +318,7 @@ fun FridayAdminShell(
     var takeoverState by remember { mutableStateOf<RemoteTakeoverState?>(null) }
     var taskNotice by remember { mutableStateOf("") }
     var memoryQuery by remember { mutableStateOf("") }
+    var runtimeOta by remember { mutableStateOf(AutoUpdateManager.loadRuntimeConfig(context)) }
 
     var inspectedDevice by remember { mutableStateOf<DeviceEntity?>(null) }
     var deviceTelemetryReport by remember { mutableStateOf<RemoteDeviceTelemetryReport?>(null) }
@@ -789,6 +791,17 @@ fun FridayAdminShell(
         refreshCoordinatorState()
     }
 
+    LaunchedEffect(useLiveServer, session.accessToken, session.coordinatorUrl, offlineMode) {
+        if (!useLiveServer || offlineMode) return@LaunchedEffect
+        delay(2_000L)
+        while (true) {
+            AutoUpdateManager.checkAndApplyUpdates(context, session) { cfg ->
+                runtimeOta = cfg
+            }
+            delay(120_000L)
+        }
+    }
+
     LaunchedEffect(incomingSnapshot.telecomState) {
         if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING) {
             CallRingtoneController.startRinging(context)
@@ -1023,6 +1036,7 @@ fun FridayAdminShell(
                             FridayScreen.CHAT -> ChatScreen(
                                 threadId = tid,
                                 greetingTitle = if (isTeammateMode) "Hii" else "Hii Sir",
+                                greetingSubtitle = runtimeOta.assistantGreeting,
                                 messages = if (privateSession) privateMessages else messages,
                                 pendingOutboxCount = if (privateSession) 0 else pendingCount,
                                 attachmentName = attachmentName,

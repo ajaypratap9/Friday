@@ -1,11 +1,15 @@
 [Unit]
-Description=FRIDAY Personal Coordinator Daemon (Hardened Loopback / TLS Service)
-After=local-fs.target
-Wants=local-fs.target
+Description=FRIDAY Personal Coordinator Daemon (VPS Production Service)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/fridayd --listen 127.0.0.1:18080 --db /var/lib/friday/friday.db --providers-config /etc/friday/providers.json
+User=friday
+Group=friday
+WorkingDirectory=/opt/friday
+Environment=FRIDAY_EXTERNAL_PC_AGENT=1
+ExecStart=/usr/local/bin/fridayd --listen 0.0.0.0:18443 --allow-non-loopback --tls-cert /etc/friday/certs/server.crt --tls-key /etc/friday/certs/server.key --loopback-listen 127.0.0.1:18080 --enable-local-worker --db /var/lib/friday/friday.db --providers-config /etc/friday/providers.json --env-file /etc/friday/.env --dev-owner ajay
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=12s
@@ -13,12 +17,12 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/friday
+ReadWritePaths=/var/lib/friday /opt/friday
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictRealtime=yes
-MemoryHigh=160M
-MemoryMax=224M
+MemoryHigh=256M
+MemoryMax=384M
 
 [Install]
 WantedBy=multi-user.target

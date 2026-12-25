@@ -1,0 +1,58 @@
+name: Android OTA Auto-Publish
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'clients/android/**'
+      - 'config/**'
+  workflow_dispatch:
+
+jobs:
+  build-and-publish-ota:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Run Admin & Teammate unit tests
+        working-directory: clients/android
+        run: ./gradlew :app:testAdminDebugUnitTest :app:testTeammateDebugUnitTest --no-daemon
+
+      - name: Build Admin & Teammate APKs with auto versionCode
+        working-directory: clients/android
+        run: |
+          VER_CODE=$(( ${{ github.run_number }} + 10 ))
+          ./gradlew \
+            -PFRIDAY_VERSION_CODE="$VER_CODE" \
+            -PFRIDAY_VERSION_NAME="0.8.${{ github.run_number }}" \
+            :app:assembleAdminDebug :app:assembleTeammateDebug --no-daemon
+
+      - name: Publish APKs to FRIDAY VPS OTA Server
+        if: ${{ secrets.FRIDAY_UPDATE_SECRET != '' }}
+        env:
+          FRIDAY_UPDATE_SECRET: ${{ secrets.FRIDAY_UPDATE_SECRET }}
+          VPS_URL: https://43.204.217.190:18443
+        run: |
+          VER_CODE=$(( ${{ github.run_number }} + 10 ))
+          VER_NAME="0.8.${{ github.run_number }}"
+          for flavor in admin teammate; do
+            APK="clients/android/app/build/outputs/apk/${flavor}/debug/app-${flavor}-debug.apk"
+            curl -fsS --cacert clients/android/app/src/main/res/raw/friday_ca.crt \
+              -H "X-Friday-Update-Key: ${FRIDAY_UPDATE_SECRET}" \
+              -F "flavor=${flavor}" \
+              -F "version_code=${VER_CODE}" \
+              -F "version_name=${VER_NAME}" \
+              -F "release_notes=GitHub push ${GITHUB_SHA::7}" \
+              -F "file=@${APK}" \
+              "${VPS_URL}/v1/updates/admin/publish"
+          done

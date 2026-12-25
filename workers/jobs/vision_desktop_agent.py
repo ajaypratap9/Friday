@@ -680,6 +680,21 @@ def capture_portal_desktop() -> tuple[bytes, int, int]:
     return buf.getvalue(), orig_w, orig_h
 
 
+def _coord_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    for ca in (
+        Path.home() / ".local" / "share" / "friday" / "certs" / "ca.crt",
+        Path(__file__).resolve().parents[2] / "clients" / "android" / "app" / "src" / "main" / "res" / "raw" / "friday_ca.crt",
+    ):
+        if ca.is_file():
+            ctx.load_verify_locations(cafile=str(ca))
+            break
+    return ctx
+
+
+_COORD_SSL_CTX = _coord_ssl_context()
+
+
 def coord_request(coord_url: str, token: str, method: str, path: str, body: dict | None = None) -> dict:
     url = coord_url.rstrip("/") + path
     data = json.dumps(body).encode() if body is not None else None
@@ -692,7 +707,7 @@ def coord_request(coord_url: str, token: str, method: str, path: str, body: dict
         },
         method=method,
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=15, context=_COORD_SSL_CTX if url.startswith("https://") else None) as resp:
         raw = resp.read()
         return json.loads(raw) if raw else {}
 
@@ -1432,7 +1447,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--coord-url", default="http://127.0.0.1:18080")
+    p.add_argument("--coord-url", default=os.environ.get("FRIDAY_COORDINATOR_URL", "https://43.204.217.190:18443"))
     p.add_argument("--task-id", required=True)
     p.add_argument("--prompt", required=True)
     args = p.parse_args()
