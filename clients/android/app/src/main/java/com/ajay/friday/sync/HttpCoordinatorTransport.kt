@@ -1076,10 +1076,12 @@ class HttpCoordinatorTransport(
         runCatching {
             val (code, text) = request("GET", "/v1/calls/pending", null)
             if (code !in 200..299) error("HTTP $code: $text")
-            val arr = JSONObject(text).optJSONArray("pending_calls") ?: JSONArray()
+            val root = JSONObject(text)
+            val serverNowUtc = root.optLong("server_now_utc", 0L)
+            val arr = root.optJSONArray("pending_calls") ?: JSONArray()
             val out = mutableListOf<RemoteCallInvite>()
             for (i in 0 until arr.length()) {
-                out.add(parseCallRecord(arr.getJSONObject(i)))
+                out.add(parseCallRecord(arr.getJSONObject(i), serverNowUtc))
             }
             out
         }
@@ -1157,25 +1159,43 @@ class HttpCoordinatorTransport(
         createdUtc = obj.optLong("created_utc", 0L),
     )
 
-    private fun parseCallRecord(obj: JSONObject): RemoteCallInvite {
+    private fun parseCallRecord(obj: JSONObject, serverNowUtc: Long = 0L): RemoteCallInvite {
         val push = obj.optJSONObject("opaque_push")
         val dismissArr = obj.optJSONArray("dismiss_devices")
         val dismiss = mutableListOf<String>()
         if (dismissArr != null) {
             for (i in 0 until dismissArr.length()) dismiss.add(dismissArr.optString(i))
         }
+        val rawExpires = obj.optLong("expires_utc", 0L)
+        val remainingMs = if (serverNowUtc > 0L && rawExpires > 0L) {
+            (rawExpires - serverNowUtc).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        // Convert server deadline to device monotonic wall-clock so phone/VPS clock skew never rejects live rings.
+        val localAdjustedExpires = if (serverNowUtc > 0L && rawExpires > 0L) {
+            System.currentTimeMillis() + remainingMs
+        } else {
+            rawExpires
+        }
+        val computedTtl = if (remainingMs > 0L) {
+            ((remainingMs + 999L) / 1000L).toInt().coerceIn(30, 180)
+        } else {
+            60
+        }
         return RemoteCallInvite(
             callId = obj.getString("call_id"),
             incidentId = obj.optString("incident_id", ""),
             reason = obj.optString("reason", ""),
             state = obj.optString("state", "offered"),
-            expiresUtc = obj.optLong("expires_utc", 0L),
+            expiresUtc = localAdjustedExpires,
             claimedBy = obj.optString("claimed_by", ""),
             mediaTicket = obj.optString("media_ticket", ""),
             videoConsented = obj.optBoolean("video_consented", false),
             dismissDevices = dismiss,
             privacySafeTitle = push?.optString("privacy_safe_title", "FRIDAY Priority Call") ?: "FRIDAY Priority Call",
             missedCardPosted = obj.optBoolean("missed_card_posted", false),
+            ttlSeconds = computedTtl,
         )
     }
 

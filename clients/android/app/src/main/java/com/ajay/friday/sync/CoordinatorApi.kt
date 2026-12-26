@@ -202,6 +202,7 @@ data class RemoteCallInvite(
     val dismissDevices: List<String> = emptyList(),
     val privacySafeTitle: String = "FRIDAY Priority Call",
     val missedCardPosted: Boolean = false,
+    val ttlSeconds: Int = 60,
 )
 
 data class RemoteSignalOutcome(

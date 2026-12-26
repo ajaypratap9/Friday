@@ -1309,4 +1309,66 @@ class Phase7AcceptanceTest {
         com.ajay.friday.call.CallRingtoneController.startRinging(ctx)
         com.ajay.friday.call.CallRingtoneController.stopRinging(ctx)
     }
+
+    @Test
+    fun phase19PendingCallsServerClockSkewCompensationAndExpiry() {
+        val httpServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val jsonBody = """
+            {
+              "server_now_utc": 1000000,
+              "pending_calls": [
+                {
+                  "call_id": "CAL-SKEW-1",
+                  "reason": "Ajay asking: Ready?",
+                  "state": "offered",
+                  "expires_utc": 1090000,
+                  "opaque_push": {
+                    "call_id": "CAL-SKEW-1",
+                    "privacy_safe_title": "FRIDAY Priority Call",
+                    "ttl_seconds": 90
+                  }
+                }
+              ]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        httpServer.createContext("/v1/calls/pending") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, jsonBody.size.toLong())
+            exchange.responseBody.use { it.write(jsonBody) }
+        }
+        httpServer.start()
+        try {
+            val baseUrl = "http://127.0.0.1:${httpServer.address.port}"
+            val transport = com.ajay.friday.sync.HttpCoordinatorTransport(
+                baseUrl = baseUrl,
+                bearerToken = "test-tok",
+            )
+            val beforeMs = System.currentTimeMillis()
+            val pending = kotlinx.coroutines.runBlocking { transport.fetchPendingCalls().getOrThrow() }
+            assertEquals(1, pending.size)
+            val inv = pending.first()
+            assertEquals("CAL-SKEW-1", inv.callId)
+            assertEquals(90, inv.ttlSeconds)
+            // Even though raw expires_utc (1_090_000L) is far below local epoch time,
+            // server_now_utc compensation yields ~now + 90_000ms so incoming ring never rejects.
+            assertTrue(inv.expiresUtc >= beforeMs + 85_000L)
+
+            val coord = IncomingCallCoordinator()
+            val push = OpaquePushInvite(
+                callId = inv.callId,
+                expiresUtc = inv.expiresUtc,
+                ttlSeconds = inv.ttlSeconds,
+                privacySafeTitle = inv.privacySafeTitle,
+            )
+            val offered = coord.onIncomingInviteOffered(push, nowMs = beforeMs)
+            assertEquals(TelecomCallState.OFFERED_RINGING, offered.telecomState)
+
+            // Once adjusted expiry elapses cleanly, offer expires to EXPIRED_MISSED instead of sticking forever.
+            val timedOut = coord.expireOfferedInviteIfElapsed(inv.expiresUtc + 1L)
+            assertEquals(TelecomCallState.EXPIRED_MISSED, timedOut.telecomState)
+            assertEquals(null, timedOut.activeInvite)
+        } finally {
+            httpServer.stop(0)
+        }
+    }
 }

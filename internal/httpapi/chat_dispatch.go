@@ -168,23 +168,37 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		var relays []RelayMission
 		var invites []calls.CallRecord
 		var names []string
+		var firstErr error
 		for _, tgt := range targets {
 			m, inv, err := s.CreateRelayMission(r.Context(), owner, threadID, tgt, q, false)
 			if err == nil {
 				relays = append(relays, m)
 				invites = append(invites, inv)
 				names = append(names, tgt.DisplayName)
+			} else if firstErr == nil {
+				firstErr = err
 			}
+		}
+		if len(invites) == 0 {
+			errMsg := "call invite queue failed"
+			if firstErr != nil {
+				errMsg = firstErr.Error()
+			}
+			reply := fmt.Sprintf("Call connect nahi ho paayi (%s) — kripya dobara try karein.", errMsg)
+			aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-relay", reply)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"request_id": reqID, "action_type": "chat", "intent_summary": "relay_call_failed",
+				"reply_text": reply, "model": "friday-relay", "role": role, "browser_active": false,
+				"error": errMsg, "user_message": userMsg, "ai_message": aiMsg,
+			})
+			return
 		}
 		reply := fmt.Sprintf("%s ko call laga rahi hu — pickup hote hi main unse puch kar aapko isi chat mein exact reply bata dungi.", strings.Join(names, ", "))
 		aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-relay", reply)
 		if !in.PrivateSession {
 			go s.analyzeAndPersistBehaviorAndCognee(context.Background(), owner, role, "Relay Request", "Asked "+strings.Join(names, ", ")+": "+q)
 		}
-		var firstInvite any
-		if len(invites) > 0 {
-			firstInvite = invites[0]
-		}
+		firstInvite := invites[0]
 		writeJSON(w, http.StatusOK, map[string]any{
 			"request_id":     reqID,
 			"action_type":    "relay_call",
@@ -202,30 +216,61 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
-	// Self-initiated proactive call or admin-initiated call to self / teammate ("call me" / "devkumar ko call karo")
+	// Self-initiated proactive call or admin-initiated call to self / teammate(s) ("call me" / "devkumar ko call karo" / "akshay ya dev ko call karo")
 	if decided.Route == "proactive_call" && scopes.CanCall {
-		extTargets := s.ResolveRelayTargets(owner, role, prompt)
-		if len(extTargets) > 0 && extTargets[0].Owner != owner {
-			m, inv, mErr := s.CreateRelayMission(r.Context(), owner, threadID, extTargets[0], prompt, false)
-			if mErr == nil {
-				reply := fmt.Sprintf("%s ko call laga rahi hu — pickup ke baad main aapko yahin update dungi.", extTargets[0].DisplayName)
+		var extTargets []accountTarget
+		for _, tgt := range s.ResolveRelayTargets(owner, role, prompt) {
+			if tgt.Owner != owner {
+				extTargets = append(extTargets, tgt)
+			}
+		}
+		if len(extTargets) > 0 {
+			var relays []RelayMission
+			var invites []calls.CallRecord
+			var names []string
+			var firstErr error
+			for _, tgt := range extTargets {
+				m, inv, mErr := s.CreateRelayMission(r.Context(), owner, threadID, tgt, prompt, false)
+				if mErr == nil {
+					relays = append(relays, m)
+					invites = append(invites, inv)
+					names = append(names, tgt.DisplayName)
+				} else if firstErr == nil {
+					firstErr = mErr
+				}
+			}
+			if len(invites) == 0 {
+				errMsg := "call invite failed"
+				if firstErr != nil {
+					errMsg = firstErr.Error()
+				}
+				reply := fmt.Sprintf("Call ring nahi bhej paayi (%s) — kripya dobara try karein.", errMsg)
 				aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-relay", reply)
 				writeJSON(w, http.StatusOK, map[string]any{
-					"request_id":     reqID,
-					"action_type":    "relay_call",
-					"intent_summary": "relay_call",
-					"target_owner":   extTargets[0].Owner,
-					"reply_text":     reply,
-					"model":          "friday-relay",
-					"role":           role,
-					"browser_active": false,
-					"relays":         []RelayMission{m},
-					"call_invite":    inv,
-					"user_message":   userMsg,
-					"ai_message":     aiMsg,
+					"request_id": reqID, "action_type": "chat", "intent_summary": "proactive_call_failed",
+					"reply_text": reply, "model": "friday-relay", "role": role, "browser_active": false,
+					"error": errMsg, "user_message": userMsg, "ai_message": aiMsg,
 				})
 				return
 			}
+			reply := fmt.Sprintf("%s ko call laga rahi hu — pickup ke baad main aapko yahin update dungi.", strings.Join(names, ", "))
+			aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-relay", reply)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"request_id":     reqID,
+				"action_type":    "relay_call",
+				"intent_summary": "relay_call",
+				"target_owner":   extTargets[0].Owner,
+				"reply_text":     reply,
+				"model":          "friday-relay",
+				"role":           role,
+				"browser_active": false,
+				"relays":         relays,
+				"call_invite":    invites[0],
+				"call_invites":   invites,
+				"user_message":   userMsg,
+				"ai_message":     aiMsg,
+			})
+			return
 		}
 		targetOwner, targetLabel := s.resolveCallRecipient(owner, role, prompt)
 		outThread := threadID
@@ -239,6 +284,20 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 			reply = "Calling " + targetLabel + "'s phone now..."
 		}
 		res := s.InitiateProactiveOutreach(r.Context(), targetOwner, outThread, outMsg, true, prompt)
+		if res["call_invite"] == nil {
+			errMsg := "failed to initiate call"
+			if sErr, ok := res["call_error"].(string); ok && sErr != "" {
+				errMsg = sErr
+			}
+			reply = fmt.Sprintf("Call generate nahi ho paayi (%s) — kripya dobara try karein.", errMsg)
+			aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-proactive", reply)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"request_id": reqID, "action_type": "chat", "intent_summary": "proactive_call_failed",
+				"reply_text": reply, "model": "friday-proactive", "role": role, "browser_active": false,
+				"error": errMsg, "user_message": userMsg, "ai_message": aiMsg,
+			})
+			return
+		}
 		if targetOwner != owner {
 			_ = s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "friday-proactive", reply)
 		}
@@ -571,7 +630,15 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 	}
 
 	// Fast proactive call cue (self or teammate call request)
-	if containsAny(lower, "call me right now", "call me now", "mujhe call", "teammate ko call", "teammates ko call", "devkumar ko call", "dev kumar ko call", "dev ko call", "akshay ko call", "akshaypratap ko call", "call dev", "call akshay", "call ajay", "ajay ko call", "phone me now", "mobile par call", "phone par call", "call my mobile", "call my phone", "call on my mobile", "call on my phone", "ring my phone") {
+	pastCallAsk := containsAny(lower, "kal ", "yesterday", "kya baat hui", "pichli baar", "last call")
+	if !forceTask && !pastCallAsk && (containsAny(lower,
+		"call me right now", "call me now", "mujhe call", "teammate ko call", "teammates ko call",
+		"devkumar ko call", "dev kumar ko call", "dev ko call", "akshay ko call", "akshaypratap ko call",
+		"call dev", "call akshay", "call ajay", "ajay ko call", "phone me now", "mobile par call",
+		"phone par call", "call my mobile", "call my phone", "call on my mobile", "call on my phone",
+		"ring my phone", "phone karo", "phone lagao", "call lagao", "call kardo", "call krdo",
+		"call kar do", "call kr do", "ring karo", "baat karao", "baat karwao",
+	) || (len(relayTargets) > 0 && containsAny(lower, "call", "ring", "phone", "dial "))) {
 		return intentDecision{Route: "proactive_call", Goal: prompt}
 	}
 	// Explicit memory save cue

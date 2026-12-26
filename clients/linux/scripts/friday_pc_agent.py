@@ -189,7 +189,7 @@ class FridayPcAgent:
                 )
                 if st == 200:
                     for cmd in data.get("commands", []):
-                        cid = cmd.get("command_id")
+                        cid = cmd.get("id") or cmd.get("command_id")
                         cname = str(cmd.get("command", "")).strip()
                         if cname == "wake_word_on":
                             write_wake_enabled(True)
@@ -203,6 +203,29 @@ class FridayPcAgent:
                                 self.stop_voice_card()
                         elif cname == "open_voice_card":
                             self.launch_voice_card()
+                        elif cname == "refresh_telemetry":
+                            wake_on = read_wake_enabled()
+                            caps = ["desktop_control", "vision_cursor", "wake_word:" + ("on" if wake_on else "off"), "voice_card"]
+                            api_json(
+                                self.coord_url,
+                                self.token,
+                                "POST",
+                                "/v1/devices/self/telemetry",
+                                {
+                                    "device_id": self.worker_id,
+                                    "display_name": "Ajay's Linux Laptop",
+                                    "platform": "linux",
+                                    "mode": "remote_ready",
+                                    "capabilities": caps,
+                                    "telemetry": [
+                                        {
+                                            "category": "summary",
+                                            "granted": True,
+                                            "payload": {"wake_enabled": wake_on, "voice_card_active": self._voice_card_active()},
+                                        }
+                                    ],
+                                },
+                            )
                         if cid:
                             api_json(
                                 self.coord_url,

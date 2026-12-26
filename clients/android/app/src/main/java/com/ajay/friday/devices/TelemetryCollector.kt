@@ -15,6 +15,8 @@ import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.util.Base64
 import androidx.core.content.ContextCompat
+import com.ajay.friday.data.AdminSession
+import com.ajay.friday.sync.CoordinatorTransport
 import com.ajay.friday.sync.RemoteGalleryItem
 import com.ajay.friday.sync.RemoteTelemetryCategory
 import kotlinx.coroutines.CompletableDeferred
@@ -210,11 +212,8 @@ object TelemetryCollector {
                             if (galleryItems.length() < 6 && idIdx >= 0) {
                                 val id = cur.getLong(idIdx)
                                 val name = if (nameIdx >= 0) cur.getString(nameIdx).orEmpty() else "image_$id"
-                                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                                val thumbB64 = encodeMiniThumbBase64(context, uri)
                                 galleryItems.put(JSONObject().apply {
                                     put("name", name)
-                                    if (thumbB64.isNotEmpty()) put("thumb_base64", thumbB64)
                                 })
                             }
                         }
@@ -307,8 +306,49 @@ object TelemetryCollector {
         total to items
     }
 
-    private fun encodeMiniThumbBase64(context: Context, uri: android.net.Uri): String =
-        encodeGalleryThumbBase64(context, uri, targetPx = 180, quality = 70)
+    fun buildDeviceDisplayName(session: AdminSession, isTeammateMode: Boolean): String =
+        if (isTeammateMode && session.displayName.isNotBlank()) {
+            "${Build.MANUFACTURER} ${Build.MODEL} (${session.displayName})"
+        } else {
+            "${Build.MANUFACTURER} ${Build.MODEL}"
+        }
+
+    /**
+     * Collects fast live device telemetry (notifications, contacts, location, battery/summary)
+     * without re-encoding 60 full gallery photos on every telemetry refresh.
+     */
+    suspend fun pushSyncedTelemetry(
+        context: Context,
+        transport: CoordinatorTransport,
+        session: AdminSession,
+        isTeammateMode: Boolean,
+        deviceId: String,
+        requestFreshLocation: Boolean = false,
+        syncGallery: Boolean = false,
+    ): Result<Unit> {
+        val (caps, entries) = collectPermittedTelemetry(context, requestFreshLocation = requestFreshLocation)
+        val telemetryRes = transport.pushSelfTelemetry(
+            deviceId = deviceId,
+            displayName = buildDeviceDisplayName(session, isTeammateMode),
+            platform = "android",
+            capabilities = caps,
+            telemetry = entries,
+        )
+        if (telemetryRes.isFailure) {
+            return telemetryRes.map { }
+        }
+        if (syncGallery) {
+            for (off in listOf(0, 30, 60, 90)) {
+                val (totalPhotos, batch) = collectGalleryPage(context, offset = off, limit = 30)
+                if (batch.isNotEmpty() || off == 0) {
+                    val galleryRes = transport.pushSelfGallery(deviceId, totalPhotos, batch)
+                    if (galleryRes.isFailure && off == 0) return galleryRes.map { }
+                }
+                if (batch.size < 30) break
+            }
+        }
+        return Result.success(Unit)
+    }
 
     private fun encodeGalleryThumbBase64(
         context: Context,

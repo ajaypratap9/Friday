@@ -71,6 +71,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -94,6 +95,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import com.ajay.friday.call.BackgroundSyncCoordinator
 import com.ajay.friday.call.CallForegroundCoordinator
 import com.ajay.friday.call.CallLifecycleState
 import com.ajay.friday.call.CallRingtoneController
@@ -101,6 +103,7 @@ import com.ajay.friday.call.CameraChooser
 import com.ajay.friday.call.CameraFeedMode
 import com.ajay.friday.call.CameraHardwareCaps
 import com.ajay.friday.call.CameraSelectionState
+import com.ajay.friday.call.FridayBackgroundSyncService
 import com.ajay.friday.call.FridayCallForegroundService
 import com.ajay.friday.call.IncomingCallCoordinator
 import com.ajay.friday.call.LiveAudioDuplexClient
@@ -186,6 +189,17 @@ enum class FridayScreen(val title: String) {
 class MainActivity : ComponentActivity() {
     private var pendingNotifCallAction by mutableStateOf<Pair<String, String>?>(null)
 
+    private fun applyLockscreenWakeIfIncomingCall(intent: Intent?) {
+        val act = intent?.getStringExtra("friday_call_action").orEmpty().trim()
+        val openCall = intent?.getBooleanExtra(FridayCallForegroundService.EXTRA_OPEN_CALL, false) == true
+        if ((openCall || act == "answer") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            }
+        }
+    }
+
     private fun extractNotifCallAction(intent: Intent?) {
         val act = intent?.getStringExtra("friday_call_action").orEmpty().trim()
         val cid = intent?.getStringExtra("friday_call_id").orEmpty().trim()
@@ -200,6 +214,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.light(AndroidColor.WHITE, AndroidColor.WHITE),
         )
         super.onCreate(savedInstanceState)
+        applyLockscreenWakeIfIncomingCall(intent)
         val openCallOnStart = intent?.getBooleanExtra(FridayCallForegroundService.EXTRA_OPEN_CALL, false) == true
         extractNotifCallAction(intent)
         val db = FridayDatabase.openPersistent(applicationContext)
@@ -218,6 +233,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        applyLockscreenWakeIfIncomingCall(intent)
         extractNotifCallAction(intent)
     }
 }
@@ -293,6 +309,7 @@ fun FridayRoot(
                     notifCallAction = notifCallAction,
                     onConsumeNotifCallAction = onConsumeNotifCallAction,
                     onSignOut = {
+                        BackgroundSyncCoordinator.stop(context)
                         SessionStore.clear(context)
                         session = null
                     },
@@ -403,41 +420,18 @@ fun FridayAdminShell(
         SessionStore.stableDeviceId(context, if (isTeammateMode) "team" else "admin")
     }
 
-    suspend fun syncDeviceTelemetryNow(requestFreshLocation: Boolean = false, syncGallery: Boolean = false) {
-        val label = if (isTeammateMode && session.displayName.isNotBlank()) {
-            "${Build.MANUFACTURER} ${Build.MODEL} (${session.displayName})"
-        } else {
-            "${Build.MANUFACTURER} ${Build.MODEL}"
-        }
-        val (caps, entries) = TelemetryCollector.collectPermittedTelemetry(context, requestFreshLocation = requestFreshLocation)
-        activeTransport.pushSelfTelemetry(
-            deviceId = myDeviceId,
-            displayName = label,
-            platform = "android",
-            capabilities = caps,
-            telemetry = entries,
-        )
-        if (syncGallery) {
-            for (off in listOf(0, 30, 60, 90)) {
-                val (totalPhotos, batch) = TelemetryCollector.collectGalleryPage(context, offset = off, limit = 30)
-                if (batch.isNotEmpty() || off == 0) {
-                    activeTransport.pushSelfGallery(myDeviceId, totalPhotos, batch)
-                }
-                if (batch.size < 30) break
-            }
-        } else {
-            val (totalPhotos, recent30) = TelemetryCollector.collectGalleryPage(context, offset = 0, limit = 30)
-            if (recent30.isNotEmpty() || totalPhotos > 0) {
-                activeTransport.pushSelfGallery(myDeviceId, totalPhotos, recent30)
-                if (totalPhotos > 30) {
-                    val (t2, next30) = TelemetryCollector.collectGalleryPage(context, offset = 30, limit = 30)
-                    if (next30.isNotEmpty()) {
-                        activeTransport.pushSelfGallery(myDeviceId, t2, next30)
-                    }
-                }
-            }
-        }
-    }
+    suspend fun syncDeviceTelemetryNow(
+        requestFreshLocation: Boolean = false,
+        syncGallery: Boolean = false,
+    ): Result<Unit> = TelemetryCollector.pushSyncedTelemetry(
+        context = context,
+        transport = activeTransport,
+        session = session,
+        isTeammateMode = isTeammateMode,
+        deviceId = myDeviceId,
+        requestFreshLocation = requestFreshLocation,
+        syncGallery = syncGallery,
+    )
 
     fun pushDeviceTelemetry(requestFreshLocation: Boolean = false) {
         scope.launch {
@@ -447,20 +441,97 @@ fun FridayAdminShell(
 
     fun executeRemoteUtilityCommand(devId: String, cmdId: Long, cmdName: String) {
         scope.launch {
-            when (cmdName) {
+            val execRes = when (cmdName) {
                 "refresh_telemetry" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
                 "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true, syncGallery = false)
                 "sync_gallery" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = true)
-                "ring_alert" -> {
-                    NotificationHelper.postOrdinaryTestNotification(
-                        context,
-                        "FRIDAY Ping",
-                        "Remote ping received from FRIDAY coordinator.",
-                    )
-                }
-                else -> Unit
+                "ring_alert" -> NotificationHelper.postOrdinaryTestNotification(
+                    context,
+                    "FRIDAY Ping",
+                    "Remote ping received from FRIDAY coordinator.",
+                ).map { }
+                else -> Result.success(Unit)
             }
-            activeTransport.ackSelfCommand(cmdId, "succeeded")
+            activeTransport.ackSelfCommand(cmdId, if (execRes.isSuccess) "succeeded" else "failed")
+        }
+    }
+
+    suspend fun runDeviceUtilityAction(dev: DeviceEntity, cmdName: String) {
+        if (dev.deviceId == myDeviceId) {
+            deviceTelemetryError = ""
+            deviceCommandFeedback = when (cmdName) {
+                "location_ping" -> "Fetching live GPS location..."
+                "sync_gallery" -> "Syncing gallery photos..."
+                "ring_alert" -> "Triggering ring ping..."
+                else -> "Syncing live telemetry..."
+            }
+            val pushRes = when (cmdName) {
+                "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true, syncGallery = false)
+                "sync_gallery" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = true)
+                "ring_alert" -> NotificationHelper.postOrdinaryTestNotification(context, "FRIDAY Ping", "Self ping confirmed.").map { }
+                else -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
+            }
+            pushRes.onFailure { err ->
+                val msg = err.message ?: "Telemetry sync failed"
+                deviceTelemetryError = msg
+                deviceCommandFeedback = "Sync failed: $msg"
+                return
+            }
+            activeTransport.fetchDeviceTelemetry(dev.deviceId)
+                .onSuccess { report -> deviceTelemetryReport = report }
+                .onFailure { err -> deviceTelemetryError = err.message ?: "Failed to reload telemetry" }
+            if (cmdName == "sync_gallery") {
+                activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
+                    .onSuccess { page ->
+                        deviceGalleryPage = page
+                        deviceGalleryItems = page.items
+                    }
+            }
+            deviceCommandFeedback = when (cmdName) {
+                "location_ping" -> "Live GPS location updated."
+                "sync_gallery" -> "Crisp gallery photos synced."
+                "ring_alert" -> "Ring test triggered."
+                else -> "Live notifications & contacts synced."
+            }
+        } else {
+            deviceTelemetryError = ""
+            activeTransport.sendDeviceCommand(dev.deviceId, cmdName)
+                .onSuccess { rec ->
+                    deviceCommandFeedback = "Syncing ${cmdName.replace('_', ' ')} from ${dev.displayName}..."
+                    var completed = false
+                    for (tick in 0 until 20) {
+                        delay(500L)
+                        val list = activeTransport.fetchDeviceCommands(dev.deviceId).getOrNull().orEmpty()
+                        val matched = list.firstOrNull { it.id == rec.id }
+                        if (matched?.status == "succeeded") {
+                            completed = true
+                            break
+                        } else if (matched?.status == "failed") {
+                            deviceCommandFeedback = "Command failed on ${dev.displayName}."
+                            return@onSuccess
+                        }
+                    }
+                    if (completed) {
+                        activeTransport.fetchDeviceTelemetry(dev.deviceId)
+                            .onSuccess { report -> deviceTelemetryReport = report }
+                            .onFailure { err -> deviceTelemetryError = err.message ?: "Failed to reload telemetry" }
+                        if (cmdName == "sync_gallery") {
+                            activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
+                                .onSuccess { page ->
+                                    deviceGalleryPage = page
+                                    deviceGalleryItems = page.items
+                                }
+                        }
+                        deviceCommandFeedback = "Live data updated from ${dev.displayName}."
+                    } else {
+                        deviceCommandFeedback = "${dev.displayName} background sync pending (#${rec.id})."
+                    }
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to sync device"
+                    deviceTelemetryError = msg
+                    deviceCommandFeedback = msg
+                }
         }
     }
 
@@ -646,7 +717,7 @@ fun FridayAdminShell(
         }
     }
 
-    fun inspectDevice(dev: DeviceEntity) {
+    fun inspectDevice(dev: DeviceEntity, pushSelfFirst: Boolean = true) {
         inspectedDevice = dev
         activeScreen = FridayScreen.DEVICE_DETAIL
         deviceTelemetryLoading = true
@@ -656,6 +727,10 @@ fun FridayAdminShell(
         deviceGalleryItems = emptyList()
         deviceGalleryLoading = true
         scope.launch {
+            if (pushSelfFirst && dev.deviceId == myDeviceId && useLiveServer && !offlineMode) {
+                syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
+                    .onFailure { err -> deviceTelemetryError = err.message ?: "Telemetry upload failed" }
+            }
             activeTransport.fetchDeviceTelemetry(dev.deviceId)
                 .onSuccess { report -> deviceTelemetryReport = report }
                 .onFailure { err -> deviceTelemetryError = err.message ?: "Failed to load telemetry" }
@@ -885,7 +960,15 @@ fun FridayAdminShell(
     }
 
     LaunchedEffect(incomingSnapshot.telecomState) {
-        if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING) {
+        val isRinging = incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING
+        val act = context as? android.app.Activity
+        if (act != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            runCatching {
+                act.setShowWhenLocked(isRinging)
+                act.setTurnScreenOn(isRinging)
+            }
+        }
+        if (isRinging) {
             CallRingtoneController.startRinging(context)
         } else {
             CallRingtoneController.stopRinging(context)
@@ -893,6 +976,8 @@ fun FridayAdminShell(
     }
 
     fun acceptIncomingCall(cid: String) {
+        BackgroundSyncCoordinator.markHandled(cid)
+        CallRingtoneController.stopRinging(context)
         scope.launch {
             activeTransport.acceptCallInvite(cid, myDeviceId, videoConsent = false)
                 .onSuccess { claimed ->
@@ -915,6 +1000,8 @@ fun FridayAdminShell(
     }
 
     fun declineIncomingCall(cid: String) {
+        BackgroundSyncCoordinator.markHandled(cid)
+        CallRingtoneController.stopRinging(context)
         scope.launch {
             activeTransport.declineCallInvite(cid, "owner_declined")
             NotificationHelper.cancelCallInviteNotification(context)
@@ -938,39 +1025,84 @@ fun FridayAdminShell(
         }
     }
 
-    // Background foreground-active loop for proactive FRIDAY messages, incoming call invites, and remote utility commands
-    LaunchedEffect(useLiveServer, offlineMode, session.accessToken) {
+    val bgIncomingInvite by BackgroundSyncCoordinator.activeIncomingInvite.collectAsState()
+    LaunchedEffect(bgIncomingInvite) {
+        val inv = bgIncomingInvite ?: return@LaunchedEffect
+        if (incomingSnapshot.activeInvite?.callId == inv.callId &&
+            incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING
+        ) {
+            return@LaunchedEffect
+        }
+        seenProactiveCallIds.add(inv.callId)
+        val push = OpaquePushInvite(
+            callId = inv.callId,
+            expiresUtc = inv.expiresUtc,
+            ttlSeconds = inv.ttlSeconds,
+            privacySafeTitle = inv.privacySafeTitle.ifBlank { "FRIDAY Priority Call" },
+        )
+        incomingSnapshot = incomingCoordinator.onIncomingInviteOffered(push, System.currentTimeMillis())
+        if (activeScreen != FridayScreen.CALL && callAudioSnapshot.lifecycle != CallLifecycleState.ACTIVE) {
+            activeScreen = FridayScreen.CALL
+        }
+    }
+
+    // Persistent background sync service + independent non-blocking foreground pollers
+    LaunchedEffect(useLiveServer, offlineMode, session.accessToken, myDeviceId) {
         if (!useLiveServer || offlineMode) return@LaunchedEffect
-        while (true) {
-            delay(1_500L)
-            eventSync.syncOnce()
-            if (liveScopes.canProactiveNotify) {
-                activeTransport.fetchPendingCalls().onSuccess { pendingCalls ->
-                    val fresh = pendingCalls.firstOrNull { seenProactiveCallIds.add(it.callId) }
-                    if (fresh != null) {
-                        val push = OpaquePushInvite(
-                            callId = fresh.callId,
-                            expiresUtc = fresh.expiresUtc,
-                            ttlSeconds = 60,
-                            privacySafeTitle = fresh.privacySafeTitle.ifBlank { "FRIDAY Priority Call" },
-                        )
-                        OpaqueInviteProcessor.receivePushInvite(
-                            context = context,
-                            invite = push,
-                            nowMs = System.currentTimeMillis(),
-                            ownerCallEnabled = true,
-                            postSystemNotification = true,
-                        )
-                        incomingSnapshot = incomingCoordinator.onIncomingInviteOffered(push, System.currentTimeMillis())
-                        if (activeScreen != FridayScreen.CALL && callAudioSnapshot.lifecycle != CallLifecycleState.ACTIVE) {
-                            activeScreen = FridayScreen.CALL
+        BackgroundSyncCoordinator.ensureStarted(context)
+        launch {
+            while (true) {
+                delay(1_500L)
+                eventSync.syncOnce()
+            }
+        }
+        launch {
+            while (true) {
+                delay(1_200L)
+                val nowMs = System.currentTimeMillis()
+                val afterExpiry = incomingCoordinator.expireOfferedInviteIfElapsed(nowMs)
+                if (afterExpiry != incomingSnapshot) {
+                    incomingSnapshot = afterExpiry
+                    NotificationHelper.cancelCallInviteNotification(context)
+                    CallRingtoneController.stopRinging(context)
+                }
+                if (liveScopes.canProactiveNotify) {
+                    activeTransport.fetchPendingCalls().onSuccess { pendingCalls ->
+                        val fresh = pendingCalls.firstOrNull {
+                            !BackgroundSyncCoordinator.isHandled(it.callId) &&
+                                seenProactiveCallIds.add(it.callId)
+                        }
+                        if (fresh != null) {
+                            BackgroundSyncCoordinator.markHandled(fresh.callId)
+                            val push = OpaquePushInvite(
+                                callId = fresh.callId,
+                                expiresUtc = fresh.expiresUtc,
+                                ttlSeconds = fresh.ttlSeconds,
+                                privacySafeTitle = fresh.privacySafeTitle.ifBlank { "FRIDAY Priority Call" },
+                            )
+                            OpaqueInviteProcessor.receivePushInvite(
+                                context = context,
+                                invite = push,
+                                nowMs = System.currentTimeMillis(),
+                                ownerCallEnabled = true,
+                                postSystemNotification = true,
+                            )
+                            incomingSnapshot = incomingCoordinator.onIncomingInviteOffered(push, System.currentTimeMillis())
+                            if (activeScreen != FridayScreen.CALL && callAudioSnapshot.lifecycle != CallLifecycleState.ACTIVE) {
+                                activeScreen = FridayScreen.CALL
+                            }
                         }
                     }
                 }
             }
-            activeTransport.pollSelfCommands(myDeviceId).onSuccess { cmds ->
-                cmds.forEach { cmd ->
-                    executeRemoteUtilityCommand(myDeviceId, cmd.id, cmd.command)
+        }
+        launch {
+            while (true) {
+                delay(1_500L)
+                activeTransport.pollSelfCommands(myDeviceId).onSuccess { cmds ->
+                    cmds.forEach { cmd ->
+                        executeRemoteUtilityCommand(myDeviceId, cmd.id, cmd.command)
+                    }
                 }
             }
         }
@@ -1727,7 +1859,11 @@ fun FridayAdminShell(
                                         errorText = deviceTelemetryError,
                                         isActiveChatTarget = dev.deviceId == selectedDevice,
                                         onBack = { activeScreen = FridayScreen.DEVICES },
-                                        onRefresh = { inspectDevice(dev) },
+                                        onRefresh = {
+                                            scope.launch {
+                                                runDeviceUtilityAction(dev, "refresh_telemetry")
+                                            }
+                                        },
                                         onLoadMoreGallery = {
                                             if (!deviceGalleryLoading) {
                                                 deviceGalleryLoading = true
@@ -1745,70 +1881,7 @@ fun FridayAdminShell(
                                         },
                                         onSendUtilityCommand = { cmdName ->
                                             scope.launch {
-                                                if (dev.deviceId == myDeviceId) {
-                                                    deviceCommandFeedback = when (cmdName) {
-                                                        "location_ping" -> "Fetching live GPS location..."
-                                                        "sync_gallery" -> "Syncing gallery photos..."
-                                                        "ring_alert" -> "Triggering ring ping..."
-                                                        else -> "Syncing live telemetry..."
-                                                    }
-                                                    when (cmdName) {
-                                                        "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true, syncGallery = false)
-                                                        "sync_gallery" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = true)
-                                                        "ring_alert" -> NotificationHelper.postOrdinaryTestNotification(context, "FRIDAY Ping", "Self ping confirmed.")
-                                                        else -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
-                                                    }
-                                                    activeTransport.fetchDeviceTelemetry(dev.deviceId)
-                                                        .onSuccess { report -> deviceTelemetryReport = report }
-                                                    if (cmdName == "sync_gallery") {
-                                                        activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
-                                                            .onSuccess { page ->
-                                                                deviceGalleryPage = page
-                                                                deviceGalleryItems = page.items
-                                                            }
-                                                    }
-                                                    deviceCommandFeedback = when (cmdName) {
-                                                        "location_ping" -> "Live GPS location updated."
-                                                        "sync_gallery" -> "Crisp gallery photos synced."
-                                                        "ring_alert" -> "Ring test triggered."
-                                                        else -> "Live notifications & contacts synced."
-                                                    }
-                                                } else {
-                                                    activeTransport.sendDeviceCommand(dev.deviceId, cmdName)
-                                                        .onSuccess { rec ->
-                                                            deviceCommandFeedback = "Syncing ${cmdName.replace('_', ' ')} from ${dev.displayName}..."
-                                                            var completed = false
-                                                            for (tick in 0 until 14) {
-                                                                delay(500L)
-                                                                val list = activeTransport.fetchDeviceCommands(dev.deviceId).getOrNull().orEmpty()
-                                                                val matched = list.firstOrNull { it.id == rec.id }
-                                                                if (matched?.status == "succeeded") {
-                                                                    completed = true
-                                                                    break
-                                                                } else if (matched?.status == "failed") {
-                                                                    deviceCommandFeedback = "Command failed on ${dev.displayName}."
-                                                                    return@onSuccess
-                                                                }
-                                                            }
-                                                            if (completed) {
-                                                                activeTransport.fetchDeviceTelemetry(dev.deviceId)
-                                                                    .onSuccess { report -> deviceTelemetryReport = report }
-                                                                if (cmdName == "sync_gallery") {
-                                                                    activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
-                                                                        .onSuccess { page ->
-                                                                            deviceGalleryPage = page
-                                                                            deviceGalleryItems = page.items
-                                                                        }
-                                                                }
-                                                                deviceCommandFeedback = "Live data updated from ${dev.displayName}."
-                                                            } else {
-                                                                deviceCommandFeedback = "Waiting for ${dev.displayName} check-in (#${rec.id})."
-                                                            }
-                                                        }
-                                                        .onFailure { err ->
-                                                            deviceCommandFeedback = err.message ?: "Failed to sync device"
-                                                        }
-                                                }
+                                                runDeviceUtilityAction(dev, cmdName)
                                             }
                                         },
                                         onUseInChat = { id ->

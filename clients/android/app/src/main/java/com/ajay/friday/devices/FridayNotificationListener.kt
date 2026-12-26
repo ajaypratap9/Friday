@@ -54,15 +54,23 @@ class FridayNotificationListener : NotificationListenerService() {
         private var instance: FridayNotificationListener? = null
 
         fun isListenerEnabled(context: Context): Boolean = runCatching {
-            val compatEnabled = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
-            val secureFlat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
-            val settingEnabled = secureFlat.split(':').any { entry ->
-                entry.startsWith("${context.packageName}/") || entry == context.packageName
+            val appCtx = context.applicationContext
+            val cn = ComponentName(appCtx, FridayNotificationListener::class.java)
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            val osGranted = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1 && nm != null) {
+                runCatching { nm.isNotificationListenerAccessGranted(cn) }.getOrDefault(false)
+            } else {
+                false
             }
-            val enabled = compatEnabled || settingEnabled
+            val compatEnabled = NotificationManagerCompat.getEnabledListenerPackages(appCtx).contains(appCtx.packageName)
+            val secureFlat = Settings.Secure.getString(appCtx.contentResolver, "enabled_notification_listeners").orEmpty()
+            val settingEnabled = secureFlat.split(':').any { entry ->
+                entry.startsWith("${appCtx.packageName}/") || entry == appCtx.packageName
+            }
+            val enabled = instance != null || osGranted || compatEnabled || settingEnabled
             if (enabled && instance == null) {
                 runCatching {
-                    requestRebind(ComponentName(context.applicationContext, FridayNotificationListener::class.java))
+                    requestRebind(cn)
                 }
             }
             enabled
@@ -81,12 +89,13 @@ class FridayNotificationListener : NotificationListenerService() {
         }
 
         private fun recordSbn(context: Context, sbn: StatusBarNotification) {
+            val pkg = sbn.packageName.orEmpty()
+            if (pkg == context.packageName && sbn.id == 7091) return
             val extras = sbn.notification?.extras ?: return
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
             val body = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
                 ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
             if (title.isBlank() && body.isBlank()) return
-            val pkg = sbn.packageName.orEmpty()
             val appLabel = runCatching {
                 val pm = context.packageManager
                 val ai = pm.getApplicationInfo(pkg, 0)

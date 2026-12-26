@@ -150,6 +150,21 @@ func buildLiveToolDeclarations(scopes UserScopes, isAdmin, hasActiveMission bool
 		})
 	}
 
+	if isAdmin && scopes.CanCall {
+		decls = append(decls, map[string]any{
+			"name":        "call_user",
+			"description": "Initiate a live incoming FRIDAY phone call to Ajay or one or more teammates (devkumar, akshaypratap, or 'akshay ya dev' / 'teammates').",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"recipient": map[string]any{"type": "STRING", "description": "Username or name(s) like 'ajay', 'devkumar', 'akshaypratap', 'akshay ya dev', or 'teammates'."},
+					"reason":    map[string]any{"type": "STRING", "description": "Short reason shown on the call notice."},
+				},
+				"required": []string{"recipient"},
+			},
+		})
+	}
+
 	if isAdmin && scopes.CanMemory {
 		decls = append(decls,
 			map[string]any{
@@ -171,18 +186,6 @@ func buildLiveToolDeclarations(scopes UserScopes, isAdmin, hasActiveMission bool
 						"project": map[string]any{"type": "STRING"},
 					},
 					"required": []string{"fact"},
-				},
-			},
-			map[string]any{
-				"name":        "call_user",
-				"description": "Initiate a live incoming FRIDAY phone call to Ajay or a teammate (devkumar, akshaypratap).",
-				"parameters": map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"recipient": map[string]any{"type": "STRING", "description": "Username or name like 'ajay', 'devkumar', or 'akshaypratap'."},
-						"reason":    map[string]any{"type": "STRING", "description": "Short reason shown on the call notice."},
-					},
-					"required": []string{"recipient"},
 				},
 			},
 		)
@@ -411,15 +414,57 @@ func (s *Server) ExecuteLiveToolCallForSession(
 		if reason == "" {
 			reason = "Live FRIDAY priority call"
 		}
-		targets := s.ResolveRelayTargets(owner, role, recp)
-		if len(targets) > 0 && targets[0].Owner != owner {
-			m, inv, err := s.CreateRelayMission(ctx, owner, "thread-proactive", targets[0], reason, false)
-			if err == nil {
-				return map[string]any{"ok": true, "mission_id": m.MissionID, "target_owner": targets[0].Owner, "target_label": targets[0].DisplayName, "call_invite": inv}
+		allTargets := s.ResolveRelayTargets(owner, role, recp)
+		var extTargets []accountTarget
+		for _, tgt := range allTargets {
+			if tgt.Owner != owner {
+				extTargets = append(extTargets, tgt)
+			}
+		}
+		if len(extTargets) > 0 {
+			var launched []map[string]any
+			var names []string
+			var firstErr error
+			for _, tgt := range extTargets {
+				m, inv, err := s.CreateRelayMission(ctx, owner, "thread-proactive", tgt, reason, false)
+				if err == nil {
+					launched = append(launched, map[string]any{
+						"mission_id":   m.MissionID,
+						"target_owner": tgt.Owner,
+						"target_label": tgt.DisplayName,
+						"call_invite":  inv,
+					})
+					names = append(names, tgt.DisplayName)
+				} else if firstErr == nil {
+					firstErr = err
+				}
+			}
+			if len(launched) == 0 {
+				errMsg := "failed to initiate call invite"
+				if firstErr != nil {
+					errMsg = firstErr.Error()
+				}
+				return map[string]any{"ok": false, "error": errMsg}
+			}
+			return map[string]any{
+				"ok":           true,
+				"mission_id":   launched[0]["mission_id"],
+				"target_owner": launched[0]["target_owner"],
+				"target_label": strings.Join(names, ", "),
+				"targets":      names,
+				"relays":       launched,
+				"call_invite":  launched[0]["call_invite"],
 			}
 		}
 		targetOwner, targetLabel := s.resolveCallRecipient(owner, role, recp)
 		res := s.InitiateProactiveOutreach(ctx, targetOwner, "thread-proactive", reason, true, reason)
+		if res["call_invite"] == nil {
+			errMsg := "failed to create call invite"
+			if sErr, ok := res["call_error"].(string); ok && sErr != "" {
+				errMsg = sErr
+			}
+			return map[string]any{"ok": false, "error": errMsg}
+		}
 		return map[string]any{"ok": true, "target_owner": targetOwner, "target_label": targetLabel, "call_invite": res["call_invite"]}
 
 	case "relay_call_question":
@@ -437,15 +482,25 @@ func (s *Server) ExecuteLiveToolCallForSession(
 			return map[string]any{"ok": false, "error": "no matching teammate found for " + recp}
 		}
 		var launched []map[string]any
+		var firstErr error
 		for _, tgt := range targets {
 			m, inv, err := s.CreateRelayMission(ctx, owner, "thread-proactive", tgt, question, cb)
 			if err == nil {
 				launched = append(launched, map[string]any{
 					"mission_id": m.MissionID, "target_owner": tgt.Owner, "target_name": tgt.DisplayName, "call_id": inv.CallID,
 				})
+			} else if firstErr == nil {
+				firstErr = err
 			}
 		}
-		return map[string]any{"ok": len(launched) > 0, "relays": launched}
+		if len(launched) == 0 {
+			errMsg := "failed to create call mission"
+			if firstErr != nil {
+				errMsg = firstErr.Error()
+			}
+			return map[string]any{"ok": false, "relays": launched, "error": errMsg}
+		}
+		return map[string]any{"ok": true, "relays": launched}
 
 	case "ask_ajay_via_call":
 		if isAdmin || !scopes.CanCall {

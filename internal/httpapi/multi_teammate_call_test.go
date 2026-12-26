@@ -114,4 +114,33 @@ func TestMultiAccountCredentialsAndTargetedCalls(t *testing.T) {
 	if adminPending.Code != http.StatusOK || !strings.Contains(adminPending.Body.String(), `"CAL-`) {
 		t.Fatalf("expected pending call for admin, got %d %s", adminPending.Code, adminPending.Body.String())
 	}
+
+	// Admin calls BOTH Akshay and Dev ("akshay ya dev ko call lagao") -> BOTH pending lists receive distinct invites with server_now_utc
+	callBoth := httptest.NewRecorder()
+	srv.ServeHTTP(callBoth, authedReq("POST", "/v1/chat/dispatch", []byte(`{"prompt":"akshay ya dev ko call lagao"}`)))
+	if callBoth.Code != http.StatusOK || !strings.Contains(callBoth.Body.String(), `"call_invites"`) {
+		t.Fatalf("expected multi-target call_invites, got %d %s", callBoth.Code, callBoth.Body.String())
+	}
+	akshayPending2 := httptest.NewRecorder()
+	srv.ServeHTTP(akshayPending2, authedWithToken("GET", "/v1/calls/pending", nil, "akshay-tok"))
+	if akshayPending2.Code != http.StatusOK ||
+		!strings.Contains(akshayPending2.Body.String(), `"CAL-`) ||
+		!strings.Contains(akshayPending2.Body.String(), `"server_now_utc":`) {
+		t.Fatalf("expected pending call + server_now_utc for akshay, got %d %s", akshayPending2.Code, akshayPending2.Body.String())
+	}
+	devPending2 := httptest.NewRecorder()
+	srv.ServeHTTP(devPending2, authedWithToken("GET", "/v1/calls/pending", nil, "devkumar-tok"))
+	if devPending2.Code != http.StatusOK || !strings.Contains(devPending2.Body.String(), `"CAL-`) {
+		t.Fatalf("expected pending call for devkumar, got %d %s", devPending2.Code, devPending2.Body.String())
+	}
+
+	// Past-call history question ("kal dev se kya baat hui thi?") MUST route to chat (503 ROUTER_NOT_CONFIGURED without router, never call/relay!)
+	pastCheck := httptest.NewRecorder()
+	srv.ServeHTTP(pastCheck, authedReq("POST", "/v1/chat/dispatch", []byte(`{"prompt":"kal dev se kya baat hui thi?"}`)))
+	if (pastCheck.Code != http.StatusOK && !strings.Contains(pastCheck.Body.String(), `"ROUTER_NOT_CONFIGURED"`)) ||
+		strings.Contains(pastCheck.Body.String(), `"action_type":"proactive_call"`) ||
+		strings.Contains(pastCheck.Body.String(), `"action_type":"relay_call"`) ||
+		strings.Contains(pastCheck.Body.String(), `"CAL-`) {
+		t.Fatalf("expected past conversation question to stay chat, got %d %s", pastCheck.Code, pastCheck.Body.String())
+	}
 }

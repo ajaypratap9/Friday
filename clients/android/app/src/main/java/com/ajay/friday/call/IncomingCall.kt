@@ -93,6 +93,29 @@ class IncomingCallCoordinator {
         return snapshot
     }
 
+    /** Clears an unpicked ringing offer once its adjusted local expiry elapses. */
+    fun expireOfferedInviteIfElapsed(nowMs: Long): IncomingCallSnapshot {
+        val inv = snapshot.activeInvite ?: return snapshot
+        if (snapshot.telecomState != TelecomCallState.OFFERED_RINGING || nowMs < inv.expiresUtc) {
+            return snapshot
+        }
+        val missed = MissedIncidentInboxItem(
+            callId = inv.callId,
+            incidentSummary = "Missed incoming call (${inv.callId})",
+            verifiedFacts = "Call invitation timed out before pickup.",
+            nextAction = "Call FRIDAY back or check Chat.",
+            recordedUtc = nowMs,
+        )
+        snapshot = snapshot.copy(
+            telecomState = TelecomCallState.EXPIRED_MISSED,
+            activeInvite = null,
+            audioFocusHeld = false,
+            missedInbox = listOf(missed) + snapshot.missedInbox,
+            statusNote = "Incoming call timed out",
+        )
+        return snapshot
+    }
+
     fun onAnswerAccepted(claimedBy: String, mediaTicket: String): IncomingCallSnapshot {
         snapshot = snapshot.copy(
             telecomState = TelecomCallState.CLAIMED_ACTIVE,

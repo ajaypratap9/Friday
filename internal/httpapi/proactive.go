@@ -95,6 +95,8 @@ func (s *Server) InitiateProactiveOutreach(
 		})
 		if err == nil {
 			out["call_invite"] = rec
+		} else {
+			out["call_error"] = err.Error()
 		}
 	}
 	return out
@@ -116,7 +118,10 @@ func (s *Server) handlePendingCalls(w http.ResponseWriter, r *http.Request, owne
 	if offered == nil {
 		offered = []calls.CallRecord{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"pending_calls": offered})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pending_calls":  offered,
+		"server_now_utc": now,
+	})
 }
 
 func (s *Server) handleProactiveTick(w http.ResponseWriter, r *http.Request, _ string, _ string) {
