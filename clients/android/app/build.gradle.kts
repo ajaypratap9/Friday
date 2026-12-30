@@ -17,8 +17,8 @@ android {
         applicationId = "com.ajay.friday"
         minSdk = 26
         targetSdk = 35
-        val otaCode = (project.findProperty("FRIDAY_VERSION_CODE") as String?)?.toIntOrNull() ?: 7
-        val otaName = (project.findProperty("FRIDAY_VERSION_NAME") as String?)?.takeIf { it.isNotBlank() } ?: "0.9.4"
+        val otaCode = (project.findProperty("FRIDAY_VERSION_CODE") as String?)?.toIntOrNull() ?: 8
+        val otaName = (project.findProperty("FRIDAY_VERSION_NAME") as String?)?.takeIf { it.isNotBlank() } ?: "0.9.5"
         versionCode = otaCode
         versionName = otaName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

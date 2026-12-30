@@ -128,6 +128,7 @@ import com.ajay.friday.data.SystemClock
 import com.ajay.friday.data.UserScopes
 import com.ajay.friday.devices.CapabilityRegistry
 import com.ajay.friday.update.AutoUpdateManager
+import com.ajay.friday.update.OtaUiState
 import com.ajay.friday.devices.ContactActions
 import com.ajay.friday.devices.ContactCandidate
 import com.ajay.friday.devices.ContactResolution
@@ -163,6 +164,7 @@ import com.ajay.friday.ui.ChatScreen
 import com.ajay.friday.ui.DeviceDetailScreen
 import com.ajay.friday.ui.DeviceScreen
 import com.ajay.friday.ui.FridayHaptics
+import com.ajay.friday.ui.InAppUpdateCard
 import com.ajay.friday.ui.LiveBrowserScreen
 import com.ajay.friday.ui.LoginScreen
 import com.ajay.friday.ui.MemoryScreen
@@ -932,6 +934,7 @@ fun FridayAdminShell(
         val owner = context as? LifecycleOwner
         val obs = LifecycleEventObserver { _, ev ->
             if (ev == Lifecycle.Event.ON_RESUME) {
+                AutoUpdateManager.onAppResumed(context)
                 scope.launch {
                     syncDeviceTelemetryNow(requestFreshLocation = false)
                     val cur = inspectedDevice
@@ -1282,8 +1285,23 @@ fun FridayAdminShell(
                     } else {
                         activeScreen
                     }
-                    AnimatedContent(
-                        targetState = effectiveScreen to activeThreadId,
+                    val otaState by AutoUpdateManager.uiState.collectAsState()
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        if (activeScreen != FridayScreen.CALL && otaState !is OtaUiState.Idle) {
+                            InAppUpdateCard(
+                                state = otaState,
+                                onDownload = { meta ->
+                                    scope.launch { AutoUpdateManager.downloadUpdate(context, session, meta) }
+                                },
+                                onInstall = { meta, file ->
+                                    AutoUpdateManager.installDownloadedUpdate(context, meta, file)
+                                },
+                                onDismiss = { code -> AutoUpdateManager.dismissBanner(code) },
+                            )
+                        }
+                        AnimatedContent(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            targetState = effectiveScreen to activeThreadId,
                         transitionSpec = {
                             val dir = if (targetState.first.ordinal >= initialState.first.ordinal) 1 else -1
                             (slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { w -> dir * (w / 6) } +
@@ -2090,6 +2108,7 @@ fun FridayAdminShell(
                                 )
                             }
                         }
+                    }
                     }
 
                     if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING &&
