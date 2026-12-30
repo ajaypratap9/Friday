@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"embed"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -82,4 +85,88 @@ func (s *Server) handleInstallCACert(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeErr(w, http.StatusNotFound, "CA_NOT_FOUND", "CA certificate not configured")
+}
+
+func resolveRepoRootForDist() string {
+	for _, base := range []string{".", "..", "../..", "/opt/friday"} {
+		if info, err := os.Stat(filepath.Join(base, "clients", "linux", "scripts")); err == nil && info.IsDir() {
+			return base
+		}
+	}
+	return ""
+}
+
+func (s *Server) handleInstallLinuxBundle(w http.ResponseWriter, _ *http.Request) {
+	root := resolveRepoRootForDist()
+	if root == "" {
+		writeErr(w, http.StatusNotFound, "BUNDLE_NOT_FOUND", "linux desktop bundle unavailable")
+		return
+	}
+	patterns := []string{
+		filepath.Join(root, "clients", "linux", "scripts", "desk_*.py"),
+		filepath.Join(root, "clients", "linux", "scripts", "desk_*.html"),
+		filepath.Join(root, "clients", "linux", "scripts", "panel_gtk4.py"),
+		filepath.Join(root, "clients", "linux", "scripts", "friday_pc_agent.py"),
+		filepath.Join(root, "clients", "linux", "scripts", "friday_voice_card.py"),
+		filepath.Join(root, "clients", "linux", "scripts", "friday-setup-hands"),
+		filepath.Join(root, "clients", "linux", "scripts", "friday-volunteer"),
+		filepath.Join(root, "clients", "linux", "scripts", "models", "*"),
+		filepath.Join(root, "workers", "jobs", "vision_desktop_agent.py"),
+		filepath.Join(root, "packaging", "linux", "friday-*.desktop"),
+		filepath.Join(root, "packaging", "linux", "friday-pc-agent.service"),
+	}
+	files := make([]string, 0, 48)
+	for _, pat := range patterns {
+		matches, err := filepath.Glob(pat)
+		if err == nil {
+			for _, m := range matches {
+				if info, stErr := os.Stat(m); stErr == nil && info.Mode().IsRegular() {
+					files = append(files, m)
+				}
+			}
+		}
+	}
+	if len(files) == 0 {
+		writeErr(w, http.StatusNotFound, "BUNDLE_EMPTY", "no desktop bundle files found")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+
+	gz := gzip.NewWriter(w)
+	defer gz.Close()
+	tw := tar.NewWriter(gz)
+	defer tw.Close()
+
+	absRoot, _ := filepath.Abs(root)
+	for _, path := range files {
+		absPath, err := filepath.Abs(path)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(absRoot, absPath)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			continue
+		}
+		f, err := os.Open(absPath)
+		if err != nil {
+			continue
+		}
+		hdr := &tar.Header{
+			Name:    filepath.ToSlash(rel),
+			Mode:    int64(info.Mode().Perm()),
+			Size:    info.Size(),
+			ModTime: info.ModTime(),
+		}
+		if err := tw.WriteHeader(hdr); err == nil {
+			_, _ = io.Copy(tw, f)
+		}
+		_ = f.Close()
+	}
 }

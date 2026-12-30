@@ -276,3 +276,100 @@ class Practice:
         else:
             self.attempts += 1
             self.hits += int(hit)
+
+
+class OsPointerBridge:
+    """Optional D05 XDG RemoteDesktop pointer/click/scroll bridge for Wayland."""
+
+    BTN_LEFT = 0x110
+
+    def __init__(self, portal_factory=None):
+        self._portal_factory = portal_factory
+        self.portal = None
+        self.granted = {}
+        self.held = False
+        self.scroll_acc = 0.0
+        self.active = False
+
+    def open(self, screens, check_fn):
+        self.close()
+        if not screens:
+            raise ValueError("Displays are not ready yet.")
+        if self._portal_factory is not None:
+            portal = self._portal_factory(check_fn)
+        else:
+            import dbus
+            from desk_portal import Portal
+            portal = Portal(dbus.SessionBus(), check_fn)
+        granted = portal.open(screens)
+        self.portal = portal
+        self.granted = granted
+        self.held = False
+        self.scroll_acc = 0.0
+        self.active = True
+        return granted
+
+    def move(self, connector, point):
+        if not self.active or self.portal is None:
+            return
+        screen = self.granted.get(connector)
+        if not screen and self.granted:
+            screen = next(iter(self.granted.values()))
+        if not screen or not point:
+            return
+        x = clamp(point[0]) * max(1, int(screen["logical_w"]) - 1)
+        y = clamp(point[1]) * max(1, int(screen["logical_h"]) - 1)
+        self.portal.move(screen["stream_path"], x, y)
+
+    def click(self):
+        if not self.active or self.portal is None:
+            return
+        self.set_drag(False)
+        self.portal.send("button", self.BTN_LEFT, True)
+        self.held = True
+        try:
+            self.portal.send("button", self.BTN_LEFT, False)
+        finally:
+            self.held = False
+
+    def set_drag(self, down):
+        if not self.active or self.portal is None:
+            if not down:
+                self.held = False
+            return
+        want = bool(down)
+        if want == self.held:
+            return
+        if want:
+            self.portal.send("button", self.BTN_LEFT, True)
+            self.held = True
+        else:
+            try:
+                self.portal.send("button", self.BTN_LEFT, False)
+            finally:
+                self.held = False
+
+    def scroll(self, dy):
+        if not self.active or self.portal is None:
+            return
+        self.scroll_acc += float(dy)
+        while abs(self.scroll_acc) >= 0.025:
+            step = 1 if self.scroll_acc > 0 else -1
+            self.portal.scroll(step)
+            self.scroll_acc -= 0.025 * step
+
+    def close(self):
+        portal = self.portal
+        self.active = False
+        self.portal = None
+        if portal is not None:
+            if self.held:
+                try:
+                    portal.send("button", self.BTN_LEFT, False)
+                except Exception:
+                    pass
+            self.held = False
+            try:
+                portal.close()
+            except Exception:
+                pass

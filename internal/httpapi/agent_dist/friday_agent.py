@@ -96,17 +96,22 @@ def stable_device_id(cfg_dir: Path, custom_id: str = "") -> str:
 
 
 def detect_capabilities() -> list[str]:
-    caps = ["cross_os_agent", "commands", "open_url", "notifications"]
-    if os_label() == "linux":
+    caps = ["cross_os_agent", "commands", "tasks_claim", "open_url", "open_app", "notifications", "clipboard"]
+    kind = os_label()
+    if kind == "linux":
         if shutil.which("xdg-open"):
             caps.append("desktop_launch")
         if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
             caps.append("gui_session")
-    elif os_label() == "macos":
+        if (Path(__file__).resolve().parent / "vision_desktop_agent.py").is_file() or (
+            Path.home() / ".local" / "share" / "friday-agent" / "vision_desktop_agent.py"
+        ).is_file():
+            caps.append("desktop_control")
+    elif kind == "macos":
         caps.append("gui_session")
-    elif os_label() == "windows":
+    elif kind == "windows":
         caps.append("gui_session")
-    if shutil.which("espeak-ng") or shutil.which("espeak") or shutil.which("say") or os_label() == "windows":
+    if shutil.which("espeak-ng") or shutil.which("espeak") or shutil.which("say") or kind == "windows":
         caps.append("tts_greeting")
     return caps
 
@@ -116,8 +121,9 @@ def collect_summary() -> dict:
     ac_online = None
     displays_connected = 0
     cameras_detected = 0
+    kind = os_label()
     try:
-        if os_label() == "linux":
+        if kind == "linux":
             if Path("/proc/meminfo").is_file():
                 for line in Path("/proc/meminfo").read_text().splitlines():
                     if line.startswith("MemTotal:"):
@@ -135,10 +141,52 @@ def collect_summary() -> dict:
                 if st.is_file() and st.read_text().strip() == "connected"
             )
             cameras_detected = len(list(Path("/sys/class/video4linux").glob("video[0-9]*")))
+        elif kind == "macos":
+            if shutil.which("sysctl"):
+                raw = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+                mem_total_mb = int(raw) // (1024 * 1024)
+            if shutil.which("pmset"):
+                batt = subprocess.check_output(["pmset", "-g", "batt"], text=True, timeout=3)
+                ac_online = "AC Power" in batt
+            if shutil.which("system_profiler"):
+                disp = subprocess.check_output(["system_profiler", "SPDisplaysDataType"], text=True, timeout=5)
+                displays_connected = sum(1 for ln in disp.splitlines() if "Resolution:" in ln)
+        elif kind == "windows":
+            import ctypes
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            ms = MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                mem_total_mb = int(ms.ullTotalPhys // (1024 * 1024))
+            class SYSTEM_POWER_STATUS(ctypes.Structure):
+                _fields_ = [
+                    ("ACLineStatus", ctypes.c_byte),
+                    ("BatteryFlag", ctypes.c_byte),
+                    ("BatteryLifePercent", ctypes.c_byte),
+                    ("SystemStatusFlag", ctypes.c_byte),
+                    ("BatteryLifeTime", ctypes.c_ulong),
+                    ("BatteryFullLifeTime", ctypes.c_ulong),
+                ]
+            ps = SYSTEM_POWER_STATUS()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(ps)):
+                if ps.ACLineStatus in (0, 1):
+                    ac_online = (ps.ACLineStatus == 1)
+            displays_connected = int(ctypes.windll.user32.GetSystemMetrics(80) or 1)
     except Exception:
         pass
     return {
-        "os": os_label(),
+        "os": kind,
         "os_release": platform.release(),
         "arch": platform.machine(),
         "hostname": socket.gethostname(),
@@ -148,8 +196,59 @@ def collect_summary() -> dict:
         "ac_online": ac_online,
         "displays_connected": displays_connected,
         "video_nodes": cameras_detected,
-        "agent_version": "1.0.0",
+        "agent_version": "2.0.0",
     }
+
+
+def open_application(app_name: str) -> tuple[bool, str]:
+    name = (app_name or "").strip()
+    if not name or len(name) > 80 or re.search(r"[;&|$`<>\\]", name):
+        return False, "invalid application name"
+    kind = os_label()
+    try:
+        if kind == "linux":
+            exe = shutil.which(name) or shutil.which(name.lower())
+            if exe:
+                subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True, f"launched {name}"
+            if shutil.which("gtk-launch"):
+                desktop_id = name if name.endswith(".desktop") else f"{name.lower()}.desktop"
+                res = subprocess.run(["gtk-launch", desktop_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                if res.returncode == 0:
+                    return True, f"launched {desktop_id}"
+            return False, f"application not found: {name}"
+        if kind == "macos":
+            res = subprocess.run(["open", "-a", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=8)
+            return (res.returncode == 0), (f"launched {name}" if res.returncode == 0 else f"app not found: {name}")
+        if kind == "windows":
+            safe = name.replace("'", "''")
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", f"Start-Process -FilePath '{safe}'"], check=False, timeout=8)
+            return (res.returncode == 0), (f"launched {name}" if res.returncode == 0 else f"failed to launch {name}")
+    except Exception as exc:
+        return False, str(exc)
+    return False, f"unsupported OS: {kind}"
+
+
+def set_clipboard(text: str) -> tuple[bool, str]:
+    val = (text or "")[:4000]
+    kind = os_label()
+    try:
+        if kind == "linux":
+            clip = shutil.which("wl-copy") or shutil.which("xclip") or shutil.which("xsel")
+            if not clip:
+                return False, "install wl-copy or xclip for clipboard access"
+            argv = [clip] if clip.endswith("wl-copy") else ([clip, "-selection", "clipboard"] if clip.endswith("xclip") else [clip, "--clipboard", "--input"])
+            subprocess.run(argv, input=val.encode("utf-8"), check=True, timeout=5)
+            return True, f"copied {len(val)} chars"
+        if kind == "macos" and shutil.which("pbcopy"):
+            subprocess.run(["pbcopy"], input=val.encode("utf-8"), check=True, timeout=5)
+            return True, f"copied {len(val)} chars"
+        if kind == "windows" and shutil.which("clip"):
+            subprocess.run(["clip"], input=val.encode("utf-16le"), check=True, timeout=5)
+            return True, f"copied {len(val)} chars"
+    except Exception as exc:
+        return False, str(exc)
+    return False, "clipboard tool unavailable"
 
 
 def notify_user(title: str, body: str) -> None:
@@ -250,9 +349,9 @@ class FridayAgent:
     def handle_command(self, cmd: dict) -> tuple[str, dict]:
         name = str(cmd.get("command", "")).strip()
         args = cmd.get("args") if isinstance(cmd.get("args"), dict) else {}
-        if name == "refresh_telemetry":
+        if name in ("refresh_telemetry", "location_ping"):
             st, _ = self.push_heartbeat()
-            return ("succeeded" if 200 <= st < 300 else "failed"), {"http_status": st}
+            return ("succeeded" if 200 <= st < 300 else "failed"), {"http_status": st, "command": name}
         if name == "ring_alert":
             notify_user("FRIDAY Ping", str(args.get("message") or "Ping received from FRIDAY Admin Console."))
             return "succeeded", {"notified": True}
@@ -267,6 +366,12 @@ class FridayAgent:
                 return "failed", {"error": "only http/https URLs permitted"}
             webbrowser.open(raw_url)
             return "succeeded", {"opened": raw_url}
+        if name == "open_app":
+            ok, msg = open_application(str(args.get("app") or args.get("name") or ""))
+            return ("succeeded" if ok else "failed"), {"detail": msg}
+        if name == "clipboard_set":
+            ok, msg = set_clipboard(str(args.get("text") or ""))
+            return ("succeeded" if ok else "failed"), {"detail": msg}
         if name == "wake_word_on":
             self.wake_enabled = True
             self.push_heartbeat()
@@ -275,6 +380,10 @@ class FridayAgent:
             self.wake_enabled = False
             self.push_heartbeat()
             return "succeeded", {"wake_enabled": False}
+        if name == "wake_word_toggle":
+            self.wake_enabled = not self.wake_enabled
+            self.push_heartbeat()
+            return "succeeded", {"wake_enabled": self.wake_enabled}
         return "succeeded", {"ignored_unknown": name}
 
     def poll_commands_once(self) -> int:
@@ -296,39 +405,75 @@ class FridayAgent:
         return count
 
     def poll_tasks_once(self) -> int:
-        st, data = self.api_json(
+        st, claimed = self.api_json(
             "POST",
             "/v1/steps/claim",
-            {"worker_id": self.device_id, "target": self.device_id},
+            {"worker": self.device_id, "target": self.device_id, "lease_seconds": 120},
         )
-        if st != 200 or not data.get("claimed"):
+        if st != 200 or not claimed.get("task_id"):
             return 0
-        task_id = str(data.get("task_id", "")).strip()
-        step = data.get("step") or {}
-        step_id = str(step.get("step_id", "")).strip()
-        lease_id = str(data.get("lease_id", "")).strip()
-        lease_gen = int(data.get("lease_generation", 1))
-        if not task_id or not step_id:
-            return 0
+        task_id = str(claimed.get("task_id", "")).strip()
+        step = str(claimed.get("step", "execute")).strip()
+        gen = int(claimed.get("generation", 1))
+        op_key = str(claimed.get("operation_key", "")).strip()
+        payload = {}
+        try:
+            payload = json.loads(claimed.get("payload") or "{}")
+        except Exception:
+            payload = {}
+        goal = str(payload.get("prompt") or claimed.get("operation") or "").strip()
 
-        goal = str(step.get("goal") or data.get("goal") or "").strip()
+        vision_script = Path(__file__).resolve().parent / "vision_desktop_agent.py"
+        if vision_script.is_file() and goal:
+            env = dict(os.environ)
+            env["FRIDAY_WORKER_GENERATION"] = str(gen)
+            env["FRIDAY_WORKER_ID"] = self.device_id
+            env["FRIDAY_WORKER_TOKEN"] = self.token
+            proc = subprocess.Popen(
+                [sys.executable, str(vision_script), "--coord-url", self.server_url, "--task-id", task_id, "--prompt", goal],
+                env=env,
+            )
+            renew_at = time.monotonic() + 25.0
+            while proc.poll() is None and self.running:
+                if time.monotonic() >= renew_at:
+                    self.api_json(
+                        "POST",
+                        f"/v1/steps/{urllib.parse.quote(task_id)}/{urllib.parse.quote(step)}/renew",
+                        {"worker": self.device_id, "generation": gen, "lease_seconds": 120},
+                        timeout=5,
+                    )
+                    renew_at = time.monotonic() + 25.0
+                time.sleep(0.25)
+            return 1
+
         urls = re.findall(r"https?://[^\s'\"<>]+", goal)
-        summary = f"Received task on {os_label()}: {goal[:120]}"
-        if urls:
+        outcome = "succeeded"
+        summary = f"Executed task on {os_label()}: {goal[:120]}"
+        if isinstance(payload.get("app"), str) and payload.get("app"):
+            ok, detail = open_application(payload["app"])
+            outcome = "succeeded" if ok else "failed"
+            summary = f"{detail} ({self.display_name})"
+        elif urls:
             webbrowser.open(urls[0])
             summary = f"Opened {urls[0]} on {os_label()} ({self.display_name})"
-        else:
-            notify_user("FRIDAY Task", goal[:200] or "Task received")
+        elif goal.lower().startswith("open "):
+            candidate = goal[5:].strip().split()[0]
+            ok, detail = open_application(candidate)
+            outcome = "succeeded" if ok else "failed"
+            summary = f"{detail} ({self.display_name})"
+        elif goal:
+            notify_user("FRIDAY Task", goal[:200])
+            summary = f"Delivered desktop notification on {os_label()}: {goal[:120]}"
 
         self.api_json(
             "POST",
-            f"/v1/steps/{urllib.parse.quote(task_id)}/{urllib.parse.quote(step_id)}/receipt",
+            f"/v1/steps/{urllib.parse.quote(task_id)}/{urllib.parse.quote(step)}/receipt",
             {
-                "worker_id": self.device_id,
-                "lease_id": lease_id,
-                "lease_generation": lease_gen,
-                "status": "succeeded",
-                "summary": summary,
+                "worker": self.device_id,
+                "generation": gen,
+                "operation_key": op_key,
+                "result": outcome,
+                "receipt": summary,
             },
         )
         return 1

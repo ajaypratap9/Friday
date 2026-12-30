@@ -73,11 +73,68 @@ chmod 0600 "${CFG_DIR}/pc-agent.env"
 echo "[FRIDAY Installer] Testing connection to ${SERVER}..."
 python3 "${INSTALL_DIR}/friday_agent.py" --once
 
+BUNDLE_DIR="${INSTALL_DIR}/bundle"
+FULL_LINUX_PC="0"
+if [[ "$OS_KIND" == "linux" ]]; then
+  mkdir -p "$BUNDLE_DIR"
+  if curl "${CURL_OPTS[@]}" "${SERVER}/install/linux-bundle.tar.gz" -o "${INSTALL_DIR}/linux-bundle.tar.gz" 2>/dev/null; then
+    tar -xzf "${INSTALL_DIR}/linux-bundle.tar.gz" -C "$BUNDLE_DIR"
+    rm -f "${INSTALL_DIR}/linux-bundle.tar.gz"
+    mkdir -p "${HOME}/.local/share/applications" "${HOME}/.local/bin/models"
+    if [[ -d "${BUNDLE_DIR}/clients/linux/scripts" ]]; then
+      cp -f "${BUNDLE_DIR}"/clients/linux/scripts/desk_*.py "${HOME}/.local/bin/" 2>/dev/null || true
+      cp -f "${BUNDLE_DIR}"/clients/linux/scripts/desk_*.html "${HOME}/.local/bin/" 2>/dev/null || true
+      cp -f "${BUNDLE_DIR}/clients/linux/scripts/panel_gtk4.py" "${HOME}/.local/bin/friday-panel" 2>/dev/null || true
+      cp -f "${BUNDLE_DIR}/clients/linux/scripts/friday_pc_agent.py" "${HOME}/.local/bin/friday-pc-agent" 2>/dev/null || true
+      cp -f "${BUNDLE_DIR}/clients/linux/scripts/friday_voice_card.py" "${HOME}/.local/bin/friday-voice-card" 2>/dev/null || true
+      cp -f "${BUNDLE_DIR}/clients/linux/scripts/friday-setup-hands" "${HOME}/.local/bin/friday-setup-hands" 2>/dev/null || true
+      cp -f "${BUNDLE_DIR}/clients/linux/scripts/friday-volunteer" "${HOME}/.local/bin/friday-volunteer" 2>/dev/null || true
+      cp -rf "${BUNDLE_DIR}/clients/linux/scripts/models/"* "${HOME}/.local/bin/models/" 2>/dev/null || true
+      chmod 0755 "${HOME}/.local/bin"/friday-* 2>/dev/null || true
+    fi
+    if [[ -f "${BUNDLE_DIR}/workers/jobs/vision_desktop_agent.py" ]]; then
+      cp -f "${BUNDLE_DIR}/workers/jobs/vision_desktop_agent.py" "${INSTALL_DIR}/vision_desktop_agent.py"
+    fi
+    if ! grep -q '^FRIDAY_REPO_ROOT=' "${CFG_DIR}/pc-agent.env"; then
+      printf 'FRIDAY_REPO_ROOT=%s\n' "$BUNDLE_DIR" >> "${CFG_DIR}/pc-agent.env"
+    fi
+    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && python3 -c "import gi, numpy" >/dev/null 2>&1; then
+      FULL_LINUX_PC="1"
+    fi
+  fi
+fi
+
 if [[ "$START_SERVICE" == "1" ]]; then
   if [[ "$OS_KIND" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     mkdir -p "$UNIT_DIR"
-    cat > "${UNIT_DIR}/friday-agent.service" <<EOF
+    if [[ "$FULL_LINUX_PC" == "1" && -x "${HOME}/.local/bin/friday-pc-agent" ]]; then
+      systemctl --user disable --now friday-agent.service >/dev/null 2>&1 || true
+      cat > "${UNIT_DIR}/friday-pc-agent.service" <<EOF
+[Unit]
+Description=FRIDAY Linux PC Agent (Desktop Control, Claims & Wake Word)
+After=graphical-session.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=${DISPLAY:-:0}
+Environment=WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
+Environment=PYTHONUNBUFFERED=1
+ExecStart=${HOME}/.local/bin/friday-pc-agent
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=8s
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now friday-pc-agent.service
+      echo "[FRIDAY Installer] Full desktop service active: friday-pc-agent.service"
+    else
+      systemctl --user disable --now friday-pc-agent.service >/dev/null 2>&1 || true
+      cat > "${UNIT_DIR}/friday-agent.service" <<EOF
 [Unit]
 Description=FRIDAY Cross-OS Companion Agent
 After=network-online.target
@@ -92,9 +149,10 @@ RestartSec=4s
 [Install]
 WantedBy=default.target
 EOF
-    systemctl --user daemon-reload
-    systemctl --user enable --now friday-agent.service
-    echo "[FRIDAY Installer] systemd user service started: friday-agent.service"
+      systemctl --user daemon-reload
+      systemctl --user enable --now friday-agent.service
+      echo "[FRIDAY Installer] systemd user service started: friday-agent.service"
+    fi
   elif [[ "$OS_KIND" == "macos" ]]; then
     PLIST_DIR="${HOME}/Library/LaunchAgents"
     mkdir -p "$PLIST_DIR"

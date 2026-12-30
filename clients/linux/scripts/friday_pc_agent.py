@@ -103,6 +103,71 @@ def api_json(coord_url: str, token: str, method: str, path: str, body: dict | No
             return e.code, {"error": raw.decode(errors="ignore")}
 
 
+def _resolve_script(*candidates: Path) -> str:
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return str(candidates[0])
+
+
+def _pc_summary(wake_on: bool, voice_card_active: bool) -> dict:
+    mem_total_mb = 0
+    ac_online = None
+    displays_connected = 0
+    cameras_detected = 0
+    try:
+        if Path("/proc/meminfo").is_file():
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    mem_total_mb = int(line.split()[1]) // 1024
+                    break
+        for sup in Path("/sys/class/power_supply").glob("*"):
+            t_file, o_file = sup / "type", sup / "online"
+            if t_file.is_file() and o_file.is_file() and t_file.read_text().strip() in ("Mains", "USB", "USB_C", "USB_PD"):
+                ac_online = (o_file.read_text().strip() == "1")
+                if ac_online:
+                    break
+        displays_connected = sum(
+            1 for st in Path("/sys/class/drm").glob("card*-*/status")
+            if st.is_file() and st.read_text().strip() == "connected"
+        )
+        cameras_detected = len(list(Path("/sys/class/video4linux").glob("video[0-9]*")))
+    except Exception:
+        pass
+    import platform, socket
+    return {
+        "os": "linux",
+        "os_release": platform.release(),
+        "arch": platform.machine(),
+        "hostname": socket.gethostname(),
+        "cpu_count": os.cpu_count() or 1,
+        "mem_total_mb": mem_total_mb,
+        "ac_online": ac_online,
+        "displays_connected": displays_connected,
+        "video_nodes": cameras_detected,
+        "wake_enabled": wake_on,
+        "voice_card_active": voice_card_active,
+        "agent_version": "2.0.0",
+    }
+
+
+def _safe_open_app(app_name: str) -> tuple[bool, str]:
+    import re, shutil
+    name = (app_name or "").strip()
+    if not name or len(name) > 80 or re.search(r"[;&|$`<>\\]", name):
+        return False, "invalid app name"
+    exe = shutil.which(name) or shutil.which(name.lower())
+    if exe:
+        subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True, f"launched {name}"
+    if shutil.which("gtk-launch"):
+        desktop_id = name if name.endswith(".desktop") else f"{name.lower()}.desktop"
+        res = subprocess.run(["gtk-launch", desktop_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if res.returncode == 0:
+            return True, f"launched {desktop_id}"
+    return False, f"application not found: {name}"
+
+
 class FridayPcAgent:
     def __init__(self, coord_url: str, token: str, worker_id: str = "desktop-linux"):
         self.coord_url = coord_url.rstrip("/")
@@ -128,8 +193,19 @@ class FridayPcAgent:
         with self.card_lock:
             if self.card_proc is not None and self.card_proc.poll() is None:
                 return
-            script = str(REPO_ROOT / "clients" / "linux" / "scripts" / "friday_voice_card.py")
-            video = str(REPO_ROOT / "fridaylive.mp4")
+            self_dir = Path(__file__).resolve().parent
+            agent_share = Path.home() / ".local" / "share" / "friday-agent"
+            script = _resolve_script(
+                REPO_ROOT / "clients" / "linux" / "scripts" / "friday_voice_card.py",
+                self_dir / "friday-voice-card",
+                self_dir / "friday_voice_card.py",
+                agent_share / "friday_voice_card.py",
+            )
+            video = _resolve_script(
+                REPO_ROOT / "fridaylive.mp4",
+                agent_share / "fridaylive.mp4",
+                self_dir / "fridaylive.mp4",
+            )
             env = dict(os.environ)
             env.setdefault("DISPLAY", ":0")
             env.setdefault("WAYLAND_DISPLAY", "wayland-0")
@@ -157,7 +233,15 @@ class FridayPcAgent:
         while self.running:
             try:
                 wake_on = read_wake_enabled()
-                caps = ["wake_word:" + ("on" if wake_on else "off"), "voice_card"] + ([] if paused() else ["desktop_control", "portal_required"])
+                caps = [
+                    "wake_word:" + ("on" if wake_on else "off"),
+                    "voice_card",
+                    "commands",
+                    "open_url",
+                    "open_app",
+                    "notifications",
+                    "clipboard",
+                ] + ([] if paused() else ["desktop_control", "portal_required"])
                 api_json(
                     self.coord_url,
                     self.token,
@@ -165,7 +249,7 @@ class FridayPcAgent:
                     "/v1/devices/self/telemetry",
                     {
                         "device_id": self.worker_id,
-                        "display_name": "Ajay's Linux Laptop",
+                        "display_name": os.environ.get("FRIDAY_DEVICE_NAME", "Ajay's Linux Laptop"),
                         "platform": "linux",
                         "mode": "remote_ready",
                         "capabilities": caps,
@@ -173,7 +257,7 @@ class FridayPcAgent:
                             {
                                 "category": "summary",
                                 "granted": True,
-                                "payload": {"wake_enabled": wake_on, "voice_card_active": self._voice_card_active()},
+                                "payload": _pc_summary(wake_on, self._voice_card_active()),
                             }
                         ],
                     },
@@ -195,21 +279,63 @@ class FridayPcAgent:
                     for cmd in data.get("commands", []):
                         cid = cmd.get("id") or cmd.get("command_id")
                         cname = str(cmd.get("command", "")).strip()
+                        cargs = cmd.get("args") if isinstance(cmd.get("args"), dict) else {}
+                        cmd_status = "succeeded"
+                        cmd_res: dict = {"wake_enabled": read_wake_enabled()}
                         if cname == "wake_word_on":
                             write_wake_enabled(True)
+                            cmd_res["wake_enabled"] = True
                         elif cname == "wake_word_off":
                             write_wake_enabled(False)
                             self.stop_voice_card()
+                            cmd_res["wake_enabled"] = False
                         elif cname == "wake_word_toggle":
                             nxt = not read_wake_enabled()
                             write_wake_enabled(nxt)
                             if not nxt:
                                 self.stop_voice_card()
+                            cmd_res["wake_enabled"] = nxt
                         elif cname == "open_voice_card":
                             self.launch_voice_card()
-                        elif cname == "refresh_telemetry":
+                        elif cname == "ring_alert":
+                            msg = str(cargs.get("message") or "Ping received from FRIDAY Admin Console.")[:220]
+                            subprocess.run(["notify-send", "FRIDAY Ping", msg], check=False)
+                            cmd_res["notified"] = True
+                        elif cname == "say_greeting":
+                            text = str(cargs.get("text") or "Welcome back. FRIDAY is ready.")[:200]
+                            import shutil
+                            tts = shutil.which("espeak-ng") or shutil.which("espeak")
+                            if tts:
+                                subprocess.run([tts, text], check=False, timeout=12)
+                            else:
+                                subprocess.run(["notify-send", "FRIDAY", text], check=False)
+                            cmd_res["spoken"] = True
+                        elif cname == "open_url":
+                            import urllib.parse
+                            raw_url = str(cargs.get("url", "")).strip()
+                            parsed = urllib.parse.urlparse(raw_url)
+                            if parsed.scheme in ("http", "https") and parsed.netloc:
+                                subprocess.Popen(["xdg-open", raw_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                cmd_res["opened"] = raw_url
+                            else:
+                                cmd_status, cmd_res = "failed", {"error": "only http/https URLs permitted"}
+                        elif cname == "open_app":
+                            ok_app, msg_app = _safe_open_app(str(cargs.get("app", "")))
+                            cmd_status = "succeeded" if ok_app else "failed"
+                            cmd_res["detail"] = msg_app
+                        elif cname == "clipboard_set":
+                            import shutil
+                            txt = str(cargs.get("text", ""))[:4000]
+                            clip = shutil.which("wl-copy") or shutil.which("xclip")
+                            if clip:
+                                argv = [clip] if clip.endswith("wl-copy") else [clip, "-selection", "clipboard"]
+                                subprocess.run(argv, input=txt.encode("utf-8"), check=False, timeout=5)
+                                cmd_res["clipboard"] = len(txt)
+                            else:
+                                cmd_status, cmd_res = "failed", {"error": "no clipboard utility (wl-copy/xclip)"}
+                        elif cname in ("refresh_telemetry", "location_ping"):
                             wake_on = read_wake_enabled()
-                            caps = ["wake_word:" + ("on" if wake_on else "off"), "voice_card"] + ([] if paused() else ["desktop_control", "portal_required"])
+                            caps = ["wake_word:" + ("on" if wake_on else "off"), "voice_card", "commands", "open_url", "open_app", "notifications"] + ([] if paused() else ["desktop_control", "portal_required"])
                             api_json(
                                 self.coord_url,
                                 self.token,
@@ -217,7 +343,7 @@ class FridayPcAgent:
                                 "/v1/devices/self/telemetry",
                                 {
                                     "device_id": self.worker_id,
-                                    "display_name": "Ajay's Linux Laptop",
+                                    "display_name": os.environ.get("FRIDAY_DEVICE_NAME", "Ajay's Linux Laptop"),
                                     "platform": "linux",
                                     "mode": "remote_ready",
                                     "capabilities": caps,
@@ -225,7 +351,7 @@ class FridayPcAgent:
                                         {
                                             "category": "summary",
                                             "granted": True,
-                                            "payload": {"wake_enabled": wake_on, "voice_card_active": self._voice_card_active()},
+                                            "payload": _pc_summary(wake_on, self._voice_card_active()),
                                         }
                                     ],
                                 },
@@ -236,7 +362,7 @@ class FridayPcAgent:
                                 self.token,
                                 "POST",
                                 f"/v1/devices/self/commands/{cid}/ack",
-                                {"status": "succeeded", "result": {"wake_enabled": read_wake_enabled()}},
+                                {"status": cmd_status, "result": cmd_res},
                             )
             except Exception:
                 pass
@@ -253,7 +379,14 @@ class FridayPcAgent:
             pass
         prompt = str(payload.get("prompt") or claimed.get("operation") or "").strip()
 
-        agent_script = str(REPO_ROOT / "workers" / "jobs" / "vision_desktop_agent.py")
+        self_dir = Path(__file__).resolve().parent
+        agent_share = Path.home() / ".local" / "share" / "friday-agent"
+        agent_script = _resolve_script(
+            REPO_ROOT / "workers" / "jobs" / "vision_desktop_agent.py",
+            agent_share / "vision_desktop_agent.py",
+            self_dir / "vision_desktop_agent.py",
+        )
+        run_cwd = str(REPO_ROOT if REPO_ROOT.is_dir() else agent_share)
         env = dict(os.environ)
         env["FRIDAY_WORKER_GENERATION"] = str(gen)
         env["FRIDAY_WORKER_ID"] = self.worker_id
@@ -270,7 +403,7 @@ class FridayPcAgent:
         proc = subprocess.Popen(
             ["python3", agent_script, "--coord-url", self.coord_url, "--task-id", task_id, "--prompt", prompt],
             env=env,
-            cwd=str(REPO_ROOT),
+            cwd=run_cwd,
         )
         # The old 25 s sleep left children running after Stop or a lost lease.
         try:

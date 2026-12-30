@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 from desk_camera import Camera
 from desk_board import draw
-from desk_gestures import Hand, Practice, Pointer, Reach, REACH, decode
+from desk_gestures import Hand, OsPointerBridge, Practice, Pointer, Reach, REACH, decode
 from desk_hands import Landmarker, FRAME, LocalHands, PREVIEW_SIZE, live_preview
 from desk_practice import Gestures
 
@@ -592,3 +592,52 @@ class PipelineTest(unittest.TestCase):
             g.paint(ctx,720,350,0)
         self.assertEqual(len(g.ages),1)
         self.assertAlmostEqual(g.ages[0],60)
+
+    def test_os_pointer_bridge_moves_clicks_drags_and_releases_on_close(self):
+        portal = Mock()
+        portal.open.return_value = {"eDP-1": {"stream_path": 77, "logical_w": 1536, "logical_h": 864}}
+        bridge = OsPointerBridge(portal_factory=lambda _check: portal)
+        bridge.open([{"connector": "eDP-1", "logical_w": 1536, "logical_h": 864}], lambda: None)
+        bridge.move("eDP-1", (0.5, 0.25))
+        stream, mx, my = portal.move.call_args.args
+        self.assertEqual(stream, 77)
+        self.assertAlmostEqual(mx, 0.5 * 1535)
+        self.assertAlmostEqual(my, 0.25 * 863)
+        bridge.set_drag(True)
+        portal.send.assert_called_with("button", OsPointerBridge.BTN_LEFT, True)
+        bridge.scroll(0.03)
+        portal.scroll.assert_called_with(1)
+        bridge.close()
+        portal.send.assert_called_with("button", OsPointerBridge.BTN_LEFT, False)
+        portal.close.assert_called_once()
+        self.assertFalse(bridge.active)
+
+    def test_auto_rearms_after_brief_hand_loss_but_not_after_palm_pause(self):
+        g = self.practice_panel()
+        g.worker = Mock()
+        g.timer = 1
+        g.keyboard = False
+        g.delay.get_value.return_value = .7
+        g.layout.screens = []
+        g.stamp = 5.0
+        with patch("desk_practice.time.monotonic", return_value=5.0):
+            g.accept_after = 0
+            g.arm()
+        g.stamp = 5.02
+        g.consume({"hands": [pose()], "width": 640, "ms": 15}, 5.03)
+        self.assertTrue(g.pointer.armed)
+        # Brief loss disarms safely for zero stale clicks, then auto-rearms when hand returns.
+        g.stamp = 5.40
+        g.consume({"hands": [], "width": 640, "ms": 15}, 5.45)
+        self.assertFalse(g.pointer.armed)
+        self.assertTrue(g.waiting_arm)
+        g.stamp = 5.50
+        g.consume({"hands": [pose()], "width": 640, "ms": 15}, 5.52)
+        self.assertTrue(g.pointer.armed)
+        # Deliberate open palm pause keeps gestures paused instead of auto-rearming.
+        for dt in range(10):
+            g.stamp += .10
+            g.consume({"hands": [pose("palm")], "width": 640, "ms": 15}, g.stamp + .02)
+        self.assertFalse(g.pointer.armed)
+        self.assertFalse(g.user_armed)
+        self.assertFalse(g.waiting_arm)

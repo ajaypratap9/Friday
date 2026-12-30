@@ -243,6 +243,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /install.ps1", s.handleInstallPowerShell)
 	s.mux.HandleFunc("GET /install/agent.py", s.handleInstallAgentScript)
 	s.mux.HandleFunc("GET /install/ca.crt", s.handleInstallCACert)
+	s.mux.HandleFunc("GET /install/linux-bundle.tar.gz", s.handleInstallLinuxBundle)
 
 	// Pairing claim, admin pre-provisioned login, and session refresh authenticate explicitly.
 	s.mux.HandleFunc("POST /v1/auth/login", s.handleAdminLogin)

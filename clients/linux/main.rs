@@ -210,7 +210,7 @@ fn run() -> Result<(), String> {
                 println!("  sha256:        {}", outcome.receipt.sha256);
             }
         }
-        "panel" => {
+        "panel" | "panel-session" => {
             let panel_script = workspace_root
                 .join("clients")
                 .join("linux")

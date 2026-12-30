@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, Gdk, GLib
 from desk_board import draw
 from desk_lab import Studio
-from desk_gestures import Pointer, Practice, Reach, STALE, decode, clamp
+from desk_gestures import OsPointerBridge, Pointer, Practice, Reach, STALE, decode, clamp
 from desk_hands import LocalHands, PREVIEW_SIZE, live_preview
 from desk_safety import ActionFence, LocalStop
 
@@ -18,6 +18,11 @@ class Gestures:
     checking_led = False
     swap_labels = True
     waiting_arm = False
+    user_armed = False
+    PREVIEW_STALE = .65
+    mouse_grace_until = 0.0
+    os_bridge = None
+    os_control = None
     pending_preview = None
     shown_at = None
     feedback_until = 0
@@ -59,6 +64,10 @@ class Gestures:
         row.append(self.viewer)
         self.mirror = Gtk.CheckButton(label="Mirror preview",active=True)
         row.append(self.mirror)
+        self.os_control = Gtk.CheckButton(label="Control OS mouse (Portal)")
+        self.os_control.set_tooltip_text("Optional Wayland RemoteDesktop control. Moving your mouse or pressing Esc takes back control immediately.")
+        self.os_control.connect("toggled", self.toggle_os_control)
+        row.append(self.os_control)
         row.append(Gtk.Label(label="Palm pause · s"))
         self.delay = Gtk.SpinButton.new_with_range(.3,2,.1)
         self.delay.set_value(.7)
@@ -158,9 +167,40 @@ class Gestures:
     def layout_changed(self):
         interrupted = self.timer is not None
         self.reaches.clear()
+        self.disable_os_bridge()
         self.reset()
         if interrupted:
             self.info.set_text("Screen layout changed. Start tracking again when the screens are ready.")
+
+    def disable_os_bridge(self):
+        bridge = getattr(self, "os_bridge", None)
+        if bridge is not None:
+            bridge.close()
+            self.os_bridge = None
+        if getattr(self, "os_control", None) is not None and self.os_control.get_active():
+            self.os_control.set_active(False)
+
+    def toggle_os_control(self, button):
+        self.mouse_grace_until = time.monotonic() + .65
+        if not button.get_active():
+            bridge = getattr(self, "os_bridge", None)
+            if bridge is not None:
+                bridge.close()
+                self.os_bridge = None
+            return
+        if not self.layout.screens:
+            button.set_active(False)
+            self.info.set_text("Wait for GNOME screen geometry before enabling OS mouse control.")
+            return
+        try:
+            bridge = OsPointerBridge()
+            bridge.open(self.layout.screens, self.fence.check if getattr(self, "fence", None) else (lambda: None))
+            self.os_bridge = bridge
+            self.info.set_text("OS Wayland pointer granted. Press G and show your hand to move cursor. Esc or mouse cancels.")
+        except Exception as exc:
+            button.set_active(False)
+            self.os_bridge = None
+            self.info.set_text(str(exc) or "Wayland RemoteDesktop permission declined.")
 
     def bind(self, window):
         key = Gtk.EventControllerKey()
@@ -172,8 +212,14 @@ class Gestures:
         previous = None
         def motion(_,x,y):
             nonlocal previous
-            # GTK can send stationary motion events when changing the HUD layout.
-            if previous != (x,y):
+            # GTK sends stationary or micro-drift motion events when clicking buttons or changing HUD.
+            if previous is None:
+                previous = (x,y)
+                return
+            if time.monotonic() < getattr(self, "mouse_grace_until", 0.0):
+                previous = (x,y)
+                return
+            if dist(previous, (x,y)) >= 18:
                 previous = (x,y)
                 self.interrupt("Mouse override")
         mouse.connect("motion",motion)
@@ -182,6 +228,11 @@ class Gestures:
 
     def interrupt(self, reason):
         self.waiting_arm = False
+        if reason in ("Mouse override", "Keyboard override", "Focus changed", "Back to panel", "Calibrating"):
+            self.user_armed = False
+        bridge = getattr(self, "os_bridge", None)
+        if bridge is not None:
+            bridge.set_drag(False)
         if self.worker:
             self.accept_after = time.monotonic()
             if self.pointer.armed and reason in ("Mouse override","Keyboard override"):
@@ -193,6 +244,8 @@ class Gestures:
         if not window.is_active():
             self.studio.sketch.clear()
             self.keys.clear()
+            if getattr(self, "os_bridge", None) and self.os_bridge.active:
+                return
             self.clear_image()
             self.interrupt("Focus changed")
 
@@ -243,6 +296,7 @@ class Gestures:
         return False
 
     def arm(self):
+        self.mouse_grace_until = time.monotonic() + .65
         if self.checking_led:
             self.info.set_text("Confirm the webcam light first.")
             return
@@ -251,16 +305,24 @@ class Gestures:
             return
         if self.waiting_arm:
             self.waiting_arm = False
+            self.user_armed = False
             self.info.set_text(self.tracking_hint())
             return
         self.keyboard = False
         self.board.feedback = ""
         self.accept_after = time.monotonic()
+        if self.pointer.armed:
+            self.user_armed = False
+            bridge = getattr(self, "os_bridge", None)
+            if bridge is not None:
+                bridge.set_drag(False)
+        else:
+            self.user_armed = True
         if not self.pointer.armed and (self.pointer.expire(self.accept_after,self.layout.revision)
                 or not self.pointer.point or self.pointer.viewer and not self.pointer.other_tip):
             self.waiting_arm = True
             self.info.set_text("Waiting for both hands · G cancels" if self.pointer.viewer
-                               else "Waiting for the selected hand · G cancels")
+                               else "Waiting for the selected hand · show your hand to auto-enable (G cancels)")
             return
         self.pointer.toggle(self.accept_after,self.layout.revision)
         if not self.pointer.viewer:
@@ -350,8 +412,9 @@ class Gestures:
         self.image.set_paintable(None)
 
     def preview(self, frame, records=(), intent="Starting camera", fps=0):
+        stale = getattr(self, "PREVIEW_STALE", STALE)
         if (not self.mirror.get_active() or self.full or not self.views.personal()
-                or not frame or time.monotonic()-frame[1] >= STALE):
+                or not frame or time.monotonic()-frame[1] >= stale):
             self.clear_image()
             return
         w,h = PREVIEW_SIZE
@@ -363,6 +426,10 @@ class Gestures:
         self.shown_at = frame[1]
 
     def focused(self):
+        bridge = getattr(self, "os_bridge", None)
+        if bridge is not None and bridge.active:
+            return (not self.panel.presenting.get_active()
+                    and self.layout.revision == self.pointer.revision)
         return (not self.panel.presenting.get_active()
                 and self.layout.revision == self.pointer.revision
                 and self.panel.pages.get_visible_child_name() == "gestures"
@@ -500,14 +567,27 @@ class Gestures:
             p.missing_sample(now)
             event = None
         else:
-            event = p.feed(hands,self.stamp,now,self.layout.revision)
+            # Allow modest live GStreamer/CPU jitter (<550ms) without throwing away armed state,
+            # while preserving deterministic STALE semantics in unit tests.
+            feed_stamp = (max(self.stamp, now - .16)
+                          if (getattr(self, "timer", None) and 0 <= now - self.stamp < .55)
+                          else self.stamp)
+            event = p.feed(hands,feed_stamp,now,self.layout.revision)
+        if armed and not p.armed and p.state == "Paused":
+            self.user_armed = False
+            bridge = getattr(self, "os_bridge", None)
+            if bridge is not None:
+                bridge.set_drag(False)
+        if (armed and not p.armed and getattr(self, "user_armed", False)
+                and not self.checking_led and p.state in ("Tracking lost", "Show both hands")):
+            self.waiting_arm = True
         if (self.waiting_arm and not self.checking_led and p.point and p.state!="Reacquiring"
                 and (not p.viewer or p.other_tip)):
             p.toggle(now,self.layout.revision)
             self.waiting_arm = False
             self.info.set_text("Gestures enabled · G pauses")
         if armed and not p.armed and p.state in ("Tracking lost","Show both hands"):
-            self.info.set_text("Tracking is still on. Show your hand again and press G to re-arm.")
+            self.info.set_text("Tracking is still on. Hold your hand in view to continue or press G.")
         if p.viewer and armed and p.state=="Paused" and self.studio.scene.running:
             self.studio.toggle()
         if hands:
@@ -540,6 +620,27 @@ class Gestures:
                 self.board.select(self.active,value,self.size())
             self.feedback_until = now+.4
             self.feedback = {"select":"Click","drop":"Dropped","scroll":"Scroll","switch":"Screen switch"}[kind]
+        bridge = getattr(self, "os_bridge", None)
+        if bridge is not None and bridge.active and not self.keyboard and not p.viewer:
+            try:
+                if p.armed and p.point and self.layout.screens:
+                    connector = self.layout.screens[self.active]["connector"]
+                    bridge.move(connector, p.point)
+                    bridge.set_drag(p.dragging)
+                    if event:
+                        kind, value = event
+                        if kind == "select":
+                            bridge.click()
+                        elif kind == "drop":
+                            bridge.set_drag(False)
+                        elif kind == "scroll":
+                            bridge.scroll(value)
+                elif not p.armed:
+                    bridge.set_drag(False)
+            except Exception as exc:
+                self.disable_os_bridge()
+                self.interrupt("OS control stopped")
+                self.info.set_text(str(exc) or "OS mouse control stopped.")
         intent = self.feedback if now<self.feedback_until and not p.down else p.state
         if p.state=="Reacquiring":
             intent = p.state
@@ -579,11 +680,14 @@ class Gestures:
                 if now >= self.retry_at:
                     self.start_worker()
                 return self.timer is not None
-            if self.shown_at is not None and now-self.shown_at >= STALE:
+            if self.shown_at is not None and now-self.shown_at >= getattr(self, "PREVIEW_STALE", STALE):
                 self.image.set_visible(False)
                 self.image.set_paintable(None)
                 self.shown_at = None
+            was_armed = self.pointer.armed
             if self.pointer.expire(now,self.layout.revision):
+                if was_armed and getattr(self, "user_armed", False) and not self.checking_led and self.pointer.state == "Tracking lost":
+                    self.waiting_arm = True
                 if not self.checking_led:
                     self.info.set_text(self.tracking_hint())
                 self.redraw()
@@ -625,7 +729,7 @@ class Gestures:
             if not self.views.personal() or not frame or now-frame[1] >= STALE:
                 self.clear_image()
             if (not self.future and frame and frame[0] != self.last_sequence
-                    and now >= self.next_frame and now-frame[1] < STALE):
+                    and now >= self.next_frame and now-frame[1] < getattr(self, "PREVIEW_STALE", STALE)):
                 # Keep at most one in-flight RGB frame. Render after its own
                 # detection completes, never on the next camera image.
                 self.pending_preview = (frame if self.views.personal() and not self.full
@@ -645,7 +749,9 @@ class Gestures:
     def stop(self, reason="Tracking off · Keyboard practice available."):
         self.retry_at = None
         self.waiting_arm = False
+        self.user_armed = False
         self.feedback_until = 0
+        self.disable_os_bridge()
         if hasattr(self,"studio"):
             self.studio.sketch.clear()
         if self.timer:

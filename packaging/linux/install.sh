@@ -26,11 +26,14 @@ if [[ -n "$BIN_SRC" && -x "$BIN_SRC" ]]; then
   install -m 0755 "$BIN_SRC" "$PREFIX/bin/friday-linux"
 elif [[ -x "$REPO_ROOT/clients/linux/target/debug/friday-linux" ]]; then
   install -m 0755 "$REPO_ROOT/clients/linux/target/debug/friday-linux" "$PREFIX/bin/friday-linux"
+elif [[ -z "$DEST_ROOT" ]]; then
+  echo "Build friday-linux first or supply --bin-src. Existing programs preserved." >&2
+  exit 1
 else
   install -m 0755 <(printf '#!/usr/bin/env sh\necho "friday-linux stub installed clean"\n') "$PREFIX/bin/friday-linux"
 fi
 
-for module in desk_probe desk_camera desk_power desk_mode desk_safety desk_arrival desk_audio desk_presence desk_displays desk_map desk_screens desk_board desk_lab desk_studio desk_export desk_research desk_practice desk_hands desk_gestures desk_apps desk_input desk_controls desk_tasks desk_dashboard desk_portal; do
+for module in desk_probe desk_camera desk_power desk_mode desk_safety desk_arrival desk_faces desk_audio desk_presence desk_displays desk_map desk_screens desk_board desk_lab desk_studio desk_export desk_research desk_practice desk_hands desk_gestures desk_apps desk_input desk_controls desk_tasks desk_dashboard desk_web_api desk_portal desk_release; do
   install -m 0644 "$REPO_ROOT/clients/linux/scripts/$module.py" "$PREFIX/bin/$module.py"
 done
 for asset in desk_dashboard.html desk_friends.html; do
@@ -45,6 +48,7 @@ install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday-setup-hands" "$PREFIX/b
 install -m 0755 "$REPO_ROOT/clients/linux/scripts/panel_gtk4.py" "$PREFIX/bin/friday-panel"
 install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday_pc_agent.py" "$PREFIX/bin/friday-pc-agent"
 install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday_voice_card.py" "$PREFIX/bin/friday-voice-card"
+install -m 0644 "$REPO_ROOT/packaging/linux/friday-admin.desktop" "$PREFIX/share/applications/friday-admin.desktop"
 install -m 0644 "$REPO_ROOT/packaging/linux/friday-assistant.desktop" "$PREFIX/share/applications/friday-assistant.desktop"
 install -m 0644 "$REPO_ROOT/packaging/linux/friday-wake-toggle.desktop" "$PREFIX/share/applications/friday-wake-toggle.desktop"
 install -m 0644 "$REPO_ROOT/packaging/linux/friday-user.service" "$PREFIX/lib/systemd/user/friday-user.service"
@@ -59,11 +63,13 @@ if [[ -z "$DEST_ROOT" ]]; then
 fi
 
 # Write non-secret runtime defaults (never copy .env API keys into package dirs)
+if [[ ! -e "$CONF_DIR/ai-mode.env" ]]; then
 cat >"$CONF_DIR/ai-mode.env" <<'EOF'
 FRIDAY_AI_ENABLED=1
 FRIDAY_COORD_URL=https://43.204.217.190:18443
 FRIDAY_COORDINATOR_URL=https://43.204.217.190:18443
 EOF
+fi
 
 echo "INSTALLED_PREFIX=$PREFIX"
 echo "DATA_DIR=$DATA_DIR"

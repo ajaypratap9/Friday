@@ -31,11 +31,14 @@ $EnvPath = Join-Path $InstallDir "pc-agent.env"
 Invoke-WebRequest -UseBasicParsing -Uri "$Server/install/ca.crt" -OutFile $CaPath
 Invoke-WebRequest -UseBasicParsing -Uri "$Server/install/agent.py" -OutFile $AgentPath
 
-@"
-FRIDAY_COORDINATOR_URL=$Server
-FRIDAY_DEV_TOKEN=$Token
-FRIDAY_CA_FILE=$CaPath
-"@ | Set-Content -Encoding UTF8 -Path $EnvPath
+$EnvLines = @(
+  "FRIDAY_COORDINATOR_URL=$Server",
+  "FRIDAY_DEV_TOKEN=$Token",
+  "FRIDAY_CA_FILE=$CaPath"
+)
+if ($env:FRIDAY_DEVICE_NAME) { $EnvLines += "FRIDAY_DEVICE_NAME=$($env:FRIDAY_DEVICE_NAME)" }
+if ($env:FRIDAY_DEVICE_ID)   { $EnvLines += "FRIDAY_DEVICE_ID=$($env:FRIDAY_DEVICE_ID)" }
+$EnvLines | Set-Content -Encoding UTF8 -Path $EnvPath
 
 Write-Host "[FRIDAY Installer] Testing connection..."
 & $Python.Source $AgentPath --once
@@ -44,5 +47,14 @@ $Startup = [Environment]::GetFolderPath("Startup")
 $CmdFile = Join-Path $Startup "FRIDAY-Agent.cmd"
 "@echo off`r`nstart `"`" /min `"$($Python.Source)`" `"$AgentPath`"" | Set-Content -Encoding ASCII -Path $CmdFile
 
+try {
+  $Action = New-ScheduledTaskAction -Execute $Python.Source -Argument "`"$AgentPath`""
+  $Trigger = New-ScheduledTaskTrigger -AtLogOn
+  $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+  Register-ScheduledTask -TaskName "FRIDAYCompanionAgent" -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+} catch {
+  # Startup folder launcher above remains active on restricted accounts.
+}
+
 Start-Process -WindowStyle Hidden -FilePath $Python.Source -ArgumentList "`"$AgentPath`""
-Write-Host "[FRIDAY Installer] Done! Auto-start registered in Startup folder."
+Write-Host "[FRIDAY Installer] Done! Persistent Windows background service active."

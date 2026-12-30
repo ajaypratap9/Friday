@@ -52,9 +52,15 @@ def live_preview(rgb, records, swap, selected, intent, fps):
         cv2.putText(image,f"{side} {score:.0%}",(x+4,y),0,.43,tone,1,aa)
         gap = math.hypot((points[8][0]-points[4][0])*640,(points[8][1]-points[4][1])*480)
         gaps.append(f"{side[0]} gap {gap:.0f}px")
+        if side == selected:
+            # Visual thumb reticle & pinch proximity ring without overwriting coords[8].
+            thumb = coords[4]
+            cv2.circle(image, thumb, 7, (255, 200, 90) if gap < 36 else white, 1, aa)
     image[:25] //= 4
     image[-23:] //= 4
-    cv2.putText(image,intent[:34],(8,17),0,.46,white,1,aa)
+    upper = intent.upper()
+    badge = (112, 225, 205) if any(k in upper for k in ("MOVE", "PINCH", "DRAG", "CLICK", "SCROLL", "SWITCH")) else white
+    cv2.putText(image,intent[:34],(8,17),0,.46,badge,1,aa)
     cv2.putText(image,f"{fps:.0f} FPS",(w-68,17),0,.43,mint,1,aa)
     cv2.putText(image,"    ".join(gaps) or "Show your hand",(8,h-7),0,.43,white,1,aa)
     return image
@@ -102,9 +108,14 @@ class LocalHands:
     def __init__(self, viewer):
         if not PYTHON.is_file() or not MODEL.is_file():
             raise FileNotFoundError("Run friday-setup-hands first")
+        env = dict(os.environ)
+        env.setdefault("GLOG_minloglevel", "2")
+        env.setdefault("ABSL_MIN_LOG_LEVEL", "2")
+        env.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
         self.proc = subprocess.Popen([str(PYTHON), "-I", "-u", str(Path(__file__).resolve()),
                                       "viewer" if viewer else "pointer"],
-                                     stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=env)
 
     def receive(self):
         line = self.proc.stdout.readline(16384)
