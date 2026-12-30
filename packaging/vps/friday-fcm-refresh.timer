@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh FRIDAY FCM OAuth2 access token every 45 minutes
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=45min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

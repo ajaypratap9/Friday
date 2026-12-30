@@ -235,6 +235,9 @@ func (s *Server) BeginShutdown() {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /admin", s.handleAdminWebIndex)
+	s.mux.HandleFunc("GET /admin/", s.handleAdminWebIndex)
+	s.mux.HandleFunc("GET /admin/assets/{name}", s.handleAdminWebAsset)
 
 	// Pairing claim, admin pre-provisioned login, and session refresh authenticate explicitly.
 	s.mux.HandleFunc("POST /v1/auth/login", s.handleAdminLogin)
@@ -323,6 +326,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/frame", s.requireAuthWithRole(s.handlePostTakeoverFrame))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/input", s.requireAuthWithRole(s.handlePostTakeoverInput))
 	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover/inputs", s.requireAuthWithRole(s.handleConsumeTakeoverInputs))
+	s.mux.HandleFunc("GET /v1/desk/history", s.requireAdmin(s.handleDeskHistory))
 	s.mux.HandleFunc("GET /v1/desk/overview", s.requireAdmin(s.handleDeskOverview))
 	s.mux.HandleFunc("GET /v1/desk/tasks", s.requireAdmin(s.handleDeskTasks))
 	s.mux.HandleFunc("POST /v1/desk/reference", s.requireAdmin(s.handleDeskReference))

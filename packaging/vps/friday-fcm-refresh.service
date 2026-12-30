@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh FRIDAY FCM HTTP v1 OAuth2 access token
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=friday
+Group=friday
+ExecStart=/usr/bin/python3 /opt/friday/packaging/vps/refresh-fcm-token.py --sa-file /etc/friday/fcm-sa.json --out-file /etc/friday/fcm-access-token
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/friday

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FRIDAY Admin Console</title>
+  <link rel="stylesheet" href="/admin/assets/app.css">
+</head>
+<body>
+  <div id="login-view" class="login-shell">
+    <form id="login-form" class="login-card" autocomplete="off">
+      <div class="brand-row">
+        <div class="brand-dot" aria-hidden="true">F</div>
+        <div>
+          <h1>FRIDAY Admin</h1>
+          <p class="muted">Coordinator &amp; Device Control Plane</p>
+        </div>
+      </div>
+      <label class="field">
+        <span>Admin Username</span>
+        <input id="login-user" name="username" type="text" required placeholder="ajaypratap" autocomplete="username">
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input id="login-pass" name="password" type="password" required placeholder="Enter password" autocomplete="current-password">
+      </label>
+      <p id="login-error" class="error-text" hidden></p>
+      <button id="login-submit" type="submit" class="btn btn-primary btn-block">Sign In to Console</button>
+      <p class="hint">Restricted to Admin accounts. Teammate logins are blocked.</p>
+    </form>
+  </div>
+
+  <div id="app-shell" class="app-shell" hidden>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-dot" aria-hidden="true">F</div>
+        <div>
+          <strong>FRIDAY</strong>
+          <small class="muted">Admin Console</small>
+        </div>
+      </div>
+      <nav id="nav-tabs" class="nav-list" aria-label="Admin sections"></nav>
+      <div class="sidebar-footer">
+        <div class="account-meta">
+          <strong id="acct-name">Admin</strong>
+          <small id="acct-user" class="muted">admin</small>
+        </div>
+        <button id="btn-logout" type="button" class="btn btn-outline btn-sm">Sign Out</button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-menu" type="button" class="btn btn-ghost btn-sm mobile-only" aria-label="Toggle menu">Menu</button>
+          <h2 id="page-title">Overview</h2>
+        </div>
+        <div class="topbar-right">
+          <span id="sync-status" class="pill pill-neutral">Ready</span>
+          <button id="btn-refresh" type="button" class="btn btn-outline btn-sm">Refresh</button>
+        </div>
+      </header>
+
+      <div id="toast-bar" class="toast-bar" hidden></div>
+
+      <main id="content" class="content" aria-live="polite"></main>
+    </div>
+  </div>
+
+  <dialog id="confirm-dialog" class="confirm-dialog">
+    <h3 id="confirm-title">Confirm Action</h3>
+    <p id="confirm-body" class="muted"></p>
+    <div class="dialog-actions">
+      <button id="confirm-cancel" type="button" class="btn btn-outline">Cancel</button>
+      <button id="confirm-ok" type="button" class="btn btn-danger">Confirm</button>
+    </div>
+  </dialog>
+
+  <script src="/admin/assets/app.js"></script>
+</body>
+</html>
