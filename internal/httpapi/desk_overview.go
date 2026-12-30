@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/ajay/friday/internal/devices"
 )
@@ -109,4 +110,23 @@ func (s *Server) handleDeskOverview(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 	writeJSON(w, 200, map[string]any{"devices": list, "jobs": jobs, "approvals": jobs["waiting_approval"], "calls": history, "locations": fixes, "now": now})
+}
+
+// Only return the recent personal desk thread, never the whole account snapshot.
+func (s *Server) handleDeskHistory(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	rows, err := s.chatSvc.ListThreadMessages(r.Context(), owner, "thread-desk", 40)
+	if err != nil {
+		writeErr(w, 503, "DESK_HISTORY", "Desk history unavailable")
+		return
+	}
+	type turn struct {
+		AI   bool   `json:"ai"`
+		Text string `json:"text"`
+	}
+	out := make([]turn, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, turn{AI: strings.HasPrefix(row.SenderDevice, "friday-ai"), Text: row.Body})
+	}
+	writeJSON(w, 200, map[string]any{"messages": out})
 }
