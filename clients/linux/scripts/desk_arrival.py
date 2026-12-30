@@ -130,6 +130,7 @@ class Arrival:
         self.private = False
         self.was_locked = True
         self.disabled = False
+        self.recognized_person = None
 
     def enable(self, enabled):
         if enabled:
@@ -232,13 +233,33 @@ class Arrival:
             self.stop()
         if arrival and not enrolling:
             _, personal = arrival
+            self.recognized_person = None
             self.message = "Welcome back. Continue karein?"
             if self.presentation:
                 self.message += " · Silent card · presentation"
             else:
                 use_name = personal and not self.desk.locked
-                self.queue("Welcome back, Ajay. Continue karein?" if use_name else self.message,
-                           "named" if use_name else "generic")
+                if use_name:
+                    self.recognized_person = {"username": "ajaypratap", "display_name": "Ajay", "role": "admin", "auth_bypass": False}
+                    self.queue("Welcome back, Ajay. Continue karein?", "named")
+                elif not self.desk.locked and count == 1:
+                    greeting_text = self.message
+                    kind = "generic"
+                    try:
+                        import numpy as np
+                        from desk_faces import FaceRoleRegistry
+                        arr = np.frombuffer(pixels, dtype=np.uint8).reshape((240, 320))
+                        hit = FaceRoleRegistry().identify(arr)
+                        if hit.get("matched"):
+                            self.recognized_person = hit
+                            greeting_text = hit["greeting"]
+                            self.message = greeting_text
+                            kind = "named"
+                    except Exception:
+                        pass
+                    self.queue(greeting_text, kind)
+                else:
+                    self.queue(self.message, "generic")
 
     def tick(self, display_ok=False):
         d = self.desk

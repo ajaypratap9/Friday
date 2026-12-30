@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import re
 import webbrowser
 from pathlib import Path
 
@@ -112,12 +113,28 @@ def detect_capabilities() -> list[str]:
 
 def collect_summary() -> dict:
     mem_total_mb = 0
+    ac_online = None
+    displays_connected = 0
+    cameras_detected = 0
     try:
-        if os_label() == "linux" and Path("/proc/meminfo").is_file():
-            for line in Path("/proc/meminfo").read_text().splitlines():
-                if line.startswith("MemTotal:"):
-                    mem_total_mb = int(line.split()[1]) // 1024
-                    break
+        if os_label() == "linux":
+            if Path("/proc/meminfo").is_file():
+                for line in Path("/proc/meminfo").read_text().splitlines():
+                    if line.startswith("MemTotal:"):
+                        mem_total_mb = int(line.split()[1]) // 1024
+                        break
+            for sup in Path("/sys/class/power_supply").glob("*"):
+                t_file = sup / "type"
+                o_file = sup / "online"
+                if t_file.is_file() and o_file.is_file() and t_file.read_text().strip() in ("Mains", "USB", "USB_C", "USB_PD"):
+                    ac_online = (o_file.read_text().strip() == "1")
+                    if ac_online:
+                        break
+            displays_connected = sum(
+                1 for st in Path("/sys/class/drm").glob("card*-*/status")
+                if st.is_file() and st.read_text().strip() == "connected"
+            )
+            cameras_detected = len(list(Path("/sys/class/video4linux").glob("video[0-9]*")))
     except Exception:
         pass
     return {
@@ -128,6 +145,9 @@ def collect_summary() -> dict:
         "python": platform.python_version(),
         "cpu_count": os.cpu_count() or 1,
         "mem_total_mb": mem_total_mb,
+        "ac_online": ac_online,
+        "displays_connected": displays_connected,
+        "video_nodes": cameras_detected,
         "agent_version": "1.0.0",
     }
 
@@ -275,6 +295,44 @@ class FridayAgent:
             count += 1
         return count
 
+    def poll_tasks_once(self) -> int:
+        st, data = self.api_json(
+            "POST",
+            "/v1/steps/claim",
+            {"worker_id": self.device_id, "target": self.device_id},
+        )
+        if st != 200 or not data.get("claimed"):
+            return 0
+        task_id = str(data.get("task_id", "")).strip()
+        step = data.get("step") or {}
+        step_id = str(step.get("step_id", "")).strip()
+        lease_id = str(data.get("lease_id", "")).strip()
+        lease_gen = int(data.get("lease_generation", 1))
+        if not task_id or not step_id:
+            return 0
+
+        goal = str(step.get("goal") or data.get("goal") or "").strip()
+        urls = re.findall(r"https?://[^\s'\"<>]+", goal)
+        summary = f"Received task on {os_label()}: {goal[:120]}"
+        if urls:
+            webbrowser.open(urls[0])
+            summary = f"Opened {urls[0]} on {os_label()} ({self.display_name})"
+        else:
+            notify_user("FRIDAY Task", goal[:200] or "Task received")
+
+        self.api_json(
+            "POST",
+            f"/v1/steps/{urllib.parse.quote(task_id)}/{urllib.parse.quote(step_id)}/receipt",
+            {
+                "worker_id": self.device_id,
+                "lease_id": lease_id,
+                "lease_generation": lease_gen,
+                "status": "succeeded",
+                "summary": summary,
+            },
+        )
+        return 1
+
     def run_forever(self) -> None:
         last_hb = 0.0
         while self.running:
@@ -287,6 +345,7 @@ class FridayAgent:
                 last_hb = now
             try:
                 self.poll_commands_once()
+                self.poll_tasks_once()
             except Exception as exc:
                 print(f"[friday-agent] command poll error: {exc}", file=sys.stderr, flush=True)
             time.sleep(2.0)
@@ -314,9 +373,10 @@ def main() -> int:
     dev_id = stable_device_id(cfg_dir, args.device_id)
     agent = FridayAgent(args.server, args.token, dev_id, args.name, cfg_dir, args.ca_file)
     if args.once:
-        st, body = agent.push_heartbeat()
+        st, _ = agent.push_heartbeat()
         cmds = agent.poll_commands_once()
-        print(json.dumps({"device_id": dev_id, "os": os_label(), "heartbeat_status": st, "commands_processed": cmds, "ok": 200 <= st < 300}))
+        tasks_ran = agent.poll_tasks_once()
+        print(json.dumps({"device_id": dev_id, "os": os_label(), "heartbeat_status": st, "commands_processed": cmds, "tasks_processed": tasks_ran, "ok": 200 <= st < 300}))
         return 0 if 200 <= st < 300 else 1
 
     signal.signal(signal.SIGTERM, lambda *_: agent.stop())

@@ -132,8 +132,29 @@ def probe(root: Path = Path("/sys/class"), dev: Path = Path("/dev"),
         hints.append("Check webcam visibility in the host session and the hardware privacy switch.")
     elif any(n["file_access"] != "readable" for c in cams for n in c["nodes"]):
         hints.append("Check device access and camera privacy settings locally. No access requested by this check.")
-    locked, idle = (run("loginctl", "show-session", "self", "-p", key, "--value")
+    sid = os.getenv("XDG_SESSION_ID") or "self"
+    locked, idle = (run("loginctl", "show-session", sid, "-p", key, "--value")
                     for key in ("LockedHint", "IdleHint"))
+    if locked not in ("yes", "no") or idle not in ("yes", "no"):
+        listed = run("loginctl", "list-sessions", "--no-legend") or ""
+        uid_str = str(os.getuid())
+        resolved_sid = ""
+        for line in listed.splitlines():
+            parts = line.split()
+            if len(parts) >= 6 and parts[1] == uid_str and parts[3] != "-" and parts[5] == "user":
+                resolved_sid = parts[0]
+                break
+        if resolved_sid:
+            locked, idle = (run("loginctl", "show-session", resolved_sid, "-p", key, "--value")
+                            for key in ("LockedHint", "IdleHint"))
+    if locked not in ("yes", "no"):
+        gs = run("gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
+                 "--object-path", "/org/gnome/ScreenSaver", "--method",
+                 "org.gnome.ScreenSaver.GetActive") or ""
+        if "true" in gs:
+            locked = "yes"
+        elif "false" in gs:
+            locked = "no"
     if locked not in ("yes", "no") or idle not in ("yes", "no"):
         hints.append("Check logind in the local graphical session for idle and lock state.")
 

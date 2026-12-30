@@ -225,3 +225,23 @@ class ArrivalTest(unittest.TestCase):
         with wave.open(io.BytesIO(data)) as wav:
             self.assertGreater(wav.getnframes(),wav.getframerate())
             self.assertTrue(any(wav.readframes(wav.getnframes())))
+
+    def test_multi_role_teammate_face_greeting_without_auth_bypass(self):
+        import numpy as np
+        from desk_faces import FaceRoleRegistry
+        img = np.random.default_rng(77).integers(30, 210, (240, 320), dtype=np.uint8)
+        FaceRoleRegistry().enroll_hint("devkumar", "Dev Kumar", "teammate", img)
+        self.a.detector = self.detector
+        self.detector.detect.return_value = (1, False, None)
+        for seq in range(1, 7):
+            self.now += 0.35
+            self.d.camera.latest = (seq, self.now, img.tobytes())
+            self.a.tick(True)
+        if self.a.pending:
+            self.a.pending[0].result(timeout=2)
+            self.a.tick(True)
+        self.assertIsNotNone(self.a.recognized_person)
+        self.assertEqual(self.a.recognized_person["username"], "devkumar")
+        self.assertEqual(self.a.recognized_person["role"], "teammate")
+        self.assertFalse(self.a.recognized_person["auth_bypass"])
+        self.assertIn("Dev Kumar", self.a.message)

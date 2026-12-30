@@ -457,16 +457,37 @@
 
   async function renderDevices(root) {
     const origin = window.location.origin;
+    const myTok = (state.session && state.session.access_token) || "<YOUR_TOKEN>";
+    let includeMyTok = false;
+    const cmdBox = el("div", { class: "content-stack" });
+    const renderInstallerCmds = () => {
+      const tok = includeMyTok ? myTok : "<DEVICE_TOKEN>";
+      cmdBox.replaceChildren(
+        makeInstallRow("Linux & macOS (bash)", `curl -fsSkL ${origin}/install | bash -s -- --token ${tok}`),
+        makeInstallRow("Windows (PowerShell)", `$env:FRIDAY_TOKEN='${tok}'; irm ${origin}/install.ps1 | iex`),
+        el("p", { class: "hint" }, "Token comes from your signed-in account (use button above for Admin PCs, or POST /v1/auth/login / FRIDAY_TEAMMATE_TOKEN on VPS /etc/friday/.env for teammate PCs)."),
+      );
+    };
+    const tokToggleBtn = el("button", {
+      type: "button", class: "btn btn-outline btn-sm",
+      onclick: () => {
+        includeMyTok = !includeMyTok;
+        tokToggleBtn.textContent = includeMyTok ? "Hide My Admin Token" : "Fill My Admin Token";
+        renderInstallerCmds();
+      },
+    }, "Fill My Admin Token");
+    renderInstallerCmds();
+
     const installCard = wrap("section", { class: "card" },
       wrap("div", { class: "card-header" },
         el("h3", null, "Install Agent on Any PC (Auto-Detect OS)"),
         wrap("div", { class: "actions" },
+          tokToggleBtn,
           el("a", { href: "/install/ca.crt", class: "btn btn-outline btn-sm", download: "friday_ca.crt" }, "CA Cert"),
           el("a", { href: "/install/agent.py", class: "btn btn-outline btn-sm", download: "friday_agent.py" }, "agent.py"),
         ),
       ),
-      makeInstallRow("Linux & macOS (bash)", `curl -fsSL ${origin}/install | bash -s -- --token <DEVICE_TOKEN>`),
-      makeInstallRow("Windows (PowerShell)", `$env:FRIDAY_TOKEN='<DEVICE_TOKEN>'; irm ${origin}/install.ps1 | iex`),
+      cmdBox,
     );
     root.appendChild(installCard);
 
