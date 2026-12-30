@@ -1137,6 +1137,15 @@ fun FridayAdminShell(
                         statusNotice = if (enabled) "PC Wake Word ('Hey Friday') ON" else "PC Wake Word OFF"
                     }
                 },
+                showLocationShareControl = useLiveServer && !offlineMode,
+                locationShareSecondsLeft = shareLeft.toInt(),
+                onToggleLocationShare = { turnOn ->
+                    if (turnOn) {
+                        sharePermission.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    } else {
+                        changeSharing(false)
+                    }
+                },
                 onNewChat = {
                     messages = emptyList()
                     activeThreadId = "thread-${UUID.randomUUID().toString().take(8)}"
@@ -1176,15 +1185,6 @@ fun FridayAdminShell(
                 if (activeScreen != FridayScreen.BROWSER_LIVE && activeScreen != FridayScreen.DEVICE_DETAIL) {
                     Surface(color = PureWhite) {
                         Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
-                            if (useLiveServer && !offlineMode && (shareLeft > 0 || activeScreen == FridayScreen.CHAT)) {
-                                androidx.compose.material3.TextButton(onClick = {
-                                    if (shareLeft > 0) changeSharing(false)
-                                    else sharePermission.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
-                                }) {
-                                    Text(if (shareLeft > 0) "Stop location sharing · ${shareLeft}s left"
-                                        else "Share approximate location with admin · 15 min")
-                                }
-                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

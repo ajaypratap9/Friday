@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TaskAlt
@@ -87,6 +88,9 @@ fun SidebarDrawerContent(
     userScopes: UserScopes = session.scopes,
     pcWakeEnabled: Boolean = true,
     onTogglePcWake: (Boolean) -> Unit = {},
+    showLocationShareControl: Boolean = false,
+    locationShareSecondsLeft: Int = 0,
+    onToggleLocationShare: (Boolean) -> Unit = {},
     onNewChat: () -> Unit,
     onSelectScreen: (FridayScreen) -> Unit,
     onSelectThread: (String) -> Unit,
@@ -199,6 +203,44 @@ fun SidebarDrawerContent(
                         onCheckedChange = {
                             FridayHaptics.toggle(view)
                             onTogglePcWake(it)
+                        },
+                        colors = SwitchDefaults.colors(checkedTrackColor = MarvelRed),
+                        modifier = Modifier.scale(0.82f),
+                    )
+                }
+            }
+
+            if (showLocationShareControl) {
+                val sharingActive = locationShareSecondsLeft > 0
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(38.dp)
+                        .padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.LocationOn,
+                            contentDescription = null,
+                            tint = if (sharingActive) MarvelRed else InkMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = if (sharingActive) "Location (${locationShareSecondsLeft}s)" else "Share Location",
+                            color = if (sharingActive) MarvelDarkRed else InkBlack,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                    Switch(
+                        checked = sharingActive,
+                        onCheckedChange = { turnOn ->
+                            FridayHaptics.toggle(view)
+                            onToggleLocationShare(turnOn)
                         },
                         colors = SwitchDefaults.colors(checkedTrackColor = MarvelRed),
                         modifier = Modifier.scale(0.82f),
