@@ -238,6 +238,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /admin", s.handleAdminWebIndex)
 	s.mux.HandleFunc("GET /admin/", s.handleAdminWebIndex)
 	s.mux.HandleFunc("GET /admin/assets/{name}", s.handleAdminWebAsset)
+	s.mux.HandleFunc("GET /install", s.handleInstallScript)
+	s.mux.HandleFunc("GET /install.sh", s.handleInstallScript)
+	s.mux.HandleFunc("GET /install.ps1", s.handleInstallPowerShell)
+	s.mux.HandleFunc("GET /install/agent.py", s.handleInstallAgentScript)
+	s.mux.HandleFunc("GET /install/ca.crt", s.handleInstallCACert)
 
 	// Pairing claim, admin pre-provisioned login, and session refresh authenticate explicitly.
 	s.mux.HandleFunc("POST /v1/auth/login", s.handleAdminLogin)

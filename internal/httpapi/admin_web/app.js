@@ -177,6 +177,117 @@
     return wrap("div", { class: "table-wrap" }, tbl);
   }
 
+  function buildBarChart(entries, emptyText, colorClass) {
+    if (!entries.length) return el("p", { class: "muted" }, emptyText || "No data yet.");
+    const maxVal = Math.max(1, ...entries.map((e) => e[1]));
+    const box = el("div", { class: "chart-bars" });
+    for (const [label, count, tone] of entries) {
+      const pct = Math.max(4, Math.round((count / maxVal) * 100));
+      const fill = el("div", { class: "bar-fill " + (tone || colorClass || "") });
+      fill.style.width = pct + "%";
+      box.appendChild(wrap("div", { class: "bar-row" },
+        el("span", { class: "bar-label", title: String(label) }, label),
+        wrap("div", { class: "bar-track" }, fill),
+        el("span", { class: "bar-count" }, count),
+      ));
+    }
+    return box;
+  }
+
+  function drawTimelineChart(timestampsMs) {
+    const canvas = el("canvas", { width: "760", height: "190", class: "timeline-canvas" });
+    const ctx = canvas.getContext("2d");
+    const buckets = new Map();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(today.getTime() - i * 86400000);
+      const key = `${d.getMonth() + 1}/${d.getDate()}`;
+      buckets.set(key, 0);
+    }
+    for (const ts of timestampsMs) {
+      if (!ts) continue;
+      const d = new Date(Number(ts));
+      const key = `${d.getMonth() + 1}/${d.getDate()}`;
+      if (buckets.has(key)) buckets.set(key, buckets.get(key) + 1);
+    }
+    const labels = Array.from(buckets.keys());
+    const values = Array.from(buckets.values());
+    const maxV = Math.max(2, ...values);
+
+    ctx.fillStyle = "#fafbfc";
+    ctx.fillRect(0, 0, 760, 190);
+    const padL = 38, padR = 20, padT = 22, padB = 30;
+    const plotW = 760 - padL - padR;
+    const plotH = 190 - padT - padB;
+
+    ctx.strokeStyle = "#e4e7ec";
+    ctx.lineWidth = 1;
+    for (let g = 0; g <= 3; g++) {
+      const y = padT + (plotH * g) / 3;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(760 - padR, y);
+      ctx.stroke();
+      ctx.fillStyle = "#5d6773";
+      ctx.font = "11px sans-serif";
+      ctx.fillText(String(Math.round(maxV * (1 - g / 3))), 8, y + 4);
+    }
+
+    const pts = values.map((v, i) => ({
+      x: padL + (plotW * i) / Math.max(1, values.length - 1),
+      y: padT + plotH - (v / maxV) * plotH,
+    }));
+
+    // Soft red area fill
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, padT + plotH);
+    pts.forEach((p) => ctx.lineTo(p.x, p.y));
+    ctx.lineTo(pts[pts.length - 1].x, padT + plotH);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(198, 40, 40, 0.12)";
+    ctx.fill();
+
+    // Red line
+    ctx.beginPath();
+    pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.strokeStyle = "#c62828";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    pts.forEach((p, i) => {
+      ctx.beginPath();
+      ctx.fillStyle = "#c62828";
+      ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      if (i % 2 === 0 || i === pts.length - 1) {
+        ctx.fillStyle = "#5d6773";
+        ctx.font = "10.5px sans-serif";
+        ctx.fillText(labels[i], p.x - 12, 180);
+      }
+    });
+    return canvas;
+  }
+
+  function makeInstallRow(label, command) {
+    const code = el("pre", { class: "code-box" }, command);
+    const copyBtn = el("button", {
+      type: "button", class: "btn btn-outline btn-sm",
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(command);
+          setToast(`Copied ${label} install command.`);
+        } catch {
+          setToast("Select and copy the command manually.", true);
+        }
+      },
+    }, "Copy");
+    return wrap("div", { class: "field" },
+      el("span", null, label),
+      wrap("div", { class: "install-row" }, code, copyBtn),
+    );
+  }
+
   function logout(reason) {
     saveSession(null);
     stopPolling();
@@ -271,6 +382,32 @@
 
     const grid = el("div", { class: "grid-2" });
 
+    const devCounts = { Online: 0, Standby: 0, Offline: 0, Revoked: 0 };
+    for (const d of devices) {
+      if (d.mode === "revoked") devCounts.Revoked++;
+      else if (["connected", "online"].includes(String(d.presence_status || "").toLowerCase())) devCounts.Online++;
+      else if (String(d.presence_status || "").toLowerCase() === "standby") devCounts.Standby++;
+      else devCounts.Offline++;
+    }
+    grid.appendChild(wrap("section", { class: "card" },
+      wrap("div", { class: "card-header" }, el("h3", null, "Device Status Graph")),
+      buildBarChart([
+        ["Online", devCounts.Online, "green"],
+        ["Standby", devCounts.Standby, "amber"],
+        ["Offline", devCounts.Offline, "muted"],
+        ["Revoked", devCounts.Revoked, ""],
+      ], "No devices registered."),
+    ));
+
+    const jobEntries = Object.entries(ov.jobs || {}).map(([k, v]) => [k, Number(v || 0), "amber"]);
+    grid.appendChild(wrap("section", { class: "card" },
+      wrap("div", { class: "card-header" }, el("h3", null, "Active Jobs by State")),
+      buildBarChart(jobEntries, "No active jobs running."),
+    ));
+    root.appendChild(grid);
+
+    const grid2 = el("div", { class: "grid-2" });
+
     const callList = ov.calls || [];
     const callsCard = wrap("section", { class: "card" },
       wrap("div", { class: "card-header" }, el("h3", null, "Recent Calls")),
@@ -282,7 +419,7 @@
           )))
         : el("p", { class: "muted" }, "No recent calls."),
     );
-    grid.appendChild(callsCard);
+    grid2.appendChild(callsCard);
 
     const roles = modelsRes.roles || [];
     const modelCard = wrap("section", { class: "card" },
@@ -298,8 +435,8 @@
           }))
         : el("p", { class: "muted" }, "Model router offline or unconfigured."),
     );
-    grid.appendChild(modelCard);
-    root.appendChild(grid);
+    grid2.appendChild(modelCard);
+    root.appendChild(grid2);
 
     const canvas = drawLocationPlot(locs);
     const locCard = wrap("section", { class: "card" },
@@ -319,6 +456,20 @@
   }
 
   async function renderDevices(root) {
+    const origin = window.location.origin;
+    const installCard = wrap("section", { class: "card" },
+      wrap("div", { class: "card-header" },
+        el("h3", null, "Install Agent on Any PC (Auto-Detect OS)"),
+        wrap("div", { class: "actions" },
+          el("a", { href: "/install/ca.crt", class: "btn btn-outline btn-sm", download: "friday_ca.crt" }, "CA Cert"),
+          el("a", { href: "/install/agent.py", class: "btn btn-outline btn-sm", download: "friday_agent.py" }, "agent.py"),
+        ),
+      ),
+      makeInstallRow("Linux & macOS (bash)", `curl -fsSL ${origin}/install | bash -s -- --token <DEVICE_TOKEN>`),
+      makeInstallRow("Windows (PowerShell)", `$env:FRIDAY_TOKEN='<DEVICE_TOKEN>'; irm ${origin}/install.ps1 | iex`),
+    );
+    root.appendChild(installCard);
+
     const data = await api("GET", "/v1/devices");
     const devices = data.devices || [];
 
@@ -396,8 +547,61 @@
           },
         }, lbl));
       }
+      const urlIn = el("input", { type: "url", placeholder: "https://example.com" });
+      const greetIn = el("input", { type: "text", placeholder: "Welcome back! Ready to work." });
+      const taskIn = el("input", { type: "text", placeholder: "Desktop task for this device" });
+      const ctrlFormRow = wrap("div", { class: "grid-2" },
+        wrap("form", {
+          class: "form-row",
+          onsubmit: async (e) => {
+            e.preventDefault();
+            if (!urlIn.value.trim()) return;
+            try {
+              await api("POST", `/v1/devices/${encodeURIComponent(state.selectedDeviceId)}/commands`, {
+                command: "open_url", args: { url: urlIn.value.trim() },
+              });
+              setToast(`Sent open_url to ${state.selectedDeviceId}`);
+              urlIn.value = "";
+              loadCurrentTab();
+            } catch (err) { setToast(err.message, true); }
+          },
+        }, wrap("label", { class: "field" }, el("span", null, "Open URL on Device"), urlIn), el("button", { type: "submit", class: "btn btn-outline btn-sm" }, "Open")),
+        wrap("form", {
+          class: "form-row",
+          onsubmit: async (e) => {
+            e.preventDefault();
+            try {
+              await api("POST", `/v1/devices/${encodeURIComponent(state.selectedDeviceId)}/commands`, {
+                command: "say_greeting", args: { text: greetIn.value.trim() || "Welcome back." },
+              });
+              setToast(`Sent greeting to ${state.selectedDeviceId}`);
+              greetIn.value = "";
+              loadCurrentTab();
+            } catch (err) { setToast(err.message, true); }
+          },
+        }, wrap("label", { class: "field" }, el("span", null, "Speak Greeting"), greetIn), el("button", { type: "submit", class: "btn btn-outline btn-sm" }, "Speak")),
+      );
+      const taskForm = wrap("form", {
+        class: "form-row",
+        onsubmit: async (e) => {
+          e.preventDefault();
+          if (!taskIn.value.trim()) return;
+          try {
+            await api("POST", "/v1/tasks", {
+              target: state.selectedDeviceId,
+              operation: "desktop.control",
+              payload: { prompt: taskIn.value.trim() },
+            }, { "Idempotency-Key": "dev-" + Date.now() });
+            setToast(`Task queued for ${state.selectedDeviceId}`);
+            taskIn.value = "";
+          } catch (err) { setToast(err.message, true); }
+        },
+      }, wrap("label", { class: "field" }, el("span", null, "Dispatch Desktop Task"), taskIn), el("button", { type: "submit", class: "btn btn-primary btn-sm" }, "Send Task"));
+
       const detCard = wrap("section", { class: "card" },
         wrap("div", { class: "card-header" }, el("h3", null, `Device Inspector / ${state.selectedDeviceId}`), quick),
+        ctrlFormRow,
+        taskForm,
       );
       const telemetry = (detail && detail.telemetry) || [];
       if (!telemetry.length) {
@@ -645,18 +849,65 @@
       api("GET", "/v1/reminders").catch(() => ({ reminders: [] })),
     ]);
 
+    const hits = memRes.hits || memRes.records || [];
+    const byType = new Map();
+    const byProject = new Map();
+    const timestamps = [];
+    for (const m of hits) {
+      const t = String(m.record_type || "fact");
+      const p = String(m.project || "general");
+      byType.set(t, (byType.get(t) || 0) + 1);
+      byProject.set(p, (byProject.get(p) || 0) + 1);
+      timestamps.push(m.updated_utc || m.valid_from_utc || 0);
+    }
+    const typeEntries = Array.from(byType.entries()).sort((a, b) => b[1] - a[1]);
+    const projEntries = Array.from(byProject.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8);
+    const pinnedCount = hits.filter((m) => Boolean(m.pinned)).length;
+
+    const stats = wrap("div", { class: "stats-grid" },
+      wrap("div", { class: "stat-card" }, el("small", null, "Total Memories"), el("strong", null, hits.length)),
+      wrap("div", { class: "stat-card" }, el("small", null, "Pinned Facts"), el("strong", null, pinnedCount)),
+      wrap("div", { class: "stat-card" }, el("small", null, "Projects Tracked"), el("strong", null, byProject.size)),
+      wrap("div", { class: "stat-card" }, el("small", null, "Reminders"), el("strong", null, (remRes.reminders || []).length)),
+    );
+    root.appendChild(stats);
+
+    const graphGrid = wrap("div", { class: "grid-2" },
+      wrap("section", { class: "card" },
+        wrap("div", { class: "card-header" }, el("h3", null, "Memory by Type (Live)")),
+        buildBarChart(typeEntries, "No memories recorded yet."),
+      ),
+      wrap("section", { class: "card" },
+        wrap("div", { class: "card-header" }, el("h3", null, "Memory by Project (Live)")),
+        buildBarChart(projEntries, "No project memories yet."),
+      ),
+    );
+    root.appendChild(graphGrid);
+
+    root.appendChild(wrap("section", { class: "card" },
+      wrap("div", { class: "card-header" }, el("h3", null, "Memory Activity (Last 14 Days)")),
+      drawTimelineChart(timestamps),
+    ));
+
     const factIn = el("input", { type: "text", required: true, placeholder: "Fact or preference to remember" });
     const projIn = el("input", { type: "text", value: "personal", placeholder: "project" });
+    const typeSel = wrap("select", null,
+      el("option", { value: "fact" }, "fact"),
+      el("option", { value: "preference" }, "preference"),
+      el("option", { value: "episode" }, "episode"),
+      el("option", { value: "decision" }, "decision"),
+    );
     const form = wrap("form", { class: "form-row" },
       wrap("label", { class: "field" }, el("span", null, "Fact"), factIn),
       wrap("label", { class: "field" }, el("span", null, "Project"), projIn),
+      wrap("label", { class: "field" }, el("span", null, "Type"), typeSel),
       el("button", { type: "submit", class: "btn btn-primary" }, "Save"),
     );
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         await api("POST", "/v1/memory", {
-          record_type: "fact",
+          record_type: typeSel.value,
           project: projIn.value.trim() || "personal",
           sensitivity: "shared",
           content_text: factIn.value.trim(),
@@ -672,10 +923,9 @@
       form,
     ));
 
-    const hits = memRes.hits || memRes.records || [];
     root.appendChild(wrap("section", { class: "card" },
       wrap("div", { class: "card-header" },
-        el("h3", null, `Memory (${hits.length})`),
+        el("h3", null, `Stored Memory (${hits.length})`),
         el("button", {
           type: "button", class: "btn btn-outline btn-sm",
           onclick: async () => {
@@ -694,12 +944,23 @@
         }, "Export JSON"),
       ),
       hits.length
-        ? buildTable(["Project", "Content", "Actions"], hits.map((m) => {
+        ? buildTable(["Type", "Project", "Content", "Updated", "Actions"], hits.map((m) => {
             const mid = m.memory_id || m.id;
-            return wrap("tr", null,
-              el("td", null, m.project || "-"),
-              el("td", null, m.content_text || "-"),
-              wrap("td", null, el("button", {
+            const acts = wrap("td", { class: "actions" },
+              el("button", {
+                type: "button", class: "btn btn-outline btn-sm",
+                onclick: async () => {
+                  try {
+                    await api("PATCH", `/v1/memory/${encodeURIComponent(mid)}`, {
+                      expected_version: m.version || 1,
+                      pinned: !Boolean(m.pinned),
+                    });
+                    setToast(m.pinned ? "Memory unpinned." : "Memory pinned.");
+                    loadCurrentTab();
+                  } catch (err) { setToast(err.message, true); }
+                },
+              }, m.pinned ? "Unpin" : "Pin"),
+              el("button", {
                 type: "button", class: "btn btn-danger btn-sm",
                 onclick: async () => {
                   const ok = await confirmAction("Delete Memory", "Remove this saved memory entry?");
@@ -710,7 +971,14 @@
                     loadCurrentTab();
                   } catch (err) { setToast(err.message, true); }
                 },
-              }, "Delete")),
+              }, "Delete"),
+            );
+            return wrap("tr", null,
+              wrap("td", null, statusPill(m.record_type || "fact")),
+              el("td", null, m.project || "-"),
+              el("td", null, m.content_text || "-"),
+              el("td", null, fmtTime(m.updated_utc || m.valid_from_utc)),
+              acts,
             );
           }))
         : el("p", { class: "muted" }, "No memory facts stored."),
