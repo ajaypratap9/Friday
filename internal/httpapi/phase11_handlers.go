@@ -86,6 +86,9 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request, owner, 
 	if items == nil {
 		items = []calls.CallRecord{}
 	}
+	for i := range items {
+		items[i].MediaTicket = ""
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"calls": items})
 }
 
@@ -125,7 +128,11 @@ func (s *Server) handleCreateCallInvite(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusCreated, rec)
 }
 
-func (s *Server) handleAcceptCall(w http.ResponseWriter, r *http.Request, owner, device string) {
+func (s *Server) handleAcceptCall(w http.ResponseWriter, r *http.Request, owner, device, role string) {
+	if !s.resolveCallerScopes(r, owner, device, role).CanCall {
+		writeErr(w, 403, "CALL_SCOPE", "Calls disabled")
+		return
+	}
 	callID := r.PathValue("id")
 	var in calls.AcceptCallInput
 	if r.ContentLength > 0 {

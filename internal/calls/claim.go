@@ -21,11 +21,11 @@ import (
 const DefaultInviteTTLSeconds int64 = 35
 
 var (
-	ErrInvalidCall       = errors.New("valid owner and reason are required")
-	ErrInviteNotFound    = errors.New("call invitation not found")
-	ErrInviteExpired     = errors.New("call invitation has expired")
-	ErrAlreadyClaimed    = errors.New("call invitation already claimed by another device")
-	ErrCallEnded         = errors.New("call has already ended")
+	ErrInvalidCall    = errors.New("valid owner and reason are required")
+	ErrInviteNotFound = errors.New("call invitation not found")
+	ErrInviteExpired  = errors.New("call invitation has expired")
+	ErrAlreadyClaimed = errors.New("call invitation already claimed by another device")
+	ErrCallEnded      = errors.New("call has already ended")
 )
 
 type CreateInviteInput struct {
@@ -92,6 +92,11 @@ func mintMediaTicket() string {
 
 // CreateInvite persists a single short-lived (default 35s) call invitation and returns an opaque push payload.
 func (s *Service) CreateInvite(ctx context.Context, in CreateInviteInput) (CallRecord, error) {
+	return s.CreateInviteWith(ctx, in, nil)
+}
+
+// CreateInviteWith publishes an invite and its optional relay metadata atomically.
+func (s *Service) CreateInviteWith(ctx context.Context, in CreateInviteInput, attach func(*sql.Tx, string) error) (CallRecord, error) {
 	in.Owner = strings.TrimSpace(in.Owner)
 	in.Reason = strings.TrimSpace(in.Reason)
 	if in.Owner == "" || in.Reason == "" {
@@ -130,6 +135,11 @@ func (s *Service) CreateInvite(ctx context.Context, in CreateInviteInput) (CallR
 		in.Owner, callID, in.IncidentID, in.Reason, media, ttl, now,
 	); err != nil {
 		return CallRecord{}, fmt.Errorf("insert call_invite: %w", err)
+	}
+	if attach != nil {
+		if err := attach(tx, callID); err != nil {
+			return CallRecord{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return CallRecord{}, err
@@ -183,6 +193,10 @@ func (s *Service) AcceptCall(ctx context.Context, in AcceptCallInput) (CallRecor
 		return CallRecord{}, fmt.Errorf("ensure claiming device row: %w", err)
 	}
 
+	var revoked int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM devices WHERE owner=? AND device=? AND mode='revoked'", in.Owner, in.DeviceID).Scan(&revoked); err != nil || revoked > 0 {
+		return CallRecord{}, ErrInvalidCall
+	}
 	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE calls
@@ -275,12 +289,20 @@ func (s *Service) DeclineOrExpire(ctx context.Context, owner, callID, reason str
 		targetState = "expired"
 	}
 
-	if _, err := s.store.Writer().ExecContext(
-		ctx,
-		`UPDATE calls SET state = ? WHERE owner = ? AND call_id = ? AND state IN ('offered','claimed')`,
-		targetState, owner, callID,
-	); err != nil {
+	res, err := s.store.Writer().ExecContext(ctx, `UPDATE calls SET state=? WHERE owner=? AND call_id=? AND state='offered'`, targetState, owner, callID)
+	if err != nil {
 		return CallRecord{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if rec.State == "claimed" {
+			return CallRecord{}, ErrAlreadyClaimed
+		}
+		if rec.State == "offered" {
+			return CallRecord{}, ErrAlreadyClaimed
+		}
+		if rec.State != "expired" {
+			return rec, nil
+		}
 	}
 	_, _ = s.store.Writer().ExecContext(
 		ctx,
@@ -288,7 +310,7 @@ func (s *Service) DeclineOrExpire(ctx context.Context, owner, callID, reason str
 		owner, callID,
 	)
 
-	_, _ = s.alerts.RecordMissedIncident(
+	_, err = s.alerts.RecordMissedIncident(
 		ctx,
 		owner,
 		rec.IncidentID,
@@ -298,6 +320,9 @@ func (s *Service) DeclineOrExpire(ctx context.Context, owner, callID, reason str
 		"Open Alerts or Chat to inspect incident status and retry.",
 	)
 
+	if err != nil {
+		return CallRecord{}, err
+	}
 	updated, err := s.GetCall(ctx, owner, callID)
 	if err != nil {
 		return CallRecord{}, err

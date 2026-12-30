@@ -4,7 +4,12 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// Offline diagnostics can still run the authenticated polling path without the Google SDK.
+val pollOnly = providers.gradleProperty("FRIDAY_POLL_ONLY").orNull == "true"
 android {
+    sourceSets.getByName("main") {
+        kotlin.srcDir(if (pollOnly) "src/polling/java" else "src/voip/java")
+    }
     namespace = "com.ajay.friday"
     compileSdk = 35
 
@@ -12,8 +17,8 @@ android {
         applicationId = "com.ajay.friday"
         minSdk = 26
         targetSdk = 35
-        val otaCode = (project.findProperty("FRIDAY_VERSION_CODE") as String?)?.toIntOrNull() ?: 6
-        val otaName = (project.findProperty("FRIDAY_VERSION_NAME") as String?)?.takeIf { it.isNotBlank() } ?: "0.9.3"
+        val otaCode = (project.findProperty("FRIDAY_VERSION_CODE") as String?)?.toIntOrNull() ?: 7
+        val otaName = (project.findProperty("FRIDAY_VERSION_NAME") as String?)?.takeIf { it.isNotBlank() } ?: "0.9.4"
         versionCode = otaCode
         versionName = otaName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -22,16 +27,31 @@ android {
     flavorDimensions += "audience"
     productFlavors {
         create("admin") {
+            // Firebase client settings are flavor-specific. Server credentials never enter an APK.
+            for (key in listOf("google_app_id", "google_api_key", "gcm_defaultSenderId", "project_id")) {
+                val value = project.findProperty("FRIDAY_ADMIN_" + key.uppercase()) as? String
+                if (!value.isNullOrBlank()) resValue("string", key, value)
+            }
             dimension = "audience"
             buildConfigField("boolean", "IS_TEAMMATE_APP", "false")
             resValue("string", "app_name", "FRIDAY")
         }
         create("teammate") {
+            // Firebase client settings are flavor-specific. Server credentials never enter an APK.
+            for (key in listOf("google_app_id", "google_api_key", "gcm_defaultSenderId", "project_id")) {
+                val value = project.findProperty("FRIDAY_TEAMMATE_" + key.uppercase()) as? String
+                if (!value.isNullOrBlank()) resValue("string", key, value)
+            }
             dimension = "audience"
             applicationIdSuffix = ".teammate"
             buildConfigField("boolean", "IS_TEAMMATE_APP", "true")
             resValue("string", "app_name", "FRIDAY Team")
         }
+    }
+
+    if (!pollOnly) {
+        sourceSets.getByName("admin").manifest.srcFile("src/voip/AndroidManifest.xml")
+        sourceSets.getByName("teammate").manifest.srcFile("src/voip/AndroidManifest.xml")
     }
 
     buildTypes {
@@ -63,6 +83,10 @@ ksp {
 }
 
 dependencies {
+    if (!pollOnly) {
+        implementation("com.google.firebase:firebase-messaging:24.1.2")
+        implementation("androidx.core:core-telecom:1.0.0")
+    }
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)

@@ -7,6 +7,8 @@ FRIDAY Frameless Corner Looping Video Overlay + Live Voice Duplex Talk Card.
 """
 
 import argparse
+from desk_arrival import voice_lock
+from desk_safety import ActionFence, LocalStop
 import base64
 import json
 import os
@@ -28,7 +30,7 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gst", "1.0")
-from gi.repository import Gdk, GLib, Gst, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gst, Gtk, Gio  # noqa: E402
 
 Gst.init(None)
 
@@ -45,7 +47,7 @@ def _build_coord_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-def ws_connect(base_url: str, token: str):
+def ws_connect(base_url: str, token: str, resume=""):
     u = urllib.parse.urlparse(base_url.rstrip("/") + "/v1/live/duplex")
     is_tls = u.scheme in ("https", "wss")
     port = u.port or (443 if is_tls else 80)
@@ -57,8 +59,9 @@ def ws_connect(base_url: str, token: str):
     else:
         sock = raw
     ws_key = base64.b64encode(os.urandom(16)).decode()
+    query = urllib.parse.urlencode({"source": "desk", "resume": resume})
     req = (
-        f"GET {u.path} HTTP/1.1\r\n"
+        f"GET {u.path}?{query} HTTP/1.1\r\n"
         f"Host: {u.hostname}:{port}\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
@@ -129,10 +132,11 @@ def ws_read_msg(sock):
 
 
 class FridayVoiceCardWindow(Gtk.Window):
-    def __init__(self, video_path: Path, coord_url: str, token: str, smoke_secs: float = 0.0):
+    def __init__(self, video_path: Path, coord_url: str, token: str, smoke_secs: float = 0.0, resume=""):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.coord_url = coord_url
         self.token = token
+        self.resume = resume
         self.smoke_secs = smoke_secs
         self.running = True
         self.write_lock = threading.Lock()
@@ -234,9 +238,32 @@ class FridayVoiceCardWindow(Gtk.Window):
     def _flush_player(self):
         self._start_player()
 
+    def _window_guide(self, direction):
+        if self.running and direction in ("left","right"):
+            self._panel_action("window-guide",GLib.Variant("s",direction))
+        return False
+
+    def _desk_views(self, preview, controls):
+        # Do not auto-start the panel for a voice request.
+        if not self.running or not isinstance(preview, str) or not isinstance(controls, str):
+            return False
+        return self._panel_action("desk-views",GLib.Variant("(ss)",(preview,controls)))
+
+    @staticmethod
+    def _panel_action(name,value):
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            args = GLib.Variant("(sava{sv})", (name,[value],{}))
+            bus.call("io.github.ajay.friday.phase1", "/io/github/ajay/friday/phase1",
+                     "org.gtk.Actions", "Activate", args, None,
+                     Gio.DBusCallFlags.NO_AUTO_START, 700, None, None)
+        except GLib.Error:
+            pass
+        return False
+
     def _run_voice_duplex(self):
         try:
-            self.sock = ws_connect(self.coord_url, self.token)
+            self.sock = ws_connect(self.coord_url, self.token, self.resume)
             self._start_player()
             self.rec_proc = subprocess.Popen(
                 ["pw-record", "--rate=16000", "--channels=1", "--format=s16", "-"],
@@ -244,16 +271,7 @@ class FridayVoiceCardWindow(Gtk.Window):
                 stderr=subprocess.DEVNULL,
             )
 
-            # Greet Ajay immediately when wake card opens
-            try:
-                greet_msg = json.dumps({
-                    "type": "text",
-                    "text": "Ajay Sir just said Hey Friday and opened the laptop voice card. Greet him briefly and warmly right now in 1 short sentence.",
-                }).encode("utf-8")
-                ws_send_frame(self.sock, self.write_lock, 0x1, greet_msg)
-            except Exception:
-                pass
-
+            # Arrival speech is local. A voice session waits for the user.
             def mic_loop():
                 import math
                 import struct as st
@@ -313,7 +331,12 @@ class FridayVoiceCardWindow(Gtk.Window):
                     t = ev.get("type")
                     if t in ("user_transcript", "ai_transcript", "turn_complete"):
                         self.last_activity = time.monotonic()
-                    if t == "interrupted":
+                    if t == "window_guide":
+                        GLib.idle_add(self._window_guide,ev.get("direction"))
+                        continue
+                    if t == "desk_views":
+                        GLib.idle_add(self._desk_views, ev.get("preview"), ev.get("controls"))
+                    elif t == "interrupted":
                         self._flush_player()
                     elif t == "user_transcript":
                         import re as _re
@@ -367,13 +390,28 @@ def main():
     p.add_argument("--coord-url", default=os.environ.get("FRIDAY_COORDINATOR_URL", "https://43.204.217.190:18443"))
     p.add_argument("--token", default=os.environ.get("FRIDAY_DEV_TOKEN", ""))
     p.add_argument("--video", default="/home/ajay/Documents/FRIDAY/fridaylive.mp4")
+    p.add_argument("--resume", default="")
     p.add_argument("--smoke-secs", type=float, default=0.0)
     args = p.parse_args()
 
-    win = FridayVoiceCardWindow(Path(args.video), args.coord_url, args.token, smoke_secs=args.smoke_secs)
+    try:
+        owner = voice_lock()
+        fence = ActionFence()
+    except (OSError, LocalStop):
+        return
+    win = FridayVoiceCardWindow(Path(args.video), args.coord_url, args.token,
+                                smoke_secs=args.smoke_secs, resume=args.resume)
+    def check_stop():
+        try:
+            fence.check()
+        except LocalStop:
+            return win.shutdown()
+        return win.running
+    GLib.timeout_add(150, check_stop)
     signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(win.shutdown))
     signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(win.shutdown))
     Gtk.main()
+    owner.close()
 
 
 if __name__ == "__main__":

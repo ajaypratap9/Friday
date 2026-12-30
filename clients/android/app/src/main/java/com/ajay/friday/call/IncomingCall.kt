@@ -1,10 +1,6 @@
 package com.ajay.friday.call
 
-import android.content.ComponentName
 import android.content.Context
-import android.telecom.PhoneAccount
-import android.telecom.PhoneAccountHandle
-import android.telecom.TelecomManager
 import com.ajay.friday.push.MissedIncidentInboxItem
 import com.ajay.friday.push.OpaquePushInvite
 
@@ -39,18 +35,7 @@ class IncomingCallCoordinator {
         private set
 
     fun registerTelecomAccount(context: Context): Boolean {
-        val registered = runCatching {
-            val tm = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return@runCatching false
-            val handle = PhoneAccountHandle(
-                ComponentName(context.packageName, "com.ajay.friday.call.FridayTelecomService"),
-                "friday-voip",
-            )
-            val acct = PhoneAccount.builder(handle, "FRIDAY Calls")
-                .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
-                .build()
-            tm.registerPhoneAccount(acct)
-            true
-        }.getOrDefault(false)
+        val registered = PhoneTelecom.register(context)
         snapshot = snapshot.copy(telecomRegistered = registered)
         return registered
     }

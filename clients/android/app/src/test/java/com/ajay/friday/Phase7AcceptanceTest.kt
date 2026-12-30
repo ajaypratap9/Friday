@@ -743,10 +743,7 @@ class Phase7AcceptanceTest {
 
             composeRule.onNodeWithContentDescription("Start live voice call").performClick()
             composeRule.waitUntil(timeoutMillis = 5_000) {
-                runCatching {
-                    composeRule.onNodeWithText("Live • Gen 1").assertIsDisplayed()
-                    true
-                }.getOrDefault(false)
+                composeRule.onAllNodes(androidx.compose.ui.test.hasText("Muted")).fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.onNodeWithText("Mic: Muted").assertIsDisplayed()
 
@@ -1112,6 +1109,7 @@ class Phase7AcceptanceTest {
             remoteReady = true,
             lastSeenAgoLabel = "now",
         )
+        val nowMs = System.currentTimeMillis()
         val fakeReport = com.ajay.friday.sync.RemoteDeviceTelemetryReport(
             device = fakeDev,
             owner = "ajay",
@@ -1129,28 +1127,11 @@ class Phase7AcceptanceTest {
                 com.ajay.friday.sync.RemoteTelemetryCategory(
                     category = "location",
                     granted = true,
-                    payloadJson = """{"lat":28.6139,"lon":77.2090,"provider":"gps","accuracy_m":12.0}""",
+                    payloadJson = """{"lat":28.6139,"lon":77.2090,"provider":"gps","accuracy_m":12.0,"timestamp":$nowMs,"expires_utc":${nowMs + 60_000L}}""",
                 ),
             ),
         )
-        val sampleGallery = List(30) { idx ->
-            com.ajay.friday.sync.RemoteGalleryItem(
-                index = idx,
-                mediaId = "m-$idx",
-                filename = "IMG_$idx.jpg",
-                thumbBase64 = "",
-            )
-        }
-        val fakePage = com.ajay.friday.sync.RemoteGalleryPage(
-            deviceId = "dev-phone-1",
-            offset = 0,
-            limit = 30,
-            total = 45,
-            hasMore = true,
-            items = sampleGallery,
-        )
         var screenMode by mutableStateOf(0)
-        var loadMoreClicked = false
 
         composeRule.setContent {
             FridayTheme {
@@ -1164,14 +1145,11 @@ class Phase7AcceptanceTest {
                     else -> com.ajay.friday.ui.DeviceDetailScreen(
                         device = fakeDev,
                         report = fakeReport,
-                        galleryPage = fakePage,
-                        galleryItems = sampleGallery,
                         isLoading = false,
                         errorText = "",
                         isActiveChatTarget = false,
                         onBack = {},
                         onRefresh = {},
-                        onLoadMoreGallery = { loadMoreClicked = true },
                         onSendUtilityCommand = {},
                         onUseInChat = {},
                         onRevoke = {},
@@ -1187,27 +1165,18 @@ class Phase7AcceptanceTest {
         composeRule.onNodeWithText("Live").assertIsDisplayed()
         composeRule.onNodeWithText("Direct reply mode").assertIsDisplayed()
 
-        // Switch to tabbed DeviceDetailScreen and verify all 5 tabs + 30-photo gallery Load More
+        // Switch to tabbed DeviceDetailScreen and verify legacy personal feeds stay hidden even for stale reports
         screenMode = 1
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Controls").assertIsDisplayed()
         composeRule.onNodeWithText("Remote Utility Controls").assertIsDisplayed()
 
-        composeRule.onNodeWithText("Notifications").performClick()
-        composeRule.onNodeWithText("WhatsApp").assertIsDisplayed()
-
-        composeRule.onNodeWithText("Contacts").performClick()
-        composeRule.onNodeWithText("Ajay Pratap").assertIsDisplayed()
-
-        composeRule.onNodeWithText("Gallery").performClick()
-        composeRule.onNodeWithText("Recent Photos (30 of 45)").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Device gallery list")
-            .performScrollToNode(hasText("Load More Photos (Next 30)"))
-        composeRule.onNodeWithText("Load More Photos (Next 30)").performClick()
-        assertTrue(loadMoreClicked)
-
+        for (hidden in listOf("Notifications", "Contacts", "Gallery", "WhatsApp", "Ajay Pratap", "Open Notification Access")) {
+            composeRule.onNodeWithText(hidden).assertDoesNotExist()
+        }
         composeRule.onNodeWithText("Location").performClick()
-        composeRule.onNodeWithText("Open in Maps").assertIsDisplayed()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Open in Maps").performScrollTo().assertIsDisplayed()
     }
 
     @Test

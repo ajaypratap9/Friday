@@ -87,3 +87,16 @@ func (s *Server) writeToolErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "INVALID_TOOL_REQUEST", err.Error())
 	}
 }
+
+func (s *Server) handleProposeEvidence(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var req tools.EvidenceSkill
+	if !decodeBoundedJSON(w, r, &req) {
+		return
+	}
+	rec, err := s.tools.ProposeEvidence(r.Context(), owner, req)
+	if err != nil {
+		s.writeToolErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, rec)
+}

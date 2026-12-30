@@ -45,6 +45,10 @@ impl InputFence {
         }
     }
 
+    pub fn record_button_down(&self, button: u32) {
+        self.record_key_down(&format!("BTN_{button}"));
+    }
+
     pub fn release_all(&self) -> usize {
         if let Ok(mut keys) = self.held_keys.lock() {
             let n = keys.len();

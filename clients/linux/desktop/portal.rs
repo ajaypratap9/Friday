@@ -179,7 +179,10 @@ impl PortalSession {
             };
         }
 
-        let perm = portal.screenshot_permission();
+        let perm = match portal.screenshot_permission() {
+            CapabilityState::Supported => portal.screencast_permission(),
+            denied => denied,
+        };
         if perm != CapabilityState::Supported {
             self.stop_sharing();
             return VisualGuideOutcome::GuideDegradedToText {
@@ -190,6 +193,7 @@ impl PortalSession {
         }
 
         let Some(source) = chosen_source else {
+            self.stop_sharing();
             return VisualGuideOutcome::GuideDegradedToText {
                 reason: "awaiting explicit user source selection".to_string(),
                 text_guidance: fallback_text.to_string(),

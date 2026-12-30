@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Explicit local setup only. No camera or desktop permissions are requested.
+set -euo pipefail
+dir="$(cd "$(dirname "$0")" && pwd)"
+root="${XDG_DATA_HOME:-$HOME/.local/share}/friday/hands"
+umask 077
+mkdir -p "$root"
+if [[ ! -x "$root/venv/bin/python" ]]; then
+  if command -v python3.12 >/dev/null; then
+    python3.12 -m venv "$root/venv"
+  elif command -v uv >/dev/null; then
+    uv venv --python 3.12 --seed "$root/venv"
+  else
+    echo 'Install Python 3.12 with venv or uv first.' >&2
+    exit 1
+  fi
+fi
+py="$root/venv/bin/python"
+"$py" -m pip install --only-binary=:all: 'mediapipe==0.10.21' 'numpy<2' 'opencv-contrib-python==4.11.0.86'
+if [[ ! -s "$root/hand_landmarker.task" ]]; then
+  tmp="$(mktemp "$root/model.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  curl --fail --proto '=https' --max-time 120 --retry 2 -o "$tmp" \
+    https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+  "$py" -I -m zipfile -t "$tmp"
+  mv "$tmp" "$root/hand_landmarker.task"
+fi
+"$py" -I "$dir/desk_hands.py" benchmark

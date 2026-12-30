@@ -933,72 +933,6 @@ class HttpCoordinatorTransport(
             }
         }
 
-    override suspend fun pushSelfGallery(
-        deviceId: String,
-        total: Int,
-        items: List<RemoteGalleryItem>,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val arr = JSONArray()
-            for (it in items) {
-                arr.put(
-                    JSONObject().apply {
-                        put("index", it.index)
-                        put("media_id", it.mediaId)
-                        put("filename", it.filename)
-                        put("taken_utc", it.takenUtc)
-                        put("thumb_base64", it.thumbBase64)
-                    }
-                )
-            }
-            val payload = JSONObject().apply {
-                put("device_id", deviceId)
-                put("total", total)
-                put("items", arr)
-            }
-            val (code, text) = request("POST", "/v1/devices/self/gallery", payload.toString())
-            if (code !in 200..299) error("HTTP $code: $text")
-        }
-    }
-
-    override suspend fun fetchDeviceGallery(
-        deviceId: String,
-        offset: Int,
-        limit: Int,
-    ): Result<RemoteGalleryPage> = withContext(Dispatchers.IO) {
-        runCatching {
-            val (code, text) = request(
-                "GET",
-                "/v1/devices/${URLEncoder.encode(deviceId, "UTF-8")}/gallery?offset=$offset&limit=$limit",
-                null,
-            )
-            if (code !in 200..299) error("HTTP $code: $text")
-            val obj = JSONObject(text)
-            val arr = obj.optJSONArray("items") ?: JSONArray()
-            val items = mutableListOf<RemoteGalleryItem>()
-            for (i in 0 until arr.length()) {
-                val it = arr.getJSONObject(i)
-                items.add(
-                    RemoteGalleryItem(
-                        index = it.optInt("index", offset + i),
-                        mediaId = it.optString("media_id", ""),
-                        filename = it.optString("filename", "photo_$i"),
-                        takenUtc = it.optLong("taken_utc", 0L),
-                        thumbBase64 = it.optString("thumb_base64", ""),
-                    )
-                )
-            }
-            RemoteGalleryPage(
-                deviceId = obj.optString("device_id", deviceId),
-                offset = obj.optInt("offset", offset),
-                limit = obj.optInt("limit", limit),
-                total = obj.optInt("total", items.size),
-                hasMore = obj.optBoolean("has_more", false),
-                items = items,
-            )
-        }
-    }
-
     override suspend fun sendDeviceCommand(deviceId: String, command: String): Result<RemoteDeviceCommand> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1071,6 +1005,16 @@ class HttpCoordinatorTransport(
                 if (code !in 200..299) error("HTTP $code: $text")
             }
         }
+
+    suspend fun registerPhone(installation: String, token: String?) = withContext(Dispatchers.IO) {
+        val body = JSONObject().put("installation", installation)
+        if (token != null) body.put("provider", "fcm").put("token", token)
+        request(if (token == null) "DELETE" else "PUT", "/v1/calls/endpoint", body.toString()).first == 204
+    }
+
+    suspend fun reportRinging(id: String, installation: String) = withContext(Dispatchers.IO) {
+        request("POST", "/v1/calls/$id/ringing", JSONObject().put("installation", installation).toString()).first
+    }
 
     override suspend fun fetchPendingCalls(): Result<List<RemoteCallInvite>> = withContext(Dispatchers.IO) {
         runCatching {
@@ -1345,8 +1289,9 @@ class HttpCoordinatorTransport(
                 sslSocketFactory = customSslFactory
             }
             requestMethod = method
-            connectTimeout = 8_000
-            readTimeout = 45_000
+            val invite = path.startsWith("/v1/calls/")
+            connectTimeout = if (invite) 2_500 else 8_000
+            readTimeout = if (invite) 3_500 else 45_000
             if (includeAuth && bearerToken.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $bearerToken")
             }

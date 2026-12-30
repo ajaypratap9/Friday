@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ajay/friday/internal/companion"
 	"github.com/google/uuid"
 )
 
@@ -56,6 +57,7 @@ type ClaimPairingResult struct {
 
 // ApprovePairingInput is sent by an existing trusted owner session to finalize enrollment.
 type ApprovePairingInput struct {
+	Volunteer    bool   `json:"volunteer"`
 	Owner        string `json:"-"`
 	PairingID    string `json:"-"`
 	ShortCode    string `json:"short_code"`
@@ -286,6 +288,13 @@ func (s *Service) ApprovePairing(ctx context.Context, in ApprovePairingInput) (A
 	if strings.TrimSpace(in.ApprovedMode) != "" {
 		mode = normalizeMode(in.ApprovedMode)
 	}
+	if in.Volunteer {
+		if platform != "linux" && platform != "windows" && platform != "darwin" {
+			return out, ErrInvalidProof
+		}
+		mode = "wake_only"
+		deviceID = companion.ID(pubPEM)
+	}
 	dormant := 0
 	if platform == "android" && mode == "wake_only" {
 		dormant = 1
@@ -320,6 +329,19 @@ func (s *Service) ApprovePairing(ctx context.Context, in ApprovePairingInput) (A
 		return out, fmt.Errorf("insert device key: %w", err)
 	}
 
+	if in.Volunteer {
+		exp := now + 15*60_000
+		if _, err := tx.ExecContext(ctx, "INSERT INTO volunteer_sessions(owner,device,expires) VALUES(?,?,?)", in.Owner, deviceID, exp); err != nil {
+			return out, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE device_keys SET capabilities_json='["render_preview"]' WHERE owner=? AND device=?`, in.Owner, deviceID); err != nil {
+			return out, err
+		}
+		if err := tx.Commit(); err != nil {
+			return out, err
+		}
+		return ApprovedSession{Owner: in.Owner, DeviceID: deviceID, Epoch: 1, Mode: mode, AccessExpiresUTC: exp}, nil
+	}
 	accessTok, err := RandomToken(32)
 	if err != nil {
 		return out, err

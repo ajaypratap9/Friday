@@ -15,7 +15,6 @@ import (
 	"github.com/ajay/friday/internal/chat"
 	"github.com/ajay/friday/internal/memory"
 	"github.com/ajay/friday/internal/policy"
-	"github.com/ajay/friday/internal/tasks"
 )
 
 // TaskLaunchRequest passes a newly dispatched chat-triggered task to a local runner when configured.
@@ -30,6 +29,9 @@ type TaskLaunchRequest struct {
 	UseBrave  bool
 }
 
+var directWebQuery = regexp.MustCompile(`(?i)^(?:friday[, ]+)?(?:(?:get|read|show|check) (?:the )?(?:page )?(?:title|heading) (?:of |from )?https?://\S+|https?://\S+ (?:ka |ki )?(?:title|heading)(?: dikhao| batao)?)$`)
+var directPCLaunch = regexp.MustCompile(`(?i)^(?:friday[, ]+)?(?:please )?(?:mere (?:pc|laptop) (?:par|pe) |on my (?:pc|laptop) )(?:(?:open|launch|start) [\w .+()-]{1,80}|[\w .+()-]{1,80} (?:kholo|open karo|chalao))$`)
+
 var urlExtractor = regexp.MustCompile(`https?://[^\s<>"']+`)
 
 type chatHistoryTurn struct {
@@ -38,7 +40,9 @@ type chatHistoryTurn struct {
 }
 
 type chatDispatchInput struct {
+	SelectionToken string                    `json:"selection_token,omitempty"`
 	ThreadID       string                    `json:"thread_id"`
+	Project        string                    `json:"project,omitempty"`
 	ThreadTitle    string                    `json:"thread_title"`
 	ClientID       string                    `json:"client_id"`
 	RequestID      string                    `json:"request_id"`
@@ -75,6 +79,9 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		threadID = "thread-default"
 	}
 	reqID := strings.TrimSpace(in.RequestID)
+	if reqID == "" {
+		reqID = strings.TrimSpace(in.ClientID)
+	}
 	if reqID == "" {
 		reqID = "chat-" + uuid.NewString()[:10]
 	}
@@ -131,6 +138,22 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
+	if isAdmin && !in.PrivateSession && len(in.Attachments) == 0 && refPrompt.MatchString(prompt) && !discussionOnly(prompt) {
+		id, reply := s.referenceReply(r.Context(), owner, voiceTurn{Device: device, Thread: threadID, Project: in.Project, Text: prompt, Snapshot: in.SelectionToken})
+		ai := s.persistAIReply(r, false, owner, threadID, reqID, "selection", reply)
+		writeJSON(w, 200, map[string]any{"action_type": "chat", "task_id": id, "reply_text": reply, "ai_message": ai, "user_message": userMsg, "browser_active": false})
+		return
+	}
+	if !in.PrivateSession && !strings.EqualFold(in.Purpose, "chat_only") && len(in.Attachments) == 0 && scopes.CanBrowserTask && repeatRequest.MatchString(prompt) && !discussionOnly(prompt) {
+		id, err := s.repeat(r.Context(), owner, threadID, in.Project, "chat-"+reqID, prompt, device, in.SelectionToken)
+		reply := "Ek active layout task select karo."
+		if err == nil {
+			reply = "Isi task mein width dobara check hogi. " + id
+		}
+		ai := s.persistAIReply(r, false, owner, threadID, reqID, "continuity", reply)
+		writeJSON(w, 200, map[string]any{"action_type": "chat", "task_id": id, "reply_text": reply, "ai_message": ai, "user_message": userMsg, "browser_active": false})
+		return
+	}
 	decided := s.decideIntent(r.Context(), reqID, owner, prompt, in.Purpose, len(in.Attachments) > 0, isAdmin)
 
 	// Optional explicit memory persistence (never persisted during Private Session)
@@ -318,82 +341,22 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 	}
 
 	if decided.Route == "desktop" || decided.Route == "browser" {
-		useDesktop := decided.Route == "desktop" && scopes.CanDesktopControl
-		// When user submits a manual task without explicit PC keywords and their laptop isn't online,
-		// run it directly in Cloud Browser instead of leaving the task waiting in queued state.
-		if useDesktop && strings.EqualFold(strings.TrimSpace(in.Purpose), "task_dispatch") &&
-			!containsAny(strings.ToLower(prompt), "desktop", "pc", "laptop", "screen", "brave", "cursor", "keyboard", "terminal", "files", "vs code", "calculator") &&
-			!s.hasOnlineDesktop(r.Context(), owner) {
-			useDesktop = false
+		created, req, err := s.plan(r.Context(), owner, role, scopes, "chat-task-"+reqID, threadID, in.Project, decided.Route, prompt, decided.TargetURL, in.PrivateSession)
+		if err == errScope {
+			writeJSON(w, 200, map[string]any{"action_type": "restricted", "reply_text": err.Error(), "browser_active": false})
+			return
 		}
-		if decided.Route == "desktop" && !scopes.CanDesktopControl {
-			// If user doesn't have host desktop permission but asks for browser/web or lacks browser permission
-			if !scopes.CanBrowserTask {
-				reply := "Desktop or browser automation is disabled for your user scope."
-				aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, "policy", reply)
-				writeJSON(w, http.StatusOK, map[string]any{
-					"request_id": reqID, "action_type": "restricted", "reply_text": reply,
-					"model": "policy-guard", "role": role, "browser_active": false, "user_message": userMsg, "ai_message": aiMsg,
-				})
-				return
-			}
-		}
-
-		op := "browser.vision_agent"
-		target := "cloud-worker-01"
-		actionType := "browser_task"
-		if useDesktop {
-			op = "desktop.vision_agent"
-			target = "desktop-linux"
-			actionType = "desktop_vision"
-		} else if !isAdmin {
-			op = "browser.search"
-			target = "cloud-worker-01"
-		}
-
-		goalText := decided.Goal
-		if strings.TrimSpace(goalText) == "" {
-			goalText = prompt
-		}
-		targetURL := decided.TargetURL
-
-		payloadJSON, _ := json.Marshal(map[string]any{
-			"prompt":     goalText,
-			"url":        targetURL,
-			"use_vision": true,
-			"role":       role,
-		})
-		created, err := s.tasks.CreateTask(r.Context(), tasks.CreateTaskInput{
-			Owner:         owner,
-			RequestKey:    "chat-task-" + reqID,
-			Operation:     op,
-			Target:        target,
-			Project:       "vision-agent",
-			InputRevision: "v1",
-			Payload:       payloadJSON,
-			StepName:      "execute",
-		})
 		if err != nil {
 			s.writeTaskErr(w, err)
 			return
 		}
-
-		if s.taskLauncher != nil {
-			s.taskLauncher(TaskLaunchRequest{
-				Owner:     owner,
-				Role:      role,
-				TaskID:    created.TaskID,
-				Operation: op,
-				Target:    target,
-				Prompt:    goalText,
-				URL:       targetURL,
-				UseBrave:  useDesktop,
-			})
+		op, targetURL, actionType := req.Operation, req.URL, "browser_task"
+		if req.UseBrave {
+			actionType = "desktop_vision"
 		}
-
-		statusLine := "## Live Browser Vision Agent (`" + created.TaskID + "`)\nInspecting pages visually and performing your task now."
-		if useDesktop {
-			statusLine = "## Live Desktop Vision Agent (`" + created.TaskID + "`)\nObserving your Linux screen visually and controlling the cursor & keyboard to complete your task."
+		statusLine := fmt.Sprintf("%s · %s · %s", req.Target, created.State, created.TaskID)
+		if created.Reason != "" {
+			statusLine += " · " + created.Reason
 		}
 		aiMsg := s.persistAIReply(r, in.PrivateSession, owner, threadID, reqID, op, statusLine)
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -413,6 +376,10 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request, owne
 		return
 	}
 
+	if s.router == nil && discussionOnly(prompt) {
+		writeJSON(w, 200, map[string]any{"action_type": "chat", "browser_active": false, "reply_text": "Koi action nahi liya. Chat model abhi unavailable hai."})
+		return
+	}
 	if s.router == nil {
 		writeErr(w, http.StatusServiceUnavailable, "ROUTER_NOT_CONFIGURED", "model router is disabled")
 		return
@@ -602,6 +569,9 @@ func (s *Server) persistAIReply(r *http.Request, privateSession bool, owner, thr
 }
 
 func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explicitPurpose string, hasAttachment, isAdmin bool) intentDecision {
+	if discussionOnly(prompt) {
+		return intentDecision{Route: "chat", Goal: prompt}
+	}
 	if strings.TrimSpace(prompt) == "__interactive__" {
 		return intentDecision{Route: "browser", Goal: "__interactive__", TargetURL: "https://duckduckgo.com"}
 	}
@@ -610,12 +580,20 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 	}
 	urlMatch := urlExtractor.FindString(prompt)
 	lower := strings.ToLower(prompt)
-
+	if layoutRequest.MatchString(prompt) && (urlMatch != "" || projectHome(prompt) != "") && containsAny(lower, "check", "measure", "test", "inspect") {
+		return intentDecision{Route: "browser", Goal: prompt, TargetURL: urlMatch}
+	}
 	if strings.EqualFold(explicitPurpose, "desktop_task") {
 		return intentDecision{Route: "desktop", Goal: prompt, TargetURL: urlMatch}
 	}
 	if strings.EqualFold(explicitPurpose, "browser_task") {
 		return intentDecision{Route: "browser", Goal: prompt, TargetURL: urlMatch}
+	}
+	if directWebQuery.MatchString(prompt) {
+		return intentDecision{Route: "browser", Goal: prompt, TargetURL: urlMatch}
+	}
+	if directPCLaunch.MatchString(prompt) {
+		return intentDecision{Route: "desktop", Goal: prompt}
 	}
 	forceTask := strings.EqualFold(explicitPurpose, "task_dispatch")
 
@@ -651,7 +629,7 @@ func (s *Server) decideIntent(ctx context.Context, reqID, owner, prompt, explici
 		actionVerb := containsAny(lower, "open ", "launch ", "play ", "watch ", "use ", "control ", "search ", "browse ", "visit ", "click ", "type ", "kholo", "chalao")
 		desktopHint := containsAny(lower, "desktop", "pc", "laptop", "screen", "brave", "cursor", "keyboard", "terminal", "files", "calculator", "vs code", "app")
 		browserHint := urlMatch != "" || containsAny(lower, "browser", "website", "youtube", "web ", "chrome", "page", "cloud")
-		if isAdmin && ((forceTask && !browserHint) || (actionVerb && desktopHint)) {
+		if isAdmin && ((forceTask && desktopHint) || (actionVerb && desktopHint)) {
 			return intentDecision{Route: "desktop", Goal: prompt, TargetURL: urlMatch}
 		}
 		if actionVerb && browserHint || forceTask {

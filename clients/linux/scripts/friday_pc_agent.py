@@ -25,6 +25,9 @@ import urllib.request
 import wave
 from pathlib import Path
 
+from desk_safety import LocalStop, stop_token
+from desk_input import DesktopFence, paused
+
 import numpy as np
 
 REPO_ROOT = Path(os.environ.get("FRIDAY_REPO_ROOT", "/home/ajay/Documents/FRIDAY"))
@@ -132,8 +135,9 @@ class FridayPcAgent:
             env.setdefault("WAYLAND_DISPLAY", "wayland-0")
             env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
             env["GDK_BACKEND"] = "x11"
+            env["FRIDAY_DEV_TOKEN"] = self.token
             self.card_proc = subprocess.Popen(
-                ["python3", script, "--coord-url", self.coord_url, "--token", self.token, "--video", video],
+                ["python3", script, "--coord-url", self.coord_url, "--video", video],
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -153,7 +157,7 @@ class FridayPcAgent:
         while self.running:
             try:
                 wake_on = read_wake_enabled()
-                caps = ["desktop_control", "vision_cursor", "wake_word:" + ("on" if wake_on else "off"), "voice_card"]
+                caps = ["wake_word:" + ("on" if wake_on else "off"), "voice_card"] + ([] if paused() else ["desktop_control", "portal_required"])
                 api_json(
                     self.coord_url,
                     self.token,
@@ -205,7 +209,7 @@ class FridayPcAgent:
                             self.launch_voice_card()
                         elif cname == "refresh_telemetry":
                             wake_on = read_wake_enabled()
-                            caps = ["desktop_control", "vision_cursor", "wake_word:" + ("on" if wake_on else "off"), "voice_card"]
+                            caps = ["wake_word:" + ("on" if wake_on else "off"), "voice_card"] + ([] if paused() else ["desktop_control", "portal_required"])
                             api_json(
                                 self.coord_url,
                                 self.token,
@@ -238,7 +242,7 @@ class FridayPcAgent:
                 pass
             time.sleep(1.5)
 
-    def _run_claimed_task(self, claimed: dict):
+    def _run_claimed_task(self, claimed: dict, fence):
         task_id = claimed["task_id"]
         step = claimed.get("step", "execute")
         gen = int(claimed.get("generation", 1))
@@ -251,6 +255,8 @@ class FridayPcAgent:
 
         agent_script = str(REPO_ROOT / "workers" / "jobs" / "vision_desktop_agent.py")
         env = dict(os.environ)
+        env["FRIDAY_WORKER_GENERATION"] = str(gen)
+        env["FRIDAY_WORKER_ID"] = self.worker_id
         env["FRIDAY_WORKER_TOKEN"] = self.token
         env.setdefault("DISPLAY", ":0")
         env.setdefault("WAYLAND_DISPLAY", "wayland-0")
@@ -260,23 +266,36 @@ class FridayPcAgent:
             if cands:
                 env["XAUTHORITY"] = cands[0]
 
+        fence.check()
         proc = subprocess.Popen(
             ["python3", agent_script, "--coord-url", self.coord_url, "--task-id", task_id, "--prompt", prompt],
             env=env,
             cwd=str(REPO_ROOT),
         )
-        # Renew lease periodically until vision_desktop_agent finishes
-        while proc.poll() is None:
-            time.sleep(25)
-            if proc.poll() is not None:
-                break
-            api_json(
-                self.coord_url,
-                self.token,
-                "POST",
-                f"/v1/steps/{task_id}/{step}/renew",
-                {"worker": self.worker_id, "generation": gen, "lease_seconds": 120},
-            )
+        # The old 25 s sleep left children running after Stop or a lost lease.
+        try:
+            renew_at = time.monotonic()+25
+            while proc.poll() is None:
+                fence.check()
+                if not self.running:
+                    raise LocalStop()
+                if time.monotonic() >= renew_at:
+                    status,_ = api_json(self.coord_url,self.token,"POST",
+                        f"/v1/steps/{task_id}/{step}/renew",
+                        {"worker":self.worker_id,"generation":gen,"lease_seconds":120}, timeout=3)
+                    if status != 200:
+                        raise LocalStop("Lease lost")
+                    renew_at = time.monotonic()+25
+                time.sleep(.12)
+        except Exception:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            raise LocalStop("Desktop task interrupted")
         rc = proc.returncode
         if rc != 0:
             api_json(
@@ -284,12 +303,13 @@ class FridayPcAgent:
                 self.token,
                 "POST",
                 f"/v1/tasks/{task_id}/worker-status",
-                {"state": "failed", "receipt": f"PC agent exited with code {rc}"},
+                {"generation": gen, "worker": self.worker_id, "state": "failed", "receipt": f"PC agent exited with code {rc}"},
             )
 
     def task_claim_loop(self):
         while self.running:
             try:
+                fence = DesktopFence()
                 st, claimed = api_json(
                     self.coord_url,
                     self.token,
@@ -298,7 +318,14 @@ class FridayPcAgent:
                     {"worker": self.worker_id, "target": self.worker_id, "lease_seconds": 120},
                 )
                 if st == 200 and claimed.get("task_id"):
-                    self._run_claimed_task(claimed)
+                    try:
+                        fence.check()
+                        self._run_claimed_task(claimed,fence)
+                    except LocalStop:
+                        api_json(self.coord_url, self.token, "POST",
+                                 f"/v1/tasks/{claimed['task_id']}/worker-status",
+                                 {"generation": claimed.get("generation"), "worker": self.worker_id, "state": "cancelled", "receipt": "Local session changed during claim"})
+                        continue
                     continue
             except Exception:
                 pass
@@ -333,7 +360,7 @@ class FridayPcAgent:
                 env = dict(os.environ)
                 env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
                 proc = subprocess.Popen(
-                    ["pw-record", "--rate=16000", "--channels=1", "--format=s16", "-"],
+                    ["pw-record", "-P", '{ application.name = "FRIDAY wake" }', "--rate=16000", "--channels=1", "--format=s16", "-"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     env=env,
@@ -385,10 +412,19 @@ class FridayPcAgent:
             threading.Thread(target=self.task_claim_loop, daemon=True),
             threading.Thread(target=self.wake_word_loop, daemon=True),
         ]
+        stamp = stop_token()
         for t in threads:
             t.start()
         while self.running:
-            time.sleep(0.5)
+            time.sleep(0.25)
+            try:
+                current = stop_token()
+            except LocalStop:
+                self.stop_voice_card()
+                continue
+            if current != stamp:
+                self.stop_voice_card()
+                stamp = current
 
     def stop(self):
         self.running = False

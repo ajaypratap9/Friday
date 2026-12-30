@@ -30,6 +30,18 @@ else
   install -m 0755 <(printf '#!/usr/bin/env sh\necho "friday-linux stub installed clean"\n') "$PREFIX/bin/friday-linux"
 fi
 
+for module in desk_probe desk_camera desk_power desk_mode desk_safety desk_arrival desk_audio desk_presence desk_displays desk_map desk_screens desk_board desk_lab desk_studio desk_export desk_research desk_practice desk_hands desk_gestures desk_apps desk_input desk_controls desk_tasks desk_dashboard desk_portal; do
+  install -m 0644 "$REPO_ROOT/clients/linux/scripts/$module.py" "$PREFIX/bin/$module.py"
+done
+for asset in desk_dashboard.html desk_friends.html; do
+  install -m 0644 "$REPO_ROOT/clients/linux/scripts/$asset" "$PREFIX/bin/$asset"
+done
+mkdir -p "$PREFIX/bin/models"
+for asset in face_detection_yunet_2023mar.onnx LICENSE-yunet; do
+  install -m 0644 "$REPO_ROOT/clients/linux/scripts/models/$asset" "$PREFIX/bin/models/$asset"
+done
+install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday-volunteer" "$PREFIX/bin/friday-volunteer"
+install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday-setup-hands" "$PREFIX/bin/friday-setup-hands"
 install -m 0755 "$REPO_ROOT/clients/linux/scripts/panel_gtk4.py" "$PREFIX/bin/friday-panel"
 install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday_pc_agent.py" "$PREFIX/bin/friday-pc-agent"
 install -m 0755 "$REPO_ROOT/clients/linux/scripts/friday_voice_card.py" "$PREFIX/bin/friday-voice-card"

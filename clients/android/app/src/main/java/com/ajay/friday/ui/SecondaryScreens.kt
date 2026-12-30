@@ -116,6 +116,7 @@ fun CallScreen(
     audioSnapshot: CallAudioSnapshot = CallAudioSnapshot(),
     cameraSelection: CameraSelectionState = CameraSelectionState(),
     duplexConnected: Boolean = false,
+    firstMicMs: Long? = null,
     duplexModel: String = "",
     audioLevel: Float = 0f,
     speakerOn: Boolean = false,
@@ -167,8 +168,14 @@ fun CallScreen(
     val secs = elapsedSec % 60L
     val timerLabel = "%02d:%02d".format(mins, secs)
 
+    val voiceStatus = when {
+        audioSnapshot.muted -> "Muted"
+        firstMicMs == null -> "Starting microphone…"
+        !duplexConnected -> "Mic on · Connecting to FRIDAY…"
+        else -> "Listening · $timerLabel"
+    }
     val pillLabel = when (audioSnapshot.lifecycle) {
-        CallLifecycleState.ACTIVE -> if (duplexConnected) "Live HD • $timerLabel" else "Live • Gen ${audioSnapshot.turnGeneration}"
+        CallLifecycleState.ACTIVE -> voiceStatus
         CallLifecycleState.INTERRUPTING -> "Interrupting"
         CallLifecycleState.RECONNECTING -> "Reconnecting"
         CallLifecycleState.CLOSED -> "Ended (Closed)"
@@ -705,8 +712,7 @@ fun CallScreen(
             Spacer(Modifier.height(6.dp))
             Text(
                 text = when {
-                    isActive && duplexConnected -> timerLabel
-                    isActive -> audioSnapshot.statusBanner
+                    isActive -> voiceStatus
                     else -> audioSnapshot.statusBanner
                 },
                 color = InkMuted,

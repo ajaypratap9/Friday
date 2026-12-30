@@ -21,13 +21,13 @@ import (
 )
 
 var (
-	ErrInvalidToolSpec       = errors.New("valid name, version, publisher, license, arch, 64-hex sha256, allowed_dirs, verify_cmd, and uninstall_instructions are required")
-	ErrWebConsentForbidden   = errors.New("webpage commands cannot serve as installation consent without isolated smoke test and explicit approval")
-	ErrSmokeTestRequired     = errors.New("disposable credential-free smoke test must pass before registering a tool")
-	ErrToolNotFound          = errors.New("tool not found")
-	ErrDigestMismatch        = errors.New("tool manifest or version changed after review; re-approval required")
-	ErrHostApprovalRequired  = errors.New("unapproved package or missing exact owner authorization for host installation")
-	ErrDirectoryOutOfBounds  = errors.New("target directory is outside tool allowed_dirs boundary")
+	ErrInvalidToolSpec      = errors.New("valid name, version, publisher, license, arch, 64-hex sha256, allowed_dirs, verify_cmd, and uninstall_instructions are required")
+	ErrWebConsentForbidden  = errors.New("webpage commands cannot serve as installation consent without isolated smoke test and explicit approval")
+	ErrSmokeTestRequired    = errors.New("disposable credential-free smoke test must pass before registering a tool")
+	ErrToolNotFound         = errors.New("tool not found")
+	ErrDigestMismatch       = errors.New("tool manifest or version changed after review; re-approval required")
+	ErrHostApprovalRequired = errors.New("unapproved package or missing exact owner authorization for host installation")
+	ErrDirectoryOutOfBounds = errors.New("target directory is outside tool allowed_dirs boundary")
 )
 
 type ToolRecord struct {
@@ -137,6 +137,13 @@ func ComputeReviewDigest(t ToolRecord) string {
 // ProposeTool validates metadata, rejects untrusted webpage commands and un-smoketested tools,
 // invalidates any prior version approval if upgrading an existing tool_id, and records pending_review.
 func (s *Service) ProposeTool(ctx context.Context, in ProposeToolInput) (ToolRecord, error) {
+	if strings.TrimSpace(in.Name) == EvidenceOperation {
+		return ToolRecord{}, ErrInvalidToolSpec
+	}
+	return s.proposeTool(ctx, in)
+}
+
+func (s *Service) proposeTool(ctx context.Context, in ProposeToolInput) (ToolRecord, error) {
 	in.Owner = strings.TrimSpace(in.Owner)
 	in.Name = strings.TrimSpace(in.Name)
 	in.Version = strings.TrimSpace(in.Version)

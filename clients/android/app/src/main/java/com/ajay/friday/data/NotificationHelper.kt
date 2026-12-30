@@ -21,6 +21,8 @@ import com.ajay.friday.R
  * including `CallStyle` incoming call invitations on API 31+ without leaking incident text on lockscreen.
  */
 object NotificationHelper {
+    // Reject forged call actions delivered to the exported launcher.
+    internal val actionNonce = java.util.UUID.randomUUID().toString()
     const val CHANNEL_ID = "friday_general"
     const val CHANNEL_CALL_INVITES = "friday_priority_calls_sunflower_v2"
     const val TEST_NOTIFICATION_ID = 7001
@@ -105,6 +107,7 @@ object NotificationHelper {
         callId: String,
         privacySafeTitle: String = "FRIDAY Priority Call",
         fullScreenPendingIntent: PendingIntent? = null,
+        timeoutMs: Long = 35_000L,
     ): Result<Notification> {
         if (!hasNotificationPermission(context)) {
             return Result.failure(SecurityException("POST_NOTIFICATIONS permission denied"))
@@ -114,6 +117,8 @@ object NotificationHelper {
         val baseIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: Intent().setClassName(context.packageName, "com.ajay.friday.MainActivity")
         baseIntent.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        baseIntent.action = "com.ajay.friday.CALL.$callId"
+        baseIntent.putExtra("friday_call_nonce", actionNonce)
         val answerIntent = Intent(baseIntent).putExtra("friday_call_action", "answer").putExtra("friday_call_id", callId)
         val declineIntent = Intent(baseIntent).putExtra("friday_call_action", "decline").putExtra("friday_call_id", callId)
 
@@ -133,6 +138,7 @@ object NotificationHelper {
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(contentPi)
+                .setTimeoutAfter(timeoutMs.coerceAtLeast(1L))
                 .setOngoing(useCallStyle)
                 .setAutoCancel(true)
 
@@ -142,7 +148,7 @@ object NotificationHelper {
                     .setImportant(true)
                     .build()
                 builder.style = Notification.CallStyle.forIncomingCall(caller, declinePi, answerPi)
-                if (canUseFullScreenIntent(context) || fullScreenPendingIntent != null) {
+                if (canUseFullScreenIntent(context) && fullScreenPendingIntent != null) {
                     builder.setFullScreenIntent(fullScreenPi, true)
                 }
             } else {
@@ -157,8 +163,7 @@ object NotificationHelper {
         }
 
         // Prefer CallStyle when foreground/full-screen eligible; fall back to standard call notification on OEM/API 34+ denials.
-        val preferCallStyle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            (fullScreenPendingIntent != null || canUseFullScreenIntent(context))
+        val preferCallStyle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val primary = buildCallNotification(useCallStyle = preferCallStyle)
         val posted = runCatching {
             nm.notify(CALL_NOTIFICATION_ID, primary)

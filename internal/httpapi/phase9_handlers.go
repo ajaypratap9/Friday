@@ -256,6 +256,11 @@ func (s *Server) handleGetTakeover(w http.ResponseWriter, r *http.Request, owner
 		return
 	}
 	st, err := s.tasks.GetTakeoverState(r.Context(), taskOwner, taskID)
+	// Ownership was checked above. A fresh desktop task has no takeover row yet.
+	if errors.Is(err, tasks.ErrTaskNotFound) && r.URL.Query().Get("initial") == "1" {
+		writeJSON(w, http.StatusOK, tasks.BrowserTakeoverState{TaskID: taskID, State: "automated"})
+		return
+	}
 	if err != nil {
 		s.writeTaskErr(w, err)
 		return

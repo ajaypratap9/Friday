@@ -1,0 +1,83 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FRIDAY · Desk</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:5vw;max-width:1280px;background:#0b1019;color:#eaf2fe;font:16px/1.5 system-ui}
+header,article{display:flex;justify-content:space-between;align-items:baseline;gap:16px;flex-wrap:wrap}header{border-bottom:2px solid #ef565f}
+h1{font-size:32px;letter-spacing:-1px;margin:0 0 16px}h2,small,span{color:#9dadc5;font:14px/1.5 monospace}
+h2{text-transform:uppercase;letter-spacing:2px;margin:0 0 14px;color:#70ddce}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(385px,100%),1fr));gap:18px;margin-top:30px}
+canvas{max-width:100%;height:auto;border-radius:10px;margin-top:10px}section{background:#141d2a;border:1px solid #28374a;border-radius:16px;padding:24px}
+article{padding:12px 0;border-top:1px solid #273547;overflow-wrap:anywhere}small{display:block;width:100%}p{color:#a9bcd0}
+</style>
+<header><h1>FRIDAY / Desk</h1><span id="stamp">Connecting</span></header>
+<main></main><p>Private view · Switch on Presentation before sharing a screen.</p>
+<script>
+const key=location.hash.slice(1), main=document.querySelector('main'), stamp=document.querySelector('#stamp')
+history.replaceState(null,'','/')
+function el(parent,tag,text){let n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
+function section(name){let s=el(main,'section','');el(s,'h2',name);return s}
+function row(s,title,value,details){let a=el(s,'article','');el(a,'b',title);el(a,'span',value);if(details)el(a,'small',details)}
+function hide(){main.replaceChildren();stamp.textContent='Private view hidden'}
+// Local north-up projection. No map tiles or coordinate requests to third parties.
+function plot(shares){
+ if(!shares.length)return
+ const map=section('Shared locations · north up')
+ const canvas=el(map,'canvas','');canvas.width=660;canvas.height=360
+ const ctx=canvas.getContext('2d'), center=shares[0].f
+ const pts=shares.map(({f})=>[(((f.lon-center.lon+540)%360)-180)*111320*Math.cos(center.lat*Math.PI/180),(center.lat-f.lat)*111320])
+ const scale=Math.max(1,...pts.map(([x,y])=>Math.max(Math.abs(x)/260,Math.abs(y)/115)))
+ ctx.fillStyle='#0b1621';ctx.fillRect(0,0,660,360);ctx.strokeStyle='#233a4b'
+ for(let x=30;x<660;x+=60){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,360);ctx.stroke()}
+ for(let y=0;y<360;y+=60){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(660,y);ctx.stroke()}
+ ctx.font='20px system-ui';ctx.fillStyle='#b7c6d5';ctx.fillText('N ↑     Grid ≈ '+Math.round(scale*60)+' m',20,32)
+ pts.forEach(([dx,dy],i)=>{
+  let x=330+dx/scale,y=180+dy/scale
+  for(const [radius,color] of [[Math.min(500,shares[i].f.accuracy_m/scale),'#70ddce24'],[13,'#70ddce']]){
+   ctx.beginPath();ctx.fillStyle=color;ctx.arc(x,y,radius,0,2*Math.PI);ctx.fill()
+  }
+  ctx.fillStyle='#102331';ctx.fillText(String(i+1),x-6,y+7)
+  row(map,(i+1)+' · '+shares[i].name,'±'+Math.round(shares[i].f.accuracy_m)+' m')
+ })
+ setTimeout(()=>map.remove(),Math.min(...shares.map(s=>s.remaining)))
+}
+function show({desk,remote:r}){
+ hide()
+ stamp.textContent='Updated '+new Date().toLocaleTimeString()
+ const home=section('This desk')
+ row(home,'Camera',desk.camera)
+ desk.screens.forEach((v,i)=>row(home,'Display '+(i+1),v))
+ if(!r){row(home,'Coordinator','Offline or signed out');return}
+ const jobs=section('Work queue')
+ row(jobs,'Awaiting approval',r.approvals)
+ for(const [state,n] of Object.entries(r.jobs))if(state!=='waiting_approval')row(jobs,state.replaceAll('_',' '),n)
+ const shares=[]
+ const devices=section('Devices · '+r.devices.length)
+ for(const d of r.devices){
+ row(devices,d.display_name||d.device_id,d.presence_status.replaceAll('_',' '),[d.platform,Math.floor(d.last_seen_ago_ms/1000)+'s ago',...(d.capabilities||[])].join(' · '))
+ const f=r.locations[d.device_id]
+ if(f&&f.expires_utc>r.now&&f.timestamp>r.now-60000){
+ shares.push({name:d.display_name||d.device_id,f,remaining:Math.min(f.expires_utc,f.timestamp+60000)-r.now})
+ const fix=el(devices,'small',[f.lat.toFixed(4),f.lon.toFixed(4),'±'+Math.round(f.accuracy_m)+' m',Math.max(0,Math.floor((r.now-f.timestamp)/1000))+'s ago','until '+new Date(f.expires_utc).toLocaleTimeString()].join(' · '))
+ setTimeout(()=>fix.remove(),Math.min(f.expires_utc,f.timestamp+60000)-r.now)
+ }
+ }
+ plot(shares)
+ const calls=section('Recent calls')
+ if(!r.calls.length)el(calls,'p','No calls yet')
+ for(const c of r.calls)row(calls,c.id,c.state==='offered'&&c.ringing?'ringing':c.state,c.state==='offered'?c.accepted+' awaiting phone · '+c.ringing+' ringing · '+c.failed+' push failed':'')
+}
+let seq=0
+async function poll(){
+ const id=++seq
+ if(document.hidden||!key)return hide()
+ try{
+ const res=await fetch('/status',{headers:{'X-Desk':key},cache:'no-store',signal:AbortSignal.timeout(5000)})
+ if(!res.ok)throw Error()
+ const data=await res.json()
+ if(id===seq&&!document.hidden)show(data)
+ }catch{if(id===seq){hide();stamp.textContent='Reopen from the private desk panel'}}
+ if(id===seq)setTimeout(()=>{if(id===seq)poll()},2000)
+}
+document.addEventListener('visibilitychange',poll)
+window.addEventListener('pagehide',()=>{seq++;hide()})
+poll()
+</script></html>

@@ -65,27 +65,16 @@ pub struct OsAtspiInspector;
 
 impl AccessibilityInspector for OsAtspiInspector {
     fn focused_surface(&self) -> Result<FocusedSurface, String> {
-        let script = r#"
-import gi
-gi.require_version('Atspi', '2.0')
-from gi.repository import Atspi
-d = Atspi.get_desktop(0)
-for i in range(d.get_child_count()):
-    app = d.get_child_at_index(i)
-    if not app:
-        continue
-    for j in range(app.get_child_count()):
-        win = app.get_child_at_index(j)
-        if not win:
-            continue
-        st = win.get_state_set()
-        if st and st.contains(Atspi.StateType.ACTIVE):
-            print(f"{app.get_name() or 'unknown'}\t{win.get_name() or 'untitled'}\t{win.get_role_name() or 'frame'}")
-            raise SystemExit(0)
-print("unknown\tunknown\tunknown")
-"#;
+        let installed = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("desk_input.py");
+        let script = if installed.is_file() {
+            installed
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/desk_input.py")
+        };
         let out = Command::new("python3")
-            .args(["-c", script])
+            .arg(script)
             .output()
             .map_err(|e| format!("atspi query failed: {e}"))?;
         if !out.status.success() {
@@ -96,13 +85,17 @@ print("unknown\tunknown\tunknown")
         let app_id = (*parts.first().unwrap_or(&"unknown")).to_string();
         let window_title = (*parts.get(1).unwrap_or(&"unknown")).to_string();
         let role = (*parts.get(2).unwrap_or(&"unknown")).to_string();
-        let unknown = app_id == "unknown" || role.contains("password");
+        let revision = parts
+            .get(3)
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("Invalid AT-SPI revision")?;
+        let unknown = app_id == "unknown" || role != "frame" || revision == 0;
         Ok(FocusedSurface {
             app_id,
             window_title,
             control_role: role,
             control_name: String::new(),
-            surface_revision: 1,
+            surface_revision: revision,
             is_sensitive_or_unknown_dialog: unknown,
         })
     }
@@ -190,10 +183,13 @@ pub fn assist_type_chunks(
             });
         }
 
-        let surface = inspector.focused_surface()?;
+        let surface = inspector.focused_surface().inspect_err(|_| {
+            input_fence.release_all();
+        })?;
+        let changed = typed != 0 && last_rev != surface.surface_revision;
         last_rev = surface.surface_revision;
 
-        if surface.is_sensitive_or_unknown_dialog {
+        if surface.is_sensitive_or_unknown_dialog || last_rev == 0 {
             let _ = input_fence.release_all();
             return Ok(AssistOutcome::AbortedSensitiveOrUnknownDialog {
                 observed_role: surface.control_role,
@@ -201,7 +197,8 @@ pub fn assist_type_chunks(
             });
         }
 
-        if surface.app_id != target.app_id || surface.window_title != target.window_title {
+        if changed || surface.app_id != target.app_id || surface.window_title != target.window_title
+        {
             let released = input_fence.release_all();
             return Ok(AssistOutcome::AbortedFocusChanged {
                 expected_window: target.window_title.clone(),
@@ -212,7 +209,15 @@ pub fn assist_type_chunks(
             });
         }
 
-        injector.type_chunk(chunk)?;
+        if !stop_ctrl.allow_action_for_generation(expected_generation) {
+            input_fence.release_all();
+            return Ok(AssistOutcome::AbortedGenerationStopped {
+                chunks_typed: typed,
+            });
+        }
+        injector.type_chunk(chunk).inspect_err(|_| {
+            input_fence.release_all();
+        })?;
         typed += 1;
     }
 

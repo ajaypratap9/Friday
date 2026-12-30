@@ -20,6 +20,9 @@ object CallRingtoneController {
     @Volatile
     private var ringing = false
 
+    fun isPlaying() = runCatching { mediaPlayer?.isPlaying == true }.getOrDefault(false)
+
+    @Synchronized
     fun startRinging(context: Context) {
         if (ringing) return
         ringing = true
@@ -61,6 +64,7 @@ object CallRingtoneController {
         }
     }
 
+    @Synchronized
     fun stopRinging(context: Context? = null) {
         ringing = false
         val player = mediaPlayer

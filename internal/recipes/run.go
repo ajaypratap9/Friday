@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/ajay/friday/internal/tools"
 )
 
 type DryRunInput struct {
@@ -24,31 +26,33 @@ type DryRunInput struct {
 }
 
 type DryRunOutcome struct {
-	RunID         string `json:"run_id"`
-	RecipeID      string `json:"recipe_id"`
-	Version       int    `json:"version"`
-	Passed        bool   `json:"passed"`
-	FailureCode   string `json:"failure_code,omitempty"`
-	Explanation   string `json:"explanation"`
-	RequiresReview bool  `json:"requires_review"`
+	RunID          string `json:"run_id"`
+	RecipeID       string `json:"recipe_id"`
+	Version        int    `json:"version"`
+	Passed         bool   `json:"passed"`
+	FailureCode    string `json:"failure_code,omitempty"`
+	Explanation    string `json:"explanation"`
+	RequiresReview bool   `json:"requires_review"`
 }
 
 type ExecuteRecipeInput struct {
-	RecipeID         string   `json:"recipe_id"`
-	ExpectedGrant    string   `json:"grant_digest"`
-	TargetOutputDir  string   `json:"target_output_dir"`
-	ObservedLocators []string `json:"observed_locators"`
-	DedupKey         string   `json:"dedup_key,omitempty"`
-	PublishRequested bool     `json:"publish_requested,omitempty"`
+	Sources          []tools.PublicSource `json:"sources,omitempty"`
+	RecipeID         string               `json:"recipe_id"`
+	ExpectedGrant    string               `json:"grant_digest"`
+	TargetOutputDir  string               `json:"target_output_dir"`
+	ObservedLocators []string             `json:"observed_locators"`
+	DedupKey         string               `json:"dedup_key,omitempty"`
+	PublishRequested bool                 `json:"publish_requested,omitempty"`
 }
 
 type ExecutionOutcome struct {
-	RunID         string `json:"run_id"`
-	RecipeID      string `json:"recipe_id"`
-	Version       int    `json:"version"`
-	Status        string `json:"status"` // executed, paused_review_required, failed
-	Explanation   string `json:"explanation"`
-	Paused        bool   `json:"paused"`
+	Board       *tools.EvidenceBoard `json:"board,omitempty"`
+	RunID       string               `json:"run_id"`
+	RecipeID    string               `json:"recipe_id"`
+	Version     int                  `json:"version"`
+	Status      string               `json:"status"` // executed, paused_review_required, failed
+	Explanation string               `json:"explanation"`
+	Paused      bool                 `json:"paused"`
 }
 
 func computeApprovalGrantDigest(owner, recipeID string, version int, reviewDigest, allowedOutputDir string) string {
@@ -130,6 +134,10 @@ func (s *Service) ReviewAndApproveRecipe(ctx context.Context, owner, recipeID, e
 	if err != nil {
 		return RecipeRecord{}, err
 	}
+	if _, err := s.checkEvidence(ctx, rec, rec.AllowedOutputDir); err != nil {
+		return RecipeRecord{}, ErrFreshReviewRequired
+	}
+
 	currentDigest := ComputeReviewDigest(rec)
 	if subtle.ConstantTimeCompare([]byte(currentDigest), []byte(strings.TrimSpace(expectedReviewDigest))) != 1 {
 		return RecipeRecord{}, ErrFreshReviewRequired
@@ -185,6 +193,9 @@ func (s *Service) DryRun(ctx context.Context, owner, recipeID string, in DryRunI
 		}, nil
 	}
 
+	if _, err := s.checkEvidence(ctx, rec, in.OutputDir); err != nil {
+		return recordRun("paused_review_required", "SKILL_REVOKED", "Review the skill version and grant", false, true)
+	}
 	if !in.SampleInputsPresent {
 		return recordRun("failed", "MISSING_SAMPLE_INPUT", "sample input missing for dry run", false, false)
 	}
@@ -225,6 +236,10 @@ func (s *Service) ScheduleRecipe(ctx context.Context, owner, recipeID string, ex
 	if err != nil {
 		return RecipeRecord{}, err
 	}
+	if _, err := s.checkEvidence(ctx, rec, rec.AllowedOutputDir); err != nil {
+		return RecipeRecord{}, ErrFreshReviewRequired
+	}
+
 	if rec.Status != "reviewed" || rec.Version != expectedVersion || rec.ApprovedGrantDigest == "" {
 		return RecipeRecord{}, ErrFreshReviewRequired
 	}
@@ -312,6 +327,20 @@ func (s *Service) ExecuteRecipe(ctx context.Context, owner string, in ExecuteRec
 		return pauseWithReason(fmt.Sprintf("Output folder changed from %q to %q; execution paused before writing to wrong destination", approvedOut, targetOut), ErrDestinationChanged)
 	}
 
+	var board *tools.EvidenceBoard
+	isEvidence, err := s.checkEvidence(ctx, rec, targetOut)
+	if err != nil {
+		return pauseWithReason("Skill changed or revoked", ErrFreshReviewRequired)
+	}
+	if isEvidence {
+		result, err := tools.GroupSources(in.Sources)
+		if err != nil {
+			return ExecutionOutcome{}, ErrInvalidRecipeSpec
+		}
+		board = &result
+	} else if len(in.Sources) > 0 {
+		return ExecutionOutcome{}, ErrInvalidRecipeSpec
+	}
 	if len(in.ObservedLocators) > 0 {
 		obs := map[string]bool{}
 		for _, loc := range in.ObservedLocators {
@@ -349,6 +378,9 @@ func (s *Service) ExecuteRecipe(ctx context.Context, owner string, in ExecuteRec
 	)
 	if err != nil {
 		return ExecutionOutcome{}, err
+	}
+	if board != nil {
+		return ExecutionOutcome{Board: board, RunID: runID, RecipeID: rec.RecipeID, Version: rec.Version, Status: "executed", Explanation: "Grouped public references in memory."}, nil
 	}
 	return ExecutionOutcome{
 		RunID:       runID,

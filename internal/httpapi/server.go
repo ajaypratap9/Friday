@@ -3,7 +3,6 @@ package httpapi
 
 import (
 	"bufio"
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -137,15 +136,6 @@ type Server struct {
 }
 
 // SetTaskLauncher registers an optional local host/worker launcher for chat-triggered tasks.
-// UpdateWorkerTaskFail allows local coordinator task launchers to record immediate launch failures
-// instead of leaving tasks stuck in queued/launching state.
-func (s *Server) UpdateWorkerTaskFail(ctx context.Context, owner, taskID, receipt string) {
-	if owner == "" || taskID == "" {
-		return
-	}
-	_ = s.tasks.UpdateWorkerTaskState(ctx, owner, taskID, "failed", receipt)
-}
-
 func (s *Server) SetTaskLauncher(fn func(TaskLaunchRequest)) {
 	s.taskLauncher = fn
 }
@@ -198,16 +188,16 @@ func NewServer(st *store.Store, authenticator Authenticator, logger *slog.Logger
 		alerts:    alerts.NewService(st),
 		calls:     calls.NewService(st),
 		authSvc:   auth.NewService(st),
-		chatSvc: chat.NewService(st),
-		devices: devices.NewService(st),
-		tools:   tools.NewService(st),
-		recipes: recipes.NewService(st),
-		live:    models.NewLiveSessionService(nil, st.Clock()),
-		auth:    authenticator,
-		updates: newUpdateManager(updatesDir),
-		cognee:  memory.NewCogneeClient(""),
-		logger:  logger,
-		mux:     http.NewServeMux(),
+		chatSvc:   chat.NewService(st),
+		devices:   devices.NewService(st),
+		tools:     tools.NewService(st),
+		recipes:   recipes.NewService(st),
+		live:      models.NewLiveSessionService(nil, st.Clock()),
+		auth:      authenticator,
+		updates:   newUpdateManager(updatesDir),
+		cognee:    memory.NewCogneeClient(""),
+		logger:    logger,
+		mux:       http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -251,6 +241,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/auth/scopes", s.requireAuthWithRole(s.handleGetCallerScopes))
 	s.mux.HandleFunc("GET /v1/users/scopes", s.requireAdmin(s.handleListAllUserScopes))
 	s.mux.HandleFunc("PUT /v1/users/scopes", s.requireAdmin(s.handleUpdateUserScopes))
+	s.mux.HandleFunc("POST /v1/volunteers/sync", s.handleVolunteerSync)
+	s.mux.HandleFunc("PUT /v1/volunteers/{id}/preview", s.requireAdmin(s.handleVolunteerPreview))
+	s.mux.HandleFunc("GET /v1/volunteers/{id}/preview", s.requireAdmin(s.handleVolunteerPreview))
 	s.mux.HandleFunc("POST /v1/pairings/{id}/claim", s.handleClaimPairing)
 	s.mux.HandleFunc("POST /v1/sessions/refresh", s.handleRefreshSession)
 
@@ -286,13 +279,17 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /v1/alerts/preferences", s.requireAdmin(s.handleSetAlertPreferences))
 	s.mux.HandleFunc("GET /v1/alerts/incidents", s.requireAdmin(s.handleListIncidents))
 	s.mux.HandleFunc("POST /v1/alerts/signals", s.requireAdmin(s.handleIngestSignal))
+	s.mux.HandleFunc("GET /v1/desk/briefing", s.requireAdmin(s.handleDeskBrief))
+	s.mux.HandleFunc("PUT /v1/calls/endpoint", s.requireAuthWithRole(s.handlePushRegistration))
+	s.mux.HandleFunc("DELETE /v1/calls/endpoint", s.requireAuthWithRole(s.handlePushRegistration))
+	s.mux.HandleFunc("POST /v1/calls/{id}/ringing", s.requireAuthWithRole(s.handleRinging))
 	s.mux.HandleFunc("GET /v1/calls", s.requireAdmin(s.handleListCalls))
 	s.mux.HandleFunc("GET /v1/calls/pending", s.requireAuthWithRole(s.handlePendingCalls))
 	s.mux.HandleFunc("GET /v1/calls/transcripts", s.requireAuthWithRole(s.handleListCallTranscripts))
 	s.mux.HandleFunc("GET /v1/relays", s.requireAuthWithRole(s.handleListRelays))
 	s.mux.HandleFunc("GET /v1/profiles", s.requireAdmin(s.handleListBehaviorProfiles))
 	s.mux.HandleFunc("POST /v1/calls", s.requireAdmin(s.handleCreateCallInvite))
-	s.mux.HandleFunc("POST /v1/calls/{id}/accept", s.requireAuth(s.handleAcceptCall))
+	s.mux.HandleFunc("POST /v1/calls/{id}/accept", s.requireAuthWithRole(s.handleAcceptCall))
 	s.mux.HandleFunc("POST /v1/calls/{id}/decline", s.requireAuth(s.handleDeclineCall))
 	s.mux.HandleFunc("POST /v1/calls/{id}/end", s.requireAuth(s.handleEndCall))
 	s.mux.HandleFunc("POST /v1/proactive/tick", s.requireAdmin(s.handleProactiveTick))
@@ -326,6 +323,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/frame", s.requireAuthWithRole(s.handlePostTakeoverFrame))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/takeover/input", s.requireAuthWithRole(s.handlePostTakeoverInput))
 	s.mux.HandleFunc("GET /v1/tasks/{id}/takeover/inputs", s.requireAuthWithRole(s.handleConsumeTakeoverInputs))
+	s.mux.HandleFunc("GET /v1/desk/overview", s.requireAdmin(s.handleDeskOverview))
+	s.mux.HandleFunc("GET /v1/desk/tasks", s.requireAdmin(s.handleDeskTasks))
+	s.mux.HandleFunc("POST /v1/desk/reference", s.requireAdmin(s.handleDeskReference))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/checkpoint", s.requireAdmin(s.handleCheckpoint))
+	s.mux.HandleFunc("POST /v1/tasks/{id}/resume", s.requireAuthWithRole(s.handleResumeLive))
 	s.mux.HandleFunc("POST /v1/tasks/{id}/worker-status", s.requireAdmin(s.handleWorkerTaskStatus))
 	s.mux.HandleFunc("POST /v1/artifacts", s.requireAdmin(s.handleCreateArtifact))
 	s.mux.HandleFunc("GET /v1/artifacts", s.requireAdmin(s.handleListArtifacts))
@@ -338,6 +340,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/steps/{task}/{step}/reconcile", s.requireAdmin(s.handleReconcileStep))
 
 	s.mux.HandleFunc("GET /v1/tools", s.requireAdmin(s.handleListTools))
+	s.mux.HandleFunc("POST /v1/tools/evidence", s.requireAdmin(s.handleProposeEvidence))
+	s.mux.HandleFunc("POST /v1/recipes/evidence", s.requireAdmin(s.handleCompileEvidence))
 	s.mux.HandleFunc("POST /v1/tools/propose", s.requireAdmin(s.handleProposeTool))
 	s.mux.HandleFunc("POST /v1/tools/{id}/approve", s.requireAdmin(s.handleApproveTool))
 	s.mux.HandleFunc("POST /v1/tools/{id}/authorize", s.requireAdmin(s.handleAuthorizeTool))
@@ -766,7 +770,7 @@ func (s *Server) handleGetSnapshot(w http.ResponseWriter, r *http.Request, owner
 	writeJSON(w, http.StatusOK, snap)
 }
 
-func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner, _ string) {
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner, device string) {
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idemKey == "" {
 		writeErr(w, http.StatusBadRequest, "MISSING_IDEMPOTENCY_KEY", "Idempotency-Key header is required")
@@ -778,6 +782,23 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 	}
 	in.Owner = owner
 	in.RequestKey = idemKey
+	sc := s.resolveCallerScopes(r, owner, device, "admin")
+	if strings.HasPrefix(in.Operation, "desktop.") && !sc.CanDesktopControl || strings.HasPrefix(in.Operation, "browser.") && !sc.CanBrowserTask {
+		writeErr(w, 403, "SCOPE_FORBIDDEN", errScope.Error())
+		return
+	}
+	if strings.HasPrefix(in.Operation, "desktop.") || in.Operation == "browser.vision_agent" || in.Operation == "browser.search" {
+		var p struct{ Prompt string }
+		_ = json.Unmarshal(in.Payload, &p)
+		if p.Prompt == "" {
+			p.Prompt = in.Operation
+		}
+		if discussionOnly(p.Prompt) {
+			writeErr(w, 400, "NO_ACTION", "Action not confirmed")
+			return
+		}
+		in.Live = &tasks.LivePlan{Thread: "thread-default", Goal: p.Prompt}
+	}
 
 	// Check paired target device readiness so wake-only/stale devices wait cleanly and revoked targets fail closed.
 	if readiness, err := s.devices.CheckDispatchAvailability(r.Context(), owner, in.Target); err == nil {
@@ -788,6 +809,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 			}
 			in.InitialState = "waiting_device"
 			in.InitialReason = readiness.Reason
+			if in.Live != nil && (readiness.Reason == "DEVICE_OFFLINE_OR_STALE" || readiness.Reason == "DEVICE_DORMANT") {
+				in.InitialReason = "NO_WORKER"
+			}
 		}
 	} else if strings.HasPrefix(in.Operation, "browser.") && in.Operation != "browser.vision_agent" && in.Operation != "browser.search" && strings.HasPrefix(in.Target, "cloud-worker") {
 		if !s.hasOnlineCloudWorker(r.Context(), owner, in.Target) {
@@ -801,7 +825,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request, owner,
 		s.writeTaskErr(w, err)
 		return
 	}
-	if s.taskLauncher != nil && (res.State == "queued" || res.State == "waiting_device") &&
+	if !res.Deduplicated && s.taskLauncher != nil && (res.State == "queued" || res.State == "waiting_device") &&
 		(strings.HasPrefix(in.Operation, "desktop.") || in.Operation == "browser.vision_agent" || in.Operation == "browser.search") {
 		var p map[string]any
 		_ = json.Unmarshal(in.Payload, &p)

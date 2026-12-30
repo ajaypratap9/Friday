@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ajay/friday/internal/calls"
 	"github.com/ajay/friday/internal/httpapi"
 	"github.com/ajay/friday/internal/memory"
 	"github.com/ajay/friday/internal/models"
@@ -144,6 +145,9 @@ func TestHumanRelayCallsPerUserMemoryCogneeIsolationAndReminders(t *testing.T) {
 	}
 
 	// Dev answers call & FRIDAY invokes submit_call_outcome
+	if _, err := calls.NewService(st).AcceptCall(ctx, calls.AcceptCallInput{Owner: "team:devkumar", CallID: devCallID, DeviceID: "relay-phone"}); err != nil {
+		t.Fatal(err)
+	}
 	mission := srv.ResolveRelayMissionForCall(ctx, devCallID, "team:devkumar")
 	if mission == nil || mission.MissionID != relayResp.Relays[0].MissionID {
 		t.Fatalf("expected active mission resolution on pickup, got %+v", mission)
@@ -291,29 +295,10 @@ func TestHumanRelayCallsPerUserMemoryCogneeIsolationAndReminders(t *testing.T) {
 		t.Fatalf("expected restricted response for laptop access by teammate, got %d %s", tmBlocked.Code, tmBlocked.Body.String())
 	}
 
-	// 5. Voice reminder scheduling ("kal 10:00") -> advances clock -> ProactiveDaemonTick fires real incoming call!
-	adminScopes := httpapi.DefaultScopesForRole("admin")
-	remOut := srv.ExecuteLiveToolCallForSession(ctx, "test-owner", "admin", "", nil, adminScopes, "schedule_call_reminder", map[string]any{
-		"when_phrase": "kal 10:00",
-		"topic":       "Client demo meeting",
-	})
-	if okFlag, _ := remOut["ok"].(bool); !okFlag {
-		t.Fatalf("schedule_call_reminder failed: %+v", remOut)
+	// 5. Early hangup on active relay mission (empty transcript) MUST STILL notify Admin cleanly instead of silently sticking in_call!
+	if _, err := calls.NewService(st).AcceptCall(ctx, calls.AcceptCallInput{Owner: bcResp.Relays[0].TargetOwner, CallID: bcResp.Relays[0].CallID, DeviceID: "relay-phone"}); err != nil {
+		t.Fatal(err)
 	}
-	nextFire, _ := remOut["next_fire_utc"].(int64)
-	if nextFire <= clk.NowUnixMS() {
-		t.Fatalf("expected future reminder timestamp, got %d (now=%d)", nextFire, clk.NowUnixMS())
-	}
-	clk.SetUnixMS(nextFire + 120_000)
-	srv.ProactiveDaemonTick(ctx)
-
-	adminPending := httptest.NewRecorder()
-	srv.ServeHTTP(adminPending, authedReq("GET", "/v1/calls/pending", nil))
-	if adminPending.Code != http.StatusOK || !strings.Contains(adminPending.Body.String(), "Client demo meeting") {
-		t.Fatalf("expected proactive incoming call when reminder matured, got %d %s", adminPending.Code, adminPending.Body.String())
-	}
-
-	// 6. Early hangup on active relay mission (empty transcript) MUST STILL notify Admin cleanly instead of silently sticking in_call!
 	mEmpty := srv.ResolveRelayMissionForCall(ctx, bcResp.Relays[0].CallID, bcResp.Relays[0].TargetOwner)
 	if mEmpty == nil {
 		t.Fatalf("expected unresolved broadcast mission for early-hangup test")
@@ -381,4 +366,27 @@ func TestHumanRelayCallsPerUserMemoryCogneeIsolationAndReminders(t *testing.T) {
 	if postWipeRelay.Code != http.StatusOK || !strings.Contains(postWipeRelay.Body.String(), `[]`) {
 		t.Fatalf("expected empty relays & valid auth after wipe, got %d %s", postWipeRelay.Code, postWipeRelay.Body.String())
 	}
+
+	// 6. Voice reminder scheduling ("kal 10:00") -> advances clock -> ProactiveDaemonTick fires real incoming call!
+	adminScopes := httpapi.DefaultScopesForRole("admin")
+	remOut := srv.ExecuteLiveToolCallForSession(ctx, "test-owner", "admin", "", nil, adminScopes, "schedule_call_reminder", map[string]any{
+		"when_phrase": "kal 10:00",
+		"topic":       "Client demo meeting",
+	})
+	if okFlag, _ := remOut["ok"].(bool); !okFlag {
+		t.Fatalf("schedule_call_reminder failed: %+v", remOut)
+	}
+	nextFire, _ := remOut["next_fire_utc"].(int64)
+	if nextFire <= clk.NowUnixMS() {
+		t.Fatalf("expected future reminder timestamp, got %d (now=%d)", nextFire, clk.NowUnixMS())
+	}
+	clk.SetUnixMS(nextFire + 120_000)
+	srv.ProactiveDaemonTick(ctx)
+
+	adminPending := httptest.NewRecorder()
+	srv.ServeHTTP(adminPending, authedReq("GET", "/v1/calls/pending", nil))
+	if adminPending.Code != http.StatusOK || !strings.Contains(adminPending.Body.String(), "Client demo meeting") {
+		t.Fatalf("expected proactive incoming call when reminder matured, got %d %s", adminPending.Code, adminPending.Body.String())
+	}
+
 }

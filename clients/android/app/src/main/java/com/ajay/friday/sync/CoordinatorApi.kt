@@ -56,23 +56,6 @@ data class RemoteAuthSession(
     val scopes: com.ajay.friday.data.UserScopes = com.ajay.friday.data.UserScopes.defaultsForRole(role),
 )
 
-data class RemoteGalleryItem(
-    val index: Int,
-    val mediaId: String = "",
-    val filename: String,
-    val takenUtc: Long = 0L,
-    val thumbBase64: String,
-)
-
-data class RemoteGalleryPage(
-    val deviceId: String,
-    val offset: Int,
-    val limit: Int,
-    val total: Int,
-    val hasMore: Boolean,
-    val items: List<RemoteGalleryItem>,
-)
-
 data class RemoteDeviceCommand(
     val id: Long,
     val deviceId: String,
@@ -457,12 +440,6 @@ interface CoordinatorTransport {
 
     suspend fun fetchDeviceTelemetry(deviceId: String): Result<RemoteDeviceTelemetryReport> =
         Result.failure(UnsupportedOperationException("Device telemetry inspect unavailable"))
-
-    suspend fun pushSelfGallery(deviceId: String, total: Int, items: List<RemoteGalleryItem>): Result<Unit> =
-        Result.failure(UnsupportedOperationException("Gallery push unavailable"))
-
-    suspend fun fetchDeviceGallery(deviceId: String, offset: Int = 0, limit: Int = 30): Result<RemoteGalleryPage> =
-        Result.failure(UnsupportedOperationException("Gallery inspect unavailable"))
 
     suspend fun sendDeviceCommand(deviceId: String, command: String): Result<RemoteDeviceCommand> =
         Result.failure(UnsupportedOperationException("Device command unavailable"))

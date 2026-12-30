@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ajay/friday/internal/auth"
+	"github.com/ajay/friday/internal/calls"
 	"github.com/ajay/friday/internal/clock"
 	"github.com/ajay/friday/internal/devices"
 	"github.com/ajay/friday/internal/httpapi"
@@ -258,6 +259,16 @@ func run(args []string) error {
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	receivers, err := calls.NewProviders()
+	if err != nil {
+		return err
+	}
+	var sender calls.Sender
+	if receivers.FCM != nil || receivers.Apple != nil {
+		sender = receivers
+	}
+	api.StartCompanionLoop(sigCtx, sender)
+	api.StartProactiveLoop(sigCtx)
 
 	if *enableLocalWorker && *devOwner != "" && token != "" {
 		if os.Getenv("FRIDAY_EXTERNAL_PC_AGENT") != "1" {
@@ -295,7 +306,6 @@ func run(args []string) error {
 				workerCoordURL = "http://" + *listen
 			}
 		}
-		api.StartProactiveLoop(sigCtx)
 		api.SetTaskLauncher(func(req httpapi.TaskLaunchRequest) {
 			if strings.HasPrefix(req.Operation, "desktop.") && (!*enableLocalWorker || os.Getenv("FRIDAY_EXTERNAL_PC_AGENT") == "1") {
 				// Standalone PC agent daemon (friday-pc-agent) claims desktop-linux steps via /v1/steps/claim.
@@ -306,15 +316,19 @@ func run(args []string) error {
 				return
 			}
 			go func() {
+				lease, e := api.LeaseLaunch(sigCtx, req)
+				if e != nil {
+					return
+				}
 				var cmd *exec.Cmd
 				if strings.HasPrefix(req.Operation, "desktop.") {
 					scriptPath := filepath.Join("workers", "jobs", "vision_desktop_agent.py")
 					if _, statErr := os.Stat(scriptPath); statErr != nil {
 						logger.Warn("vision_desktop_agent_missing", "path", scriptPath)
-						api.UpdateWorkerTaskFail(context.Background(), req.Owner, req.TaskID, "Desktop agent script missing on coordinator host")
+						api.LaunchFailed(sigCtx, lease)
 						return
 					}
-					cmd = exec.Command("python3", scriptPath,
+					cmd = exec.CommandContext(sigCtx, "python3", scriptPath,
 						"--coord-url", workerCoordURL,
 						"--task-id", req.TaskID,
 						"--prompt", req.Prompt,
@@ -323,10 +337,10 @@ func run(args []string) error {
 					scriptPath := filepath.Join("workers", "jobs", "live_browser_agent.ts")
 					if _, statErr := os.Stat(scriptPath); statErr != nil {
 						logger.Warn("live_browser_agent_missing", "path", scriptPath)
-						api.UpdateWorkerTaskFail(context.Background(), req.Owner, req.TaskID, "Cloud browser worker script missing")
+						api.LaunchFailed(sigCtx, lease)
 						return
 					}
-					cmd = exec.Command("node", "--experimental-strip-types", scriptPath,
+					cmd = exec.CommandContext(sigCtx, "node", "--experimental-strip-types", scriptPath,
 						"--coord-url", workerCoordURL,
 						"--task-id", req.TaskID,
 						"--operation", req.Operation,
@@ -334,7 +348,7 @@ func run(args []string) error {
 						"--url", req.URL,
 					)
 				}
-				env := append(os.Environ(), "FRIDAY_WORKER_TOKEN="+token)
+				env := append(os.Environ(), "FRIDAY_WORKER_TOKEN="+token, "FRIDAY_WORKER_ID="+lease.Worker, fmt.Sprintf("FRIDAY_WORKER_GENERATION=%d", lease.Generation))
 				if req.UseBrave {
 					env = append(env, "FRIDAY_USE_BRAVE=1")
 				}
@@ -349,7 +363,7 @@ func run(args []string) error {
 						errMsg = errMsg[len(errMsg)-200:]
 					}
 					logger.Warn("vision_agent_failed", "task_id", req.TaskID, "op", req.Operation, "err", runErr.Error(), "out", errMsg)
-					api.UpdateWorkerTaskFail(context.Background(), req.Owner, req.TaskID, errMsg)
+					api.LaunchFailed(sigCtx, lease)
 				} else {
 					logger.Info("vision_agent_done", "task_id", req.TaskID, "op", req.Operation)
 				}
@@ -357,6 +371,7 @@ func run(args []string) error {
 		})
 	}
 
+	go api.RunContinuity(sigCtx)
 	errCh := make(chan error, 2)
 	if loopSrv != nil {
 		go func() {

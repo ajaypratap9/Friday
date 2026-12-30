@@ -293,3 +293,58 @@ fn negative_unknown_dialog_refusal_monitor_dpi_transform_and_uplink_warning() {
     // Live desktop entry lookup handles missing safely without panicking or web fallback.
     assert!(resolve_desktop_entry("../bad.desktop").is_err());
 }
+
+#[test]
+fn d05_same_title_different_revision_aborts_and_clears_inputs() {
+    let fence = InputFence::default();
+    fence.record_button_down(272);
+    fence.record_key_down("Shift");
+    let stop = StopController::new(Arc::new(AtomicU64::new(2)), fence.clone());
+    let target = TargetWindow {
+        app_id: "Editor".into(),
+        window_title: "Untitled".into(),
+    };
+    let surface = |surface_revision| FocusedSurface {
+        app_id: target.app_id.clone(),
+        window_title: target.window_title.clone(),
+        control_role: "text".into(),
+        control_name: String::new(),
+        surface_revision,
+        is_sensitive_or_unknown_dialog: false,
+    };
+    let inspector = MockAtspiInspector::from_sequence(vec![surface(8), surface(9)]);
+    let mut injector = RecordingInputInjector::default();
+    let outcome = assist_type_chunks(
+        &target,
+        &["one", "two"],
+        2,
+        &inspector,
+        &mut injector,
+        &stop,
+        &fence,
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        AssistOutcome::AbortedFocusChanged {
+            chunks_typed: 1,
+            held_keys_released: 2,
+            ..
+        }
+    ));
+    assert_eq!(fence.held_count(), 0);
+}
+
+#[test]
+fn d05_screen_permission_and_reselection_revoke_old_source() {
+    let mut p = PortalSession::new(InputFence::default());
+    let mut grant = MockPortalController::default();
+    let src = Some(PortalSource::Monitor { id: "test".into() });
+    p.request_visual_guide(&grant, src.clone(), "manual");
+    assert!(p.is_sharing());
+    p.request_visual_guide(&grant, None, "manual");
+    assert!(!p.is_sharing());
+    grant.screencast_state = CapabilityState::Denied;
+    p.request_visual_guide(&grant, src, "manual");
+    assert!(!p.is_sharing());
+}

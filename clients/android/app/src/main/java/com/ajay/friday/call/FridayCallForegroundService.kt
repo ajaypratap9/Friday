@@ -62,6 +62,7 @@ object CallForegroundCoordinator {
     }
 
     fun stopAll(context: Context) {
+        PhoneTelecom.finishActive()
         _callActive.value = false
         runCatching { activeClient?.stop() }
         activeClient = null

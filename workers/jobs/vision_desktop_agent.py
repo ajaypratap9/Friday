@@ -1,26 +1,17 @@
 #!/usr/bin/env python3
-"""
-FRIDAY True Vision-Guided Computer-Use Agent ("Screen Dekh Ke Kaam Kare").
-- Silent live PipeWire capture + Wayland cursor/input via GNOME Mutter
-  ScreenCast + RemoteDesktop (zero shutter sound, zero white flash, pixel-accurate cursor)
-- Falls back cleanly to XDG Desktop Portal + calibrated `/dev/uinput` on non-Mutter compositors
-- Decides next concrete action using Gemini Vision (`GEMINI_CHAT_KEY` / `GEMINI_PLAN_KEY`)
-- Streams live desktop frames and executes Admin Takeover remote inputs via coordinator API
-"""
+"""Desktop worker. Only user-selected portal streams can be observed or controlled."""
 
 import argparse
 import base64
-import fcntl
 import glob
 import http.client
 import io
 import json
 import os
 import re
-import shutil
+import signal
 import socket
 import ssl
-import struct
 import subprocess
 import sys
 import threading
@@ -32,76 +23,25 @@ from pathlib import Path
 
 from PIL import Image
 
-# Linux input-event-codes constants
-EV_SYN, EV_KEY, EV_REL, EV_ABS = 0x00, 0x01, 0x02, 0x03
-SYN_REPORT = 0
-ABS_X, ABS_Y = 0x00, 0x01
-REL_WHEEL = 0x08
-BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
-INPUT_PROP_DIRECT = 0x01
+# Support the packaged worker launched by path from the project tree.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-UI_SET_EVBIT = 0x40045564
-UI_SET_KEYBIT = 0x40045565
-UI_SET_RELBIT = 0x40045566
-UI_SET_ABSBIT = 0x40045567
-UI_SET_PROPBIT = 0x4004556E
-UI_DEV_CREATE = 0x5501
-UI_DEV_DESTROY = 0x5502
-UI_DEV_SETUP = 0x405C5503
-UI_ABS_SETUP = 0x401C5504
-
-KEY_ESC = 1
-KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0 = range(2, 12)
-KEY_MINUS, KEY_EQUAL, KEY_BACKSPACE, KEY_TAB = 12, 13, 14, 15
-KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P = range(16, 26)
-KEY_LEFTBRACE, KEY_RIGHTBRACE, KEY_ENTER, KEY_LEFTCTRL = 26, 27, 28, 29
-KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L = range(30, 39)
-KEY_SEMICOLON, KEY_APOSTROPHE, KEY_GRAVE, KEY_LEFTSHIFT, KEY_BACKSLASH = 39, 40, 41, 42, 43
-KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M = range(44, 51)
-KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_LEFTALT, KEY_SPACE = 51, 52, 53, 56, 57
-KEY_UP, KEY_PAGEUP, KEY_LEFT, KEY_RIGHT, KEY_END, KEY_DOWN, KEY_PAGEDOWN = 103, 104, 105, 106, 107, 108, 109
-KEY_DELETE, KEY_LEFTMETA = 111, 125
-
-CHAR_MAP = {
-    "a": (KEY_A, False), "b": (KEY_B, False), "c": (KEY_C, False), "d": (KEY_D, False),
-    "e": (KEY_E, False), "f": (KEY_F, False), "g": (KEY_G, False), "h": (KEY_H, False),
-    "i": (KEY_I, False), "j": (KEY_J, False), "k": (KEY_K, False), "l": (KEY_L, False),
-    "m": (KEY_M, False), "n": (KEY_N, False), "o": (KEY_O, False), "p": (KEY_P, False),
-    "q": (KEY_Q, False), "r": (KEY_R, False), "s": (KEY_S, False), "t": (KEY_T, False),
-    "u": (KEY_U, False), "v": (KEY_V, False), "w": (KEY_W, False), "x": (KEY_X, False),
-    "y": (KEY_Y, False), "z": (KEY_Z, False),
-    "0": (KEY_0, False), "1": (KEY_1, False), "2": (KEY_2, False), "3": (KEY_3, False),
-    "4": (KEY_4, False), "5": (KEY_5, False), "6": (KEY_6, False), "7": (KEY_7, False),
-    "8": (KEY_8, False), "9": (KEY_9, False),
-    " ": (KEY_SPACE, False), "\n": (KEY_ENTER, False), "\t": (KEY_TAB, False),
-    "-": (KEY_MINUS, False), "_": (KEY_MINUS, True),
-    "=": (KEY_EQUAL, False), "+": (KEY_EQUAL, True),
-    "[": (KEY_LEFTBRACE, False), "{": (KEY_LEFTBRACE, True),
-    "]": (KEY_RIGHTBRACE, False), "}": (KEY_RIGHTBRACE, True),
-    ";": (KEY_SEMICOLON, False), ":": (KEY_SEMICOLON, True),
-    "'": (KEY_APOSTROPHE, False), '"': (KEY_APOSTROPHE, True),
-    "`": (KEY_GRAVE, False), "~": (KEY_GRAVE, True),
-    "\\": (KEY_BACKSLASH, False), "|": (KEY_BACKSLASH, True),
-    ",": (KEY_COMMA, False), "<": (KEY_COMMA, True),
-    ".": (KEY_DOT, False), ">": (KEY_DOT, True),
-    "/": (KEY_SLASH, False), "?": (KEY_SLASH, True),
-    "!": (KEY_1, True), "@": (KEY_2, True), "#": (KEY_3, True), "$": (KEY_4, True),
-    "%": (KEY_5, True), "^": (KEY_6, True), "&": (KEY_7, True), "*": (KEY_8, True),
-    "(": (KEY_9, True), ")": (KEY_0, True),
-}
-for ch in "abcdefghijklmnopqrstuvwxyz":
-    CHAR_MAP[ch.upper()] = (CHAR_MAP[ch][0], True)
-
-SPECIAL_KEYS = {
-    "enter": KEY_ENTER, "return": KEY_ENTER, "tab": KEY_TAB, "esc": KEY_ESC, "escape": KEY_ESC,
-    "space": KEY_SPACE, "backspace": KEY_BACKSPACE, "delete": KEY_DELETE,
-    "ctrl": KEY_LEFTCTRL, "control": KEY_LEFTCTRL, "alt": KEY_LEFTALT,
-    "shift": KEY_LEFTSHIFT, "super": KEY_LEFTMETA, "meta": KEY_LEFTMETA, "win": KEY_LEFTMETA,
-    "up": KEY_UP, "down": KEY_DOWN, "left": KEY_LEFT, "right": KEY_RIGHT,
-    "pageup": KEY_PAGEUP, "pagedown": KEY_PAGEDOWN, "end": KEY_END,
-}
+from clients.linux.scripts.desk_safety import LocalStop
+from clients.linux.scripts.desk_apps import catalogue, resolve_app, normal
+from clients.linux.scripts.desk_input import DesktopFence, Observation, Held, owner
+from clients.linux.scripts.desk_portal import Portal
 
 
+# One task per worker process. Always finish releasing a held key/button.
+_action_fence = None
+
+
+def check_local_stop():
+    if _action_fence is not None:
+        _action_fence.check()
+
+
+BTN_LEFT, BTN_RIGHT = 0x110, 0x111
 KEYSYM_MAP = {
     "enter": 0xFF0D, "return": 0xFF0D, "tab": 0xFF09, "esc": 0xFF1B, "escape": 0xFF1B,
     "space": 0x0020, "backspace": 0xFF08, "delete": 0xFFFF,
@@ -124,6 +64,7 @@ def _ensure_display_env() -> dict[str, str]:
 
 
 def set_clipboard(text: str) -> bool:
+    check_local_stop()
     env = _ensure_display_env()
     try:
         r = subprocess.run(
@@ -138,24 +79,6 @@ def set_clipboard(text: str) -> bool:
         return False
 
 
-def get_clipboard() -> str:
-    env = _ensure_display_env()
-    try:
-        r = subprocess.run(
-            ["xclip", "-selection", "clipboard", "-out"],
-            capture_output=True,
-            env=env,
-            timeout=2.0,
-        )
-        return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else ""
-    except Exception:
-        return ""
-
-
-def _ease_out_cubic(t: float) -> float:
-    return 1.0 - (1.0 - t) ** 3
-
-
 def _encode_jpeg_resized(img: Image.Image, max_w: int = 1024, quality: int = 58) -> tuple[bytes, int, int]:
     orig_w, orig_h = img.size
     if orig_w > max_w:
@@ -167,118 +90,52 @@ def _encode_jpeg_resized(img: Image.Image, max_w: int = 1024, quality: int = 58)
 
 
 class MutterDesktopController:
-    """Silent PipeWire ScreenCast + pixel-exact RemoteDesktop cursor/keyboard controller on GNOME Wayland."""
+    """Mutter geometry with explicit XDG portal grants. Never open a private capture API."""
 
-    def __init__(self):
+    def __init__(self, apps=None):
         import dbus
         from dbus.mainloop.glib import DBusGMainLoop
         import gi
         gi.require_version("Gst", "1.0")
         gi.require_version("Gdk", "3.0")
-        from gi.repository import Gdk, GLib, Gst
+        from gi.repository import Gdk, Gst
 
         self._dbus = dbus
         self._Gdk = Gdk
-        self._GLib = GLib
         self._Gst = Gst
 
         DBusGMainLoop(set_as_default=True)
         Gst.init(None)
         self.bus = dbus.SessionBus()
 
-        # Enumerate all logical monitors from Mutter DisplayConfig
-        self.monitors: dict[str, dict] = {}
-        primary_conn = "eDP-1"
+        # The same read-only parser powers Desk diagnostics. Never guess a
+        # screen geometry or create a stream just to enumerate the displays.
+        from clients.linux.scripts.desk_probe import parse_layout
+        name = "org.gnome.Mutter.DisplayConfig"
+        dc = self.bus.get_object(name, "/" + name.replace(".", "/"))
+        self.display_config = dbus.Interface(dc, name)
+        display_state = self.display_config.GetCurrentState()
+        self.display_serial = int(display_state[0])
+        layout = parse_layout(display_state)
+        if sum(m["primary"] for m in layout) != 1:
+            raise RuntimeError("Missing or ambiguous primary screen")
+        self.monitors = {}
+        self.apps = catalogue() if apps is None else apps
+        self.layout = layout
+        self.guard = Observation()
+        self.portal = Portal(self.bus,check_local_stop)
+        self.held = Held(self.portal.send)
         try:
-            dc = self.bus.get_object("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig")
-            _, monitors, logical_monitors, _ = dbus.Interface(dc, "org.gnome.Mutter.DisplayConfig").GetCurrentState()
-            phys_by_conn: dict[str, tuple[int, int]] = {}
-            for mon in monitors:
-                conn = str(mon[0][0])
-                for md in mon[1]:
-                    if md[6].get("is-current"):
-                        phys_by_conn[conn] = (int(md[1]), int(md[2]))
-                        break
-            for lm in logical_monitors:
-                lx, ly, scale, _, is_pri, conns = int(lm[0]), int(lm[1]), float(lm[2]) or 1.0, lm[3], int(lm[4]), lm[5]
-                if not conns:
-                    continue
-                conn = str(conns[0][0])
-                pw, ph = phys_by_conn.get(conn, (1920, 1080))
-                lw = max(1, int(round(pw / scale)))
-                lh = max(1, int(round(ph / scale)))
-                self.monitors[conn] = {
-                    "connector": conn, "lx": lx, "ly": ly, "scale": scale,
-                    "phys_w": pw, "phys_h": ph, "logical_w": lw, "logical_h": lh,
-                    "primary": bool(is_pri == 1),
-                }
-                if is_pri == 1:
-                    primary_conn = conn
+            self.guard.session()
+            self.monitors = self.portal.open(layout)
+            self.verify_layout()
+            for info in self.monitors.values():
+                self.portal.stream(Gst,info)
+            primary_conn = next((key for key,info in self.monitors.items() if info["primary"]),
+                                next(iter(self.monitors)))
         except Exception:
-            pass
-        if not self.monitors:
-            self.monitors["eDP-1"] = {
-                "connector": "eDP-1", "lx": 0, "ly": 0, "scale": 1.0,
-                "phys_w": 1920, "phys_h": 1080, "logical_w": 1920, "logical_h": 1080,
-                "primary": True,
-            }
-        if primary_conn not in self.monitors:
-            primary_conn = next(iter(self.monitors))
-
-        rd = self.bus.get_object("org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop")
-        rd_sess_path = dbus.Interface(rd, "org.gnome.Mutter.RemoteDesktop").CreateSession()
-        rd_obj = self.bus.get_object("org.gnome.Mutter.RemoteDesktop", rd_sess_path)
-        self.rd_iface = dbus.Interface(rd_obj, "org.gnome.Mutter.RemoteDesktop.Session")
-        rd_id = dbus.Interface(rd_obj, "org.freedesktop.DBus.Properties").Get(
-            "org.gnome.Mutter.RemoteDesktop.Session", "SessionId"
-        )
-
-        sc = self.bus.get_object("org.gnome.Mutter.ScreenCast", "/org/gnome/Mutter/ScreenCast")
-        sc_sess_path = dbus.Interface(sc, "org.gnome.Mutter.ScreenCast").CreateSession(
-            {"remote-desktop-session-id": rd_id}
-        )
-        sc_sess = dbus.Interface(
-            self.bus.get_object("org.gnome.Mutter.ScreenCast", sc_sess_path),
-            "org.gnome.Mutter.ScreenCast.Session",
-        )
-        # cursor-mode=1 embeds the live GNOME cursor sprite directly into captured frames
-        nids: dict[str, int] = {}
-        for conn, minfo in self.monitors.items():
-            sp = sc_sess.RecordMonitor(conn, {"cursor-mode": dbus.UInt32(1)})
-            minfo["stream_path"] = sp
-            so = self.bus.get_object("org.gnome.Mutter.ScreenCast", sp)
-            dbus.Interface(so, "org.gnome.Mutter.ScreenCast.Stream").connect_to_signal(
-                "PipeWireStreamAdded", lambda node_id, c=conn: nids.__setitem__(c, int(node_id))
-            )
-        self.rd_iface.Start()
-
-        loop = GLib.MainLoop()
-        GLib.timeout_add(1600, loop.quit)
-        while len(nids) < len(self.monitors):
-            loop.get_context().iteration(True)
-            if len(nids) >= len(self.monitors):
-                break
-        if not nids:
             self.close()
-            raise RuntimeError("PipeWireStreamAdded timed out")
-
-        for conn, nid_val in nids.items():
-            pipe_str = (
-                f"pipewiresrc path={nid_val} do-timestamp=true ! "
-                "videoconvert ! video/x-raw,format=RGB ! "
-                "appsink name=sink emit-signals=false max-buffers=1 drop=true"
-            )
-            pipe = Gst.parse_launch(pipe_str)
-            sink = pipe.get_by_name("sink")
-            pipe.set_state(Gst.State.PLAYING)
-            self.monitors[conn]["pipe"] = pipe
-            self.monitors[conn]["sink"] = sink
-
-        for conn in list(self.monitors.keys()):
-            if "sink" not in self.monitors[conn]:
-                del self.monitors[conn]
-        if primary_conn not in self.monitors:
-            primary_conn = next(iter(self.monitors))
+            raise
 
         self.active_monitor = primary_conn
         self.monitor_connector = primary_conn
@@ -290,15 +147,39 @@ class MutterDesktopController:
         self.logical_w = self.monitors[primary_conn]["logical_w"]
         self.logical_h = self.monitors[primary_conn]["logical_h"]
 
-        self.cur_x = 0.5
-        self.cur_y = 0.5
-        # Place cursor visibly near primary monitor center so user & GNOME focus align
-        self.move_norm(0.5, 0.5, steps=6)
+    def check_target(self, point=None, after_click=False):
+        self.verify_layout()
+        self.portal.dispatch()
+        self.guard.check(self.monitors[self.active_monitor],point,after_click=after_click)
+        check_local_stop()
+
+    def observe(self):
+        self.verify_layout()
+        self.portal.dispatch()
+        target = self.guard.bind()
+        check_window(target.app,target.title)
+        app = resolve_app(self.apps,target.app)
+        if app and app.local_only:
+            raise PrivateDesktop()
+        from clients.linux.scripts.desk_displays import containing_window
+        current = containing_window(target.box,self.layout)
+        if current not in self.monitors:
+            raise LocalStop("No active target on selected screens")
+        if current != self.active_monitor:
+            self.switch_monitor(current)
+
+    def verify_layout(self):
+        # The GTK panel may be closed. Refuse stale frames even without it.
+        try:
+            serial = int(self.display_config.GetCurrentState(timeout=1.0)[0])
+        except Exception as exc:
+            raise LocalStop() from exc
+        if serial != self.display_serial:
+            raise LocalStop()
 
     def switch_monitor(self, target: str) -> str:
+        self.verify_layout()
         conns = list(self.monitors.keys())
-        if len(conns) <= 1:
-            return self.active_monitor
         tl = str(target or "").strip().lower()
         chosen = None
         if tl == "next":
@@ -306,10 +187,12 @@ class MutterDesktopController:
             chosen = conns[(idx + 1) % len(conns)]
         else:
             for c in conns:
-                if c.lower() == tl or tl in c.lower():
+                if c.lower() == tl:
                     chosen = c
                     break
-        if chosen and chosen != self.active_monitor:
+        if chosen is None:
+            raise LocalStop()
+        if chosen != self.active_monitor:
             info = self.monitors[chosen]
             self.active_monitor = chosen
             self.monitor_connector = chosen
@@ -323,23 +206,31 @@ class MutterDesktopController:
         return self.active_monitor
 
     def close(self):
+        try:
+            self.held.release()
+        except Exception:
+            pass  # Session.Close also drops the portal's virtual devices.
         for info in getattr(self, "monitors", {}).values():
             try:
                 if info.get("pipe") is not None:
                     info["pipe"].set_state(self._Gst.State.NULL)
             except Exception:
                 pass
+            if "fd" in info:
+                try:
+                    os.close(info.pop("fd"))
+                except OSError:
+                    pass
         try:
-            if getattr(self, "rd_iface", None) is not None:
-                self.rd_iface.Stop()
+            self.portal.close()
         except Exception:
             pass
 
     def _capture_from_sink(self, sink, minfo: dict | None = None) -> tuple[bytes, int, int]:
-        # Drain any queued frame so we always capture the freshest post-action frame
+        # Drain immediately available frames without sleeping on each poll.
         latest = None
         for _ in range(4):
-            s = sink.emit("try-pull-sample", 15 * self._Gst.MSECOND)
+            s = sink.emit("try-pull-sample", 0)
             if s is None:
                 break
             latest = s
@@ -357,42 +248,45 @@ class MutterDesktopController:
         if not ok:
             raise RuntimeError("Failed to map PipeWire frame buffer")
         try:
-            img = Image.frombytes("RGB", (int(w), int(h)), bytes(mapinfo.data))
+            stride = len(mapinfo.data)//int(h)
+            if stride < 3*w or stride*h != len(mapinfo.data):
+                raise LocalStop("Unsupported stream stride")
+            img = Image.frombytes("RGB", (int(w), int(h)), bytes(mapinfo.data),"raw","RGB",stride,1)
         finally:
             buf.unmap(mapinfo)
         return _encode_jpeg_resized(img)
 
     def capture_monitor(self, connector: str) -> tuple[bytes, int, int]:
+        check_local_stop()
+        self.verify_layout()
+        self.portal.dispatch()
         info = self.monitors[connector]
         shot, w, h = self._capture_from_sink(info["sink"], info)
         if connector == self.active_monitor:
             self.frame_w, self.frame_h = w, h
+        self.verify_layout()
+        self.portal.dispatch()
         return shot, w, h
 
     def capture_frame(self) -> tuple[bytes, int, int]:
+        check_local_stop()
         return self.capture_monitor(self.active_monitor)
 
-    def move_norm(self, nx: float, ny: float, steps: int = 9):
-        nx = max(0.0, min(1.0, nx))
-        ny = max(0.0, min(1.0, ny))
-        sx, sy = self.cur_x, self.cur_y
-        steps = max(1, steps)
-        for i in range(1, steps + 1):
-            t = _ease_out_cubic(i / steps)
-            px = (sx + (nx - sx) * t) * float(self.frame_w)
-            py = (sy + (ny - sy) * t) * float(self.frame_h)
-            self.rd_iface.NotifyPointerMotionAbsolute(self.stream_path, float(px), float(py))
-            time.sleep(0.008)
-        self.cur_x, self.cur_y = nx, ny
+    def move_norm(self, nx: float, ny: float, steps: int = 1):
+        # Absolute portal coordinates use the selected stream's logical size.
+        self.check_target((nx,ny))
+        self.portal.move(self.stream_path,min(self.logical_w-1,nx*self.logical_w),
+                         min(self.logical_h-1,ny*self.logical_h))
+        self.guard.sent()
 
     def click_norm(self, nx: float, ny: float, button: int = BTN_LEFT, clicks: int = 1):
-        self.move_norm(nx, ny, steps=9)
-        time.sleep(0.03)
+        self.move_norm(nx,ny)
         for _ in range(clicks):
-            self.rd_iface.NotifyPointerButton(self._dbus.Int32(button), self._dbus.Boolean(True))
-            time.sleep(0.03)
-            self.rd_iface.NotifyPointerButton(self._dbus.Int32(button), self._dbus.Boolean(False))
-            time.sleep(0.04)
+            self.verify_layout()
+            self.held.chord("button",[button],lambda:self.check_target((nx,ny)),.025)
+            self.guard.sent()
+            time.sleep(.045)
+            self.check_target((nx,ny),after_click=True)
 
     def _keysym_for_name(self, name: str) -> int | None:
         kl = name.strip().lower()
@@ -405,279 +299,34 @@ class MutterDesktopController:
         return int(kv) if kv and kv != 0xFFFFFF else None
 
     def press_key(self, name: str):
-        ks = self._keysym_for_name(name)
-        if ks is None:
-            return
-        self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(True))
-        time.sleep(0.025)
-        self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(False))
+        self.hotkey([name])
 
     def hotkey(self, keys: list[str]):
-        syms = [ks for ks in (self._keysym_for_name(k) for k in keys) if ks is not None]
-        for ks in syms:
-            self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(True))
-            time.sleep(0.02)
-        for ks in reversed(syms):
-            self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(ks), self._dbus.Boolean(False))
-            time.sleep(0.015)
+        syms = [self._keysym_for_name(k) for k in keys]
+        if not syms or None in syms or len(syms)>4:
+            raise LocalStop("Unsupported key")
+        self.held.chord("key",syms,self.check_target)
+        self.guard.sent()
 
     def paste_text(self, text: str, press_enter: bool = False, clear_first: bool = True, terminal_mode: bool = False):
-        if clear_first:
-            self.hotkey(["ctrl", "a"])
-            time.sleep(0.03)
-            self.press_key("backspace")
-            time.sleep(0.03)
+        self.check_target()
         if set_clipboard(text):
+            # Never erase the existing selection when the clipboard is unavailable.
+            if clear_first:
+                self.hotkey(["ctrl","a"])
             time.sleep(0.04)
             self.hotkey(["ctrl", "shift", "v"] if terminal_mode else ["ctrl", "v"])
             time.sleep(0.05)
         else:
-            self.type_text(text, press_enter=False, clear_first=False)
-        if press_enter:
-            self.press_key("enter")
-
-    def type_text(self, text: str, press_enter: bool = False, clear_first: bool = False):
-        if clear_first:
-            self.hotkey(["ctrl", "a"])
-            time.sleep(0.03)
-            self.press_key("backspace")
-            time.sleep(0.03)
-        if len(text) >= 6 or "\n" in text or any(ord(c) > 127 for c in text):
-            self.paste_text(text, press_enter=press_enter, clear_first=False)
-            return
-        for ch in text:
-            if ch == "\n":
-                self.press_key("enter")
-            elif ch == "\t":
-                self.press_key("tab")
-            else:
-                ks = self._Gdk.unicode_to_keyval(ord(ch))
-                if ks:
-                    self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(int(ks)), self._dbus.Boolean(True))
-                    time.sleep(0.01)
-                    self.rd_iface.NotifyKeyboardKeysym(self._dbus.UInt32(int(ks)), self._dbus.Boolean(False))
-            time.sleep(0.008)
+            raise LocalStop("Clipboard unavailable")
         if press_enter:
             self.press_key("enter")
 
     def scroll(self, nx: float, ny: float, delta: int):
-        self.move_norm(nx, ny, steps=7)
-        time.sleep(0.03)
-        ticks = max(-10, min(10, int(delta)))
-        # Mutter vertical discrete axis: positive steps = scroll DOWN, negative = scroll UP
-        step_dir = -1 if ticks > 0 else 1
-        for _ in range(abs(ticks)):
-            self.rd_iface.NotifyPointerAxisDiscrete(self._dbus.UInt32(0), self._dbus.Int32(step_dir))
-            time.sleep(0.03)
-
-
-class VirtualDesktopInput:
-    """Fallback kernel uinput pointer + keyboard when GNOME Mutter RemoteDesktop is unavailable."""
-
-    def __init__(self):
-        self.fd_kbd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
-        fcntl.ioctl(self.fd_kbd, UI_SET_EVBIT, EV_KEY)
-        fcntl.ioctl(self.fd_kbd, UI_SET_EVBIT, EV_REL)
-        fcntl.ioctl(self.fd_kbd, UI_SET_RELBIT, REL_WHEEL)
-        all_keys = {k for k, _ in CHAR_MAP.values()} | set(SPECIAL_KEYS.values())
-        for code in all_keys:
-            fcntl.ioctl(self.fd_kbd, UI_SET_KEYBIT, code)
-        fcntl.ioctl(self.fd_kbd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x03, 0x1D50, 0xF001, 1, b"FRIDAY Virtual Keyboard", 0))
-        fcntl.ioctl(self.fd_kbd, UI_DEV_CREATE)
-
-        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
-        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
-        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_ABS)
-        fcntl.ioctl(self.fd, UI_SET_ABSBIT, ABS_X)
-        fcntl.ioctl(self.fd, UI_SET_ABSBIT, ABS_Y)
-        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_LEFT)
-        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_RIGHT)
-        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_MIDDLE)
-        fcntl.ioctl(self.fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT)
-        # uinput_abs_setup requires 28 bytes ("HH6i": code, 2-byte pad, value, min, max, fuzz, flat, res)
-        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("HH6i", ABS_X, 0, 0, 0, 32767, 0, 0, 0))
-        fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack("HH6i", ABS_Y, 0, 0, 0, 32767, 0, 0, 0))
-        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x03, 0x1D50, 0xF002, 1, b"FRIDAY Virtual Pointer", 0))
-        fcntl.ioctl(self.fd, UI_DEV_CREATE)
-        time.sleep(0.35)
-        self.cur_x = 0.5
-        self.cur_y = 0.5
-
-    def close(self):
-        for fd in (getattr(self, "fd", None), getattr(self, "fd_kbd", None)):
-            if fd is None:
-                continue
-            try:
-                fcntl.ioctl(fd, UI_DEV_DESTROY)
-            except Exception:
-                pass
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-
-    def _emit_fd(self, fd: int, etype: int, code: int, val: int):
-        t = time.time()
-        os.write(fd, struct.pack("qqHHi", int(t), int((t - int(t)) * 1_000_000), etype, code, val))
-
-    def _emit(self, etype: int, code: int, val: int):
-        self._emit_fd(self.fd, etype, code, val)
-
-    def move_norm(self, nx: float, ny: float, steps: int = 9):
-        nx = max(0.0, min(1.0, nx))
-        ny = max(0.0, min(1.0, ny))
-        sx, sy = self.cur_x, self.cur_y
-        for i in range(1, steps + 1):
-            t = _ease_out_cubic(i / steps)
-            ix = sx + (nx - sx) * t
-            iy = sy + (ny - sy) * t
-            self._emit(EV_ABS, ABS_X, int(ix * 32767))
-            self._emit(EV_ABS, ABS_Y, int(iy * 32767))
-            self._emit(EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.008)
-        self.cur_x, self.cur_y = nx, ny
-
-    def click_norm(self, nx: float, ny: float, button: int = BTN_LEFT, clicks: int = 1):
-        self.move_norm(nx, ny, steps=9)
-        time.sleep(0.03)
-        for _ in range(clicks):
-            self._emit(EV_KEY, button, 1)
-            self._emit(EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.03)
-            self._emit(EV_KEY, button, 0)
-            self._emit(EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.04)
-
-    def press_key(self, name: str):
-        code = SPECIAL_KEYS.get(name.strip().lower())
-        if code is None:
-            pair = CHAR_MAP.get(name.strip().lower())
-            code = pair[0] if pair else None
-        if code is None:
-            return
-        self._emit_fd(self.fd_kbd, EV_KEY, code, 1)
-        self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-        time.sleep(0.03)
-        self._emit_fd(self.fd_kbd, EV_KEY, code, 0)
-        self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-
-    def hotkey(self, keys: list[str]):
-        codes = []
-        for k in keys:
-            kl = k.strip().lower()
-            code = SPECIAL_KEYS.get(kl) or (CHAR_MAP[kl][0] if kl in CHAR_MAP else None)
-            if code is not None:
-                codes.append(code)
-        for c in codes:
-            self._emit_fd(self.fd_kbd, EV_KEY, c, 1)
-            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.02)
-        for c in reversed(codes):
-            self._emit_fd(self.fd_kbd, EV_KEY, c, 0)
-            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.02)
-
-    def paste_text(self, text: str, press_enter: bool = False, clear_first: bool = True, terminal_mode: bool = False):
-        if clear_first:
-            self.hotkey(["ctrl", "a"])
-            time.sleep(0.03)
-            self.press_key("backspace")
-            time.sleep(0.03)
-        if set_clipboard(text):
-            time.sleep(0.04)
-            self.hotkey(["ctrl", "shift", "v"] if terminal_mode else ["ctrl", "v"])
-            time.sleep(0.05)
-        else:
-            self.type_text(text, press_enter=False, clear_first=False)
-        if press_enter:
-            self.press_key("enter")
-
-    def type_text(self, text: str, press_enter: bool = False, clear_first: bool = False):
-        if clear_first:
-            self.hotkey(["ctrl", "a"])
-            time.sleep(0.03)
-            self.press_key("backspace")
-            time.sleep(0.03)
-        if len(text) >= 6 or "\n" in text or any(ord(c) > 127 for c in text):
-            self.paste_text(text, press_enter=press_enter, clear_first=False)
-            return
-        for ch in text:
-            spec = CHAR_MAP.get(ch)
-            if not spec:
-                continue
-            code, need_shift = spec
-            if need_shift:
-                self._emit_fd(self.fd_kbd, EV_KEY, KEY_LEFTSHIFT, 1)
-                self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-            self._emit_fd(self.fd_kbd, EV_KEY, code, 1)
-            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.02)
-            self._emit_fd(self.fd_kbd, EV_KEY, code, 0)
-            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-            if need_shift:
-                self._emit_fd(self.fd_kbd, EV_KEY, KEY_LEFTSHIFT, 0)
-                self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.015)
-        if press_enter:
-            self.press_key("enter")
-
-    def scroll(self, nx: float, ny: float, delta: int):
-        self.move_norm(nx, ny, steps=8)
-        ticks = max(-8, min(8, int(delta)))
-        step_dir = 1 if ticks > 0 else -1
-        for _ in range(abs(ticks)):
-            self._emit_fd(self.fd_kbd, EV_REL, REL_WHEEL, step_dir)
-            self._emit_fd(self.fd_kbd, EV_SYN, SYN_REPORT, 0)
-            time.sleep(0.04)
-
-    def capture_frame(self) -> tuple[bytes, int, int]:
-        return capture_portal_desktop()
-
-
-def capture_portal_desktop() -> tuple[bytes, int, int]:
-    """Captures the live GNOME Wayland desktop via XDG Desktop Portal Screenshot."""
-    import dbus
-    from dbus.mainloop.glib import DBusGMainLoop
-    from gi.repository import GLib
-
-    DBusGMainLoop(set_as_default=True)
-    bus = dbus.SessionBus()
-    portal = bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
-    iface = dbus.Interface(portal, "org.freedesktop.portal.Screenshot")
-    loop = GLib.MainLoop()
-    result_uri = {"uri": ""}
-
-    def on_resp(code, results):
-        if int(code) == 0 and "uri" in results:
-            result_uri["uri"] = str(results["uri"])
-        loop.quit()
-
-    handle = iface.Screenshot("", {"interactive": dbus.Boolean(False)})
-    bus.add_signal_receiver(on_resp, signal_name="Response", dbus_interface="org.freedesktop.portal.Request", path=handle)
-    GLib.timeout_add(7000, loop.quit)
-    loop.run()
-
-    uri = result_uri["uri"]
-    if not uri.startswith("file://"):
-        raise RuntimeError("Portal screenshot failed or returned empty URI")
-    file_path = urllib.parse.unquote(uri[len("file://"):])
-    try:
-        img = Image.open(file_path).convert("RGB")
-    finally:
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except OSError:
-                pass
-
-    orig_w, orig_h = img.size
-    max_w = 1440
-    if orig_w > max_w:
-        scale = max_w / float(orig_w)
-        img = img.resize((max_w, max(1, int(orig_h * scale))), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=68)
-    return buf.getvalue(), orig_w, orig_h
+        self.move_norm(nx,ny)
+        self.check_target((nx,ny))
+        self.portal.scroll(max(-10,min(10,-int(delta))))
+        self.guard.sent()
 
 
 def _coord_ssl_context() -> ssl.SSLContext:
@@ -696,6 +345,9 @@ _COORD_SSL_CTX = _coord_ssl_context()
 
 
 def coord_request(coord_url: str, token: str, method: str, path: str, body: dict | None = None) -> dict:
+    if body is not None and path.endswith(("/worker-status", "/checkpoint")):
+        body = dict(body, generation=int(os.environ.get("FRIDAY_WORKER_GENERATION", "0")),
+                    worker=os.environ.get("FRIDAY_WORKER_ID", ""))
     url = coord_url.rstrip("/") + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
@@ -712,12 +364,12 @@ def coord_request(coord_url: str, token: str, method: str, path: str, body: dict
         return json.loads(raw) if raw else {}
 
 
-def create_desktop_backend():
-    """Creates silent Mutter PipeWire + RemoteDesktop controller, falling back cleanly if unavailable."""
+def create_desktop_backend(apps=None):
+    """Never bypass an unavailable compositor with unverified input geometry."""
     try:
-        return MutterDesktopController()
-    except Exception:
-        return VirtualDesktopInput()
+        return MutterDesktopController(apps) if apps is not None else MutterDesktopController()
+    except Exception as exc:
+        raise LocalStop("Display configuration unavailable") from exc
 
 
 def _frame_diff_pct(before_jpeg: bytes, after_jpeg: bytes) -> float:
@@ -841,7 +493,7 @@ def _post_gemini_keepalive(model: str, api_key: str, body_bytes: bytes, timeout:
 def _post_gemini_vision(api_key: str, model: str, payload: dict, timeout: int = 14) -> dict:
     last_err: Exception | None = None
     body_bytes = json.dumps(payload).encode()
-    for m, k in _vision_candidates(api_key, model):
+    for m, k in _vision_candidates(api_key, model)[:3]:
         try:
             status, raw = _post_gemini_keepalive(m, k, body_bytes, timeout)
             if 200 <= status < 300:
@@ -864,7 +516,7 @@ def verify_desktop_goal(api_key: str, model: str, goal: str, jpeg_bytes: bytes, 
     """Independent visual self-verification gate before allowing desktop agent to report done."""
     hist_block = "\n".join(actions_log[-8:]) if actions_log else "(none)"
     prompt = (
-        f"Goal: {goal}\nClaimed completion summary: {claimed_summary}\n"
+        f"Goal: {public_goal(goal)}\nClaimed completion summary: {claimed_summary}\n"
         f"Recent actions executed in THIS session:\n{hist_block}\n"
         "Inspect BOTH the screenshot AND Recent actions strictly and objectively.\n"
         "Read EVERY visible number, text, active tab, recipient name, or UI highlight literally.\n"
@@ -882,23 +534,45 @@ def verify_desktop_goal(api_key: str, model: str, goal: str, jpeg_bytes: bytes, 
         txt = d["candidates"][0]["content"]["parts"][0]["text"].strip()
         txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.DOTALL).strip()
         parsed = json.loads(txt)
-        return bool(parsed.get("verified", False)), str(parsed.get("reason", ""))
+        reason = str(parsed.get("reason") or "").strip()
+        return parsed.get("verified") is True and len(reason) >= 3, reason
     except Exception as exc:
         print(f"[verify_desktop_goal] {exc}", file=sys.stderr, flush=True)
         return False, f"Verification call failed: {exc}"
 
 
-def _guess_window_monitor(ext, monitors: dict[str, dict]) -> str:
-    if not ext or not monitors or len(monitors) <= 1:
-        return next(iter(monitors), "") if monitors else ""
-    best_mon = ""
-    best_score = 10**9
-    for conn, m in monitors.items():
-        score = abs(ext.width - m["logical_w"]) + abs(ext.height - m["logical_h"])
-        if score < best_score:
-            best_score = score
-            best_mon = conn
-    return best_mon if best_score <= 120 else ""
+def _window_monitor(ext, monitors: dict[str, dict]) -> str:
+    from clients.linux.scripts.desk_displays import containing_window
+    if not ext or not monitors:
+        return ""
+    return containing_window((ext.x, ext.y, ext.width, ext.height), monitors.values())
+
+
+class PrivateDesktop(RuntimeError):
+    def __init__(self):
+        super().__init__("Cannot share this window safely. Complete sign-in privately or use the masked browser worker.")
+
+
+def public_goal(goal: str) -> str:
+    clean = re.sub(r"https?://[^\s<>\"']+", "[link]", goal, flags=re.I)
+    if re.search(r"\b(?:password|passcode|otp|pin|cvv|cvc|api[ _-]?key|secret|access[ _-]?token)\s*(?:[=:]|is\b|hai\b|\s+\d)\s*\S+", clean, re.I):
+        raise PrivateDesktop()
+    return clean
+
+
+def check_window(app: str, title: str) -> None:
+    # Full-screen pixels cannot provide the DOM-based masking of the browser worker.
+    if (not app.strip() or title.casefold().startswith("friday •") or
+            re.search(r"terminal|konsole|xterm|firefox|brave|chrom(e|ium)|microsoft edge|vivaldi|opera browser|epiphany", app, re.I) or
+            re.search(r"sign[ _-]?in|log[ _-]?in|password|passcode|authentication|verification code|one.time.code|\botp\b", title, re.I)):
+        raise PrivateDesktop()
+
+
+def field_label(role: str, name: str, editable: bool) -> str:
+    if "password" in role or ((editable or role in {"entry", "text", "combo box"}) and
+                              re.search(r"password|passcode|verification.code|one.time.code|\botp\b|\bpin\b|card.number|secret|api.key", name, re.I)):
+        raise PrivateDesktop()
+    return "field" if editable or role in {"entry", "text", "combo box"} else name
 
 
 def collect_atspi_context(frame_w: int, frame_h: int, vdev=None) -> tuple[str, list[dict]]:
@@ -944,16 +618,17 @@ def collect_atspi_context(frame_w: int, frame_h: int, vdev=None) -> tuple[str, l
                         wext = wcomp.get_extents(Atspi.CoordType.SCREEN) if wcomp else None
                     except Exception:
                         wext = None
-                    wmon = _guess_window_monitor(wext, monitors)
+                    wmon = _window_monitor(wext, monitors)
                     mon_tag = f" @{wmon}" if wmon else ""
                     tag = "*ACTIVE*" if is_active else ""
-                    windows.append(f"{tag}[{aname}{mon_tag}] {wname[:70]}")
+                    windows.append(f"{tag}[{aname}{mon_tag}]")
                     if is_active:
-                        active_desc = f"{aname}{mon_tag}: {wname[:90]}"
+                        check_window(aname, wname)
+                        active_desc = f"{aname}{mon_tag}"
                         active_wins.insert(0, (aname, win, wmon))
                     else:
                         active_wins.append((aname, win, wmon))
-        if active_wins and active_wins[0][0].lower() not in skip_subtree_apps and (not cur_mon or not active_wins[0][2] or active_wins[0][2] == cur_mon):
+        if active_desc and active_wins and active_wins[0][0].lower() not in skip_subtree_apps and (not cur_mon or not active_wins[0][2] or active_wins[0][2] == cur_mon):
             _, root_win, _ = active_wins[0]
             stack = [(root_win, 0)]
             while stack and len(elements) < 42 and time.monotonic() < deadline:
@@ -965,12 +640,17 @@ def collect_atspi_context(frame_w: int, frame_h: int, vdev=None) -> tuple[str, l
                     name = (node.get_name() or "").strip().replace("\n", " ")[:60]
                     st = node.get_state_set()
                     visible = st.contains(Atspi.StateType.VISIBLE) and st.contains(Atspi.StateType.SHOWING)
+                    if visible:
+                        name = field_label(role, name, st.contains(Atspi.StateType.EDITABLE))
                     if visible and role in interactive_roles:
                         comp = node.get_component_iface()
                         ext = comp.get_extents(Atspi.CoordType.SCREEN) if comp else None
-                        if ext and ext.width >= 6 and ext.height >= 6 and 0 <= ext.x < fw and 0 <= ext.y < fh:
-                            cx = max(1, min(999, int(((ext.x + ext.width / 2.0) / fw) * 1000.0)))
-                            cy = max(1, min(999, int(((ext.y + ext.height / 2.0) / fh) * 1000.0)))
+                        origin = monitors.get(cur_mon, {})
+                        px = ext.x + ext.width / 2 - origin.get("lx", 0) if ext else -1
+                        py = ext.y + ext.height / 2 - origin.get("ly", 0) if ext else -1
+                        if ext and ext.width >= 6 and ext.height >= 6 and 0 <= px < fw and 0 <= py < fh:
+                            cx = max(1, min(999, int(px / fw * 1000)))
+                            cy = max(1, min(999, int(py / fh * 1000)))
                             flags = []
                             if st.contains(Atspi.StateType.CHECKED): flags.append("checked")
                             if st.contains(Atspi.StateType.EDITABLE): flags.append("editable")
@@ -988,17 +668,21 @@ def collect_atspi_context(frame_w: int, frame_h: int, vdev=None) -> tuple[str, l
                         ch = node.get_child_at_index(k)
                         if ch:
                             stack.append((ch, depth + 1))
+                except PrivateDesktop:
+                    raise
                 except Exception:
                     continue
-    except Exception:
-        pass
-    clip = get_clipboard().replace("\n", " ").strip()[:100]
+    except PrivateDesktop:
+        raise
+    except Exception as exc:
+        raise PrivateDesktop() from exc
+    if not active_desc:
+        raise PrivateDesktop()
     mons_str = ", ".join(monitors.keys()) if monitors else (cur_mon or "default")
     summary = (
         f"Viewing Monitor: {cur_mon or 'default'} ({fw}x{fh} logical) | Available Monitors: {mons_str}\n"
         f"Active Window: {active_desc or 'Unknown'}\n"
         f"Open Windows: {' | '.join(windows[:12]) or 'None detected'}\n"
-        f"Clipboard Preview: {repr(clip) if clip else '(empty)'}\n"
         "Interactive UI Tree Elements:\n" +
         ("\n".join(f"[{e['id']}] <{e['role']}{' ' + e['flags'] if e['flags'] else ''}> \"{e['name']}\" @({e['cx']},{e['cy']})" for e in elements) or "(visual screen only — use exact coordinates or shortcuts)")
     )
@@ -1010,13 +694,13 @@ def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, hi
         "You are FRIDAY Desktop Computer-Use Vision Agent controlling Ajay's Linux GNOME desktop like Muse AI / Skydive.\n"
         f"Screen: {orig_w}x{orig_h} (normalized x=0..1000 left->right, y=0..1000 top->bottom).\n"
         "Allowed actions (return ONLY 1 raw JSON object, no markdown):\n"
-        '1) {"thought":"...","action":"open_app","app":"chatgpt | brave-browser | gnome-control-center | gnome-calculator | nautilus | gnome-terminal | code | <any app name>","url":"optional https://...","status":"..."} (Use open_app ONLY if window is not already open!)\n'
+        '1) {"thought":"...","action":"open_app","app":"exact installed application name or desktop ID","url":"optional https://...","status":"..."} (Use open_app ONLY if window is not already open!)\n'
         '2) {"thought":"...","action":"goto_url","url":"https://...","status":"..."} (Focuses address bar via Ctrl+L, clears old URL completely, pastes exact URL via clipboard + Enter. NEVER type URLs manually into middle of existing URL!)\n'
         '3) {"thought":"...","action":"click_element","id":1,"button":"left|double|right","status":"..."} (Preferred when element appears in Interactive UI Tree!)\n'
         '4) {"thought":"...","action":"type_element","id":1,"text":"...","clear_first":true,"press_enter":true,"status":"..."} (Clears field then pastes/types cleanly into AT-SPI element [id]!)\n'
         '5) {"thought":"...","action":"click","x":500,"y":500,"button":"left|right|double","status":"..."}\n'
         '6) {"thought":"...","action":"type","x":500,"y":500,"text":"...","clear_first":true,"press_enter":false,"status":"..."} (Clears existing text with Ctrl+A+Backspace if clear_first=true, then fast clipboard paste! Set clear_first=false only when appending.)\n'
-        '7) {"thought":"...","action":"copy","x":500,"y":500,"select_all":false,"status":"..."} (Copies selection via Ctrl+C into clipboard and returns copied text in history!)\n'
+        '7) {"thought":"...","action":"copy","x":500,"y":500,"select_all":false,"status":"..."} (Copies selection via Ctrl+C into clipboard without sharing clipboard contents.)\n'
         '8) {"thought":"...","action":"paste","x":500,"y":500,"text":"optional text to put in clipboard before Ctrl+V","clear_first":false,"press_enter":false,"status":"..."}\n'
         '9) {"thought":"...","action":"hotkey","keys":["ctrl","l"],"status":"..."} (Useful: ["ctrl","shift","o"] new chat, ["ctrl","l"] URL bar, ["ctrl","t"] new tab, ["ctrl","a"] select all, ["ctrl","c"] copy, ["ctrl","v"] paste, ["alt","tab"] switch window)\n'
         '10) {"thought":"...","action":"key","key":"enter|escape|tab|super|backspace|space|up|down","status":"..."}\n'
@@ -1024,10 +708,9 @@ def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, hi
         '12) {"thought":"...","action":"wait","seconds":1.2,"status":"..."}\n'
         '13) {"thought":"...","action":"done","summary":"Exact verified observation on screen","status":"Completed"}\n'
         '14) {"thought":"...","action":"error","summary":"Honest reason if blocked (e.g. login/QR required or contact not found)"}\n'
-        '15) {"thought":"...","action":"switch_monitor","monitor":"HDMI-1 | eDP-1 | next","status":"..."} (Switch viewed monitor whenever target app shows @HDMI-1 or @eDP-1 in Open Windows!)\n'
+        '15) {"thought":"...","action":"switch_monitor","monitor":"exact listed connector | next","status":"..."} (Use only connectors in Available Monitors.)\n'
         "Critical Rules:\n"
-        "- CRITICAL FOCUS CHECK: Always check `Active Window:` AND `Viewing Monitor:`! If TARGET app itself is tagged `@other_monitor` (e.g. `[Codex @HDMI-1]` when viewing `eDP-1`), call `switch_monitor` ONCE to that monitor! Do NOT ping-pong `switch_monitor` back and forth!\n"
-        "- If your target window is on the SAME monitor as `Viewing Monitor` (or `@eDP-1`) but `Active Window:` is Terminal/Antigravity (even if target shows faintly through semi-transparent terminal!), your target is BEHIND Terminal! Bring it to front via `open_app` (with URL if browser) OR `{\"action\":\"key\",\"key\":\"super\"}` then click its preview in Overview!\n"
+        "- CRITICAL FOCUS CHECK: Always check `Active Window:` AND `Viewing Monitor:`! If TARGET app itself is tagged `@other_monitor`, call `switch_monitor` ONCE to that monitor! Do NOT ping-pong `switch_monitor` back and forth!\n"
         "- NEVER insert a URL inside another URL: ALWAYS use goto_url OR clear_first=true!\n"
         "- For long text/prompts/URLs/Hindi, clear_first=true uses clipboard Ctrl+V automatically for speed & accuracy.\n"
         "- Inspect Open Windows first: if Brave/ChatGPT/Settings/Calculator is already open and visible, do NOT call open_app again — interact directly via click_element/type_element or x,y.\n"
@@ -1037,7 +720,7 @@ def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, hi
         "- NEVER claim done until screenshot clearly proves every requested outcome."
     )
     hist_text = "\n".join(history[-8:]) if history else "None yet."
-    user_text = f"Goal: {goal}\nStep: {step}/22\n{ui_context}\nRecent actions:\n{hist_text}\nLook at the current screenshot and return JSON:"
+    user_text = f"Goal: {public_goal(goal)}\nStep: {step}\n{ui_context}\nRecent actions:\n{hist_text}\nLook at the current screenshot and return JSON:"
 
     payload = {
         "systemInstruction": {"parts": [{"text": sys_prompt}]},
@@ -1064,64 +747,19 @@ def ask_gemini_vision(api_key: str, model: str, goal: str, jpeg_bytes: bytes, hi
     return json.loads(txt)
 
 
-def _resolve_desktop_command(app_name: str) -> list[str] | None:
-    aliases = {
-        "brave": "brave-browser", "brave-browser": "brave-browser",
-        "chrome": "google-chrome", "google-chrome": "google-chrome",
-        "chromium": "chromium", "files": "nautilus", "nautilus": "nautilus",
-        "calculator": "gnome-calculator", "gnome-calculator": "gnome-calculator",
-        "terminal": "gnome-terminal", "gnome-terminal": "gnome-terminal",
-        "vscode": "code", "code": "code",
-        "settings": "gnome-control-center", "control center": "gnome-control-center", "gnome-control-center": "gnome-control-center",
-        "chatgpt": "chatgpt", "gedit": "gnome-text-editor",
-    }
-    raw = app_name.strip().lower()
-    if not raw:
-        return None
-    mapped = aliases.get(raw) or aliases.get(raw.split()[0], "")
-    if mapped:
-        exe = shutil.which(mapped)
-        if exe:
-            return [exe, "--new-window"] if mapped in ("brave-browser", "google-chrome", "chromium") else [exe]
-    exe_direct = shutil.which(raw) or shutil.which(raw.split()[0])
-    if exe_direct and "/" not in raw:
-        return [exe_direct]
-    for base in (Path.home() / ".local" / "share" / "applications", Path("/usr/share/applications")):
-        if not base.exists():
-            continue
-        for df in base.glob("*.desktop"):
-            try:
-                txt = df.read_text(encoding="utf-8", errors="ignore")
-                m_name = re.search(r"^Name=(.+)$", txt, re.M)
-                m_exec = re.search(r"^Exec=(.+)$", txt, re.M)
-                if not m_exec:
-                    continue
-                d_name = (m_name.group(1).strip().lower() if m_name else df.stem.lower())
-                if raw == d_name or raw in d_name or raw == df.stem.lower():
-                    cmd_str = re.sub(r"\s+%[uUfFdDnNickvm]", "", m_exec.group(1)).strip()
-                    parts = [p.strip('"').strip("'") for p in cmd_str.split() if p.strip()]
-                    if parts and parts[0] != "true":
-                        return parts
-            except Exception:
-                continue
-    return None
-
-
 def safe_launch_app(app_name: str, opt_url: str = ""):
-    cmd = _resolve_desktop_command(app_name)
-    if not cmd:
-        return False
-    if opt_url and (opt_url.startswith("https://") or opt_url.startswith("http://")):
-        cmd = cmd + [opt_url]
-    env = _ensure_display_env()
-    subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    return True
+    app = resolve_app(catalogue(),app_name)
+    check_local_stop()
+    return bool(app and app.launch(opt_url))
 
 
 def _push_frame_async(coord_url: str, token: str, task_id: str, url: str, status_text: str, jpeg_bytes: bytes):
     b64 = base64.b64encode(jpeg_bytes).decode() if jpeg_bytes else ""
+    fence = _action_fence
     def _send():
         try:
+            if fence:
+                fence.check()
             coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
                 "current_url": url,
                 "status_text": status_text[:140],
@@ -1132,43 +770,145 @@ def _push_frame_async(coord_url: str, token: str, task_id: str, url: str, status
     threading.Thread(target=_send, daemon=True).start()
 
 
-def _trace_log(task_id: str, msg: str):
-    try:
-        with open("/tmp/friday-desktop-trace.log", "a", encoding="utf-8") as fh:
-            fh.write(f"[{time.strftime('%H:%M:%S')}] [{task_id}] {msg[:260]}\n")
-    except Exception:
-        pass
+def direct_app(goal, apps=None):
+    """Only a complete, single launch request matching an installed desktop identity."""
+    raw = goal.strip().rstrip(".!")
+    match = re.fullmatch(
+        r"(?:friday[, ]+)?(?:please )?(?:mere (?:pc|laptop) (?:par|pe) |on my (?:pc|laptop) )?"
+        r"(?:(?:open|launch|start) (.+?)|(.+?) (?:kholo|open karo|chalao))", raw, re.I)
+    if not match:
+        return None
+    query = match[1] or match[2]
+    if (len(query) > 80 or not re.fullmatch(r"[\w .+()-]+", query)
+            or re.search(r"\b(?:mat|nahi|never|and|aur|then|dont|without|not)\b", query, re.I)):
+        return None
+    app = resolve_app(catalogue() if apps is None else apps, query)
+    if app and not app.local_only and (normal(query) in app.names or query.casefold() == app.id.casefold()):
+        return app
+    return None
+
+
+def launch_and_verify(app, vdev, checkpoint, saved):
+    """Retain the local portal grant, focus and stop checks. Never resend on restart."""
+    action = "open_app"
+    start = time.monotonic()
+    committed = saved.get("cursor", 0)
+    if committed and not any(". open_app " in h for h in saved.get("history", [])):
+        checkpoint("pause", action="NEEDS_INPUT")
+        return
+    if not committed:
+        vdev.observe()
+        vdev.check_target()
+        if normal(vdev.guard.target.app) not in app.names:
+            checkpoint("begin", action=action, index=1)
+            vdev.check_target()
+            if not app.launch():
+                checkpoint("pause", action="NEEDS_INPUT")
+                return
+            checkpoint("commit", action=action, index=1, evidence=app.id[:160])
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        check_local_stop()
+        vdev.portal.dispatch()
+        vdev.verify_layout()
+        vdev.guard.session()
+        try:
+            focused = vdev.guard.inspect()
+        except LocalStop:
+            # A compositor can transiently have no focused surface during launch.
+            focused = None
+        if focused and normal(focused.app) in app.names:
+            elapsed = round((time.monotonic() - start) * 1000)
+            checkpoint("succeeded", receipt=f"{app.name} is in focus. Verified in {elapsed} ms.", evidence=f"Foreground app {app.id}")
+            return
+        time.sleep(.08)
+    checkpoint("pause", action="NEEDS_INPUT")
+
+
+class WorkerPaused(Exception):
+    """No local effects after a coordinator pause."""
 
 
 def run_agent(coord_url: str, token: str, task_id: str, goal: str):
+    global _action_fence
+    try:
+        _action_fence = DesktopFence()
+        with owner():
+            _run_active(coord_url, token, task_id, goal)
+    except WorkerPaused:
+        return
+    except LocalStop:
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status",
+                      {"state": "cancelled", "receipt": "Desktop control cancelled. Check local takeover, portal permission, focus and screen layout before retrying."})
+    finally:
+        _action_fence = None
+
+
+def _run_active(coord_url: str, token: str, task_id: str, goal: str):
     _ensure_display_env()
     api_key = (os.environ.get("GEMINI_CHAT_KEY") or os.environ.get("GEMINI_PLAN_KEY") or os.environ.get("GEMINI_LIVE_KEY") or "").strip()
     model = os.environ.get("FRIDAY_VISION_MODEL", "gemini-flash-lite-latest").strip()
-    if not api_key:
-        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": "Missing GEMINI_PLAN_KEY/GEMINI_CHAT_KEY"})
-        return
+    def checkpoint(op, **fields):
+        result = coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/checkpoint",
+                               dict(op=op, **fields))
+        if result.get("state") not in ("running", op):
+            raise WorkerPaused()
+        return result
 
-    coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "running", "receipt": f"Starting desktop vision agent ({model})"})
-    vdev = create_desktop_backend()
-    history: list[str] = []
+    # Take one XDG catalogue snapshot per job, including the launch shortcut.
+    saved = checkpoint("read")
+    check_local_stop()
+    apps = catalogue()
+    app = direct_app(goal, apps)
+    if not api_key and not app:
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/checkpoint",
+                      {"op": "pause", "action": "NO_MODEL"})
+        return
+    step = saved.get("cursor", 0) + 1
+    check_local_stop()
+    vdev = create_desktop_backend(apps)
+    history = list(saved.get("history", []))
     last_url = "desktop://linux"
     atspi_nodes: list[dict] = []
 
     try:
-        for step in range(1, 23):
+        if app:
+            launch_and_verify(app, vdev, checkpoint, saved)
+            return
+        while True:
+            check_local_stop()
+            takeover_since = None
             # 1. Poll takeover pause/stop & relay human inputs
             while True:
+                check_local_stop()
                 try:
-                    st = coord_request(coord_url, token, "GET", f"/v1/tasks/{task_id}/takeover")
-                except urllib.error.HTTPError:
-                    st = {}
+                    st = coord_request(coord_url, token, "GET", f"/v1/tasks/{task_id}/takeover?initial=1")
+                except urllib.error.HTTPError as exc:
+                    raise LocalStop() from exc
                 t_state = st.get("state", "automated")
                 if t_state == "stopped":
                     coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "cancelled", "receipt": "Stopped by Admin"})
                     return
+                if t_state != "takeover_paused":
+                    break
+                if st.get("snapshot_suspended"):
+                    vdev.portal.dispatch()
+                    vdev.guard.session()
+                    time.sleep(.28)
+                    continue
+                if takeover_since is None:
+                    takeover_since = int(time.time()*1000)
+                vdev.observe()
                 try:
                     ins = coord_request(coord_url, token, "GET", f"/v1/tasks/{task_id}/takeover/inputs")
                     for ev in ins.get("inputs", []):
+                        created = int(ev.get("created_utc",0))
+                        if created < takeover_since or not 0 <= time.time()*1000-created < 2000:
+                            continue
+                        vdev.check_target()
+                        check_local_stop()
+                        if hasattr(vdev, "verify_layout"):
+                            vdev.verify_layout()
                         k = ev.get("kind")
                         if k == "tap":
                             vdev.click_norm(float(ev.get("x_norm", 0.5)), float(ev.get("y_norm", 0.5)))
@@ -1186,53 +926,73 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                             else:
                                 vdev.press_key(kv)
                         elif k == "navigate" and ev.get("url_value"):
-                            safe_launch_app("brave-browser", ev["url_value"])
+                            from gi.repository import Gio
+                            browser = Gio.AppInfo.get_default_for_uri_scheme("https")
+                            if browser:
+                                safe_launch_app(browser.get_id(), ev["url_value"])
                         elif k == "back":
                             vdev.hotkey(["alt", "left"])
-                except Exception:
-                    pass
-                if t_state != "takeover_paused":
-                    break
+                except LocalStop:
+                    raise
+                except Exception as exc:
+                    raise LocalStop() from exc
                 try:
-                    shot, _, _ = vdev.capture_frame()
+                    shot, width, height = vdev.capture_frame()
+                    collect_atspi_context(width, height, vdev=vdev)
+                    vdev.check_target()
                     _push_frame_async(coord_url, token, task_id, last_url, "Takeover active (your control)", shot)
+                except (PrivateDesktop, LocalStop):
+                    raise
                 except Exception:
                     pass
                 time.sleep(0.28)
 
-            # 2. Capture silent frame + fast AT-SPI desktop tree
+            # Never inherit a target from the previous plan or takeover.
+            vdev.observe()
             jpeg_bytes, orig_w, orig_h = vdev.capture_frame()
             ui_context, atspi_nodes = collect_atspi_context(orig_w, orig_h, vdev=vdev)
+            vdev.check_target()
             _push_frame_async(coord_url, token, task_id, last_url, f"Step {step}: Observing screen...", jpeg_bytes)
 
+            checkpoint("think")
+            model_started = time.monotonic()
             # 3. Ask Gemini Vision for next atomic action
             try:
                 plan = ask_gemini_vision(api_key, model, goal, jpeg_bytes, history, step, orig_w, orig_h, ui_context)
-            except Exception as exc:
-                history.append(f"Step {step} vision error: {exc}")
-                time.sleep(0.6)
-                continue
+            except PrivateDesktop:
+                raise
+            except Exception:
+                checkpoint("pause", action="NO_MODEL")
+                return
 
+            model_ms = round((time.monotonic()-model_started)*1000)
+            check_local_stop()
+            if hasattr(vdev, "verify_layout"):
+                vdev.verify_layout()
+            # A local or coordinator-side override can arrive during model inference.
+            live = coord_request(coord_url,token,"GET",f"/v1/tasks/{task_id}/takeover?initial=1")
+            if (live.get("state") not in ("automated","resumed")
+                    or live.get("generation") != st.get("generation")):
+                continue
+            vdev.check_target()
             act = str(plan.get("action", "")).lower().strip()
             status_txt = str(plan.get("status") or plan.get("thought") or act)[:140]
-            _trace_log(task_id, f"step={step} mon={getattr(vdev, 'active_monitor', '')} active={ui_context.splitlines()[1] if len(ui_context.splitlines()) > 1 else ''} act={act} status={status_txt}")
             _push_frame_async(coord_url, token, task_id, str(plan.get("url") or last_url), status_txt, b"")
 
             if act == "done":
                 summary = str(plan.get("summary") or "Completed desktop goal.")
-                final_shot, _, _ = vdev.capture_frame()
+                final_shot, width, height = vdev.capture_frame()
+                collect_atspi_context(width, height, vdev=vdev)
+                vdev.check_target()
+                checkpoint("think")
                 verified, reason = verify_desktop_goal(api_key, model, goal, final_shot, summary, history)
-                _trace_log(task_id, f"verify_done={verified} reason={reason}")
-                if not verified and step < 21:
+                if not verified:
                     history.append(f"Step {step} VERIFICATION REJECTED 'done': {reason or 'Goal not visually confirmed yet'}. Keep working cleanly.")
                     _push_frame_async(coord_url, token, task_id, last_url, f"Verify rejected: {reason}"[:140], final_shot)
                     time.sleep(0.25)
                     continue
-                if not verified:
-                    coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": f"Unverified: {reason or summary}"[:220]})
-                    return
+                vdev.check_target()
                 try:
-                    Path("/tmp/friday-desktop-final.jpg").write_bytes(final_shot)
                     coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/takeover/frame", {
                         "current_url": last_url,
                         "status_text": summary[:140],
@@ -1240,92 +1000,44 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                     })
                 except Exception:
                     pass
-                coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "succeeded", "receipt": summary[:220]})
+                coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "succeeded", "receipt": summary[:220], "evidence": (reason or "Verified final frame")[:220]})
                 return
 
             if act == "error":
                 coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": str(plan.get("summary", "Blocked"))[:220]})
                 return
 
+            if act not in {"open_app", "switch_monitor", "goto_url", "click_element", "type_element",
+                            "move", "click", "type", "copy", "paste", "hotkey", "key", "scroll", "wait"}:
+                history.append("Unknown action. Plan a supported action.")
+                continue
+            checkpoint("begin", action=act, index=step)
+            input_started = time.monotonic()
+            check_local_stop()
+            vdev.check_target()
             if act == "open_app":
                 app = str(plan.get("app") or "")
                 opt_url = str(plan.get("url") or "")
                 if opt_url:
                     last_url = opt_url
-                mon_keys = list(getattr(vdev, "monitors", {}).keys())
-                pre_shots: dict[str, bytes] = {}
-                for mk in mon_keys:
-                    try:
-                        pre_shots[mk], _, _ = vdev.capture_monitor(mk)
-                    except Exception:
-                        pass
-                vdev.move_norm(0.5, 0.5, steps=6)
-                launched = safe_launch_app(app, opt_url)
-                if not launched and app.strip():
-                    vdev.press_key("super")
-                    time.sleep(0.45)
-                    vdev.type_text(app.strip(), press_enter=True)
-                after_shot = jpeg_bytes
-                diff = 0.0
-                switched_to = ""
-                for _ in range(6):
-                    time.sleep(0.6)
-                    after_shot, _, _ = vdev.capture_frame()
-                    cur_mon = getattr(vdev, "active_monitor", "")
-                    diff = _frame_diff_pct(pre_shots.get(cur_mon, jpeg_bytes), after_shot)
-                    if diff >= 3.0:
-                        break
-                    for mk in mon_keys:
-                        if mk == cur_mon:
-                            continue
-                        try:
-                            other_shot, _, _ = vdev.capture_monitor(mk)
-                            odiff = _frame_diff_pct(pre_shots.get(mk, other_shot), other_shot)
-                            if odiff >= 2.2 and hasattr(vdev, "switch_monitor"):
-                                switched_to = vdev.switch_monitor(mk)
-                                vdev.move_norm(0.5, 0.5, steps=5)
-                                diff = odiff
-                                break
-                        except Exception:
-                            pass
-                    if switched_to:
-                        break
-                if not switched_to and diff < 0.4 and hasattr(vdev, "switch_monitor"):
-                    # Check if AT-SPI sees the target app *ACTIVE* or open on another monitor
-                    post_ctx, _ = collect_atspi_context(orig_w, orig_h, vdev=vdev)
-                    tok = app.strip().lower().split()[0] if app.strip() else ""
-                    active_line = post_ctx.splitlines()[1] if len(post_ctx.splitlines()) > 1 else ""
-                    for mk in mon_keys:
-                        if mk == getattr(vdev, "active_monitor", ""):
-                            continue
-                        if f"@{mk}" in active_line:
-                            switched_to = vdev.switch_monitor(mk)
-                            vdev.move_norm(0.5, 0.5, steps=5)
-                            break
-                        if tok and f"@{mk}" in post_ctx and (tok in post_ctx.lower() or ("chatgpt" in tok and "codex" in post_ctx.lower())):
-                            switched_to = vdev.switch_monitor(mk)
-                            vdev.move_norm(0.5, 0.5, steps=5)
-                            break
-                if not switched_to and diff < 0.4 and launched and app.strip():
-                    vdev.press_key("super")
-                    time.sleep(0.45)
-                    vdev.type_text(app.strip().split()[0], press_enter=False)
-                    time.sleep(0.25)
-                    vdev.press_key("enter")
-                    time.sleep(0.9)
-                    after_shot, _, _ = vdev.capture_frame()
-                    diff = _frame_diff_pct(jpeg_bytes, after_shot)
-                extra = f" -> auto-switched view to monitor {switched_to}" if switched_to else (" - WARNING window did not come to foreground" if 0 <= diff < 0.4 else "")
-                history.append(f"Step {step}: opened/focused app '{app}' (screen changed {diff}%){extra}")
+                vdev.check_target()
+                launched = safe_launch_app(app,opt_url)
+                if launched:
+                    history.append(f"Step {step}: launch requested. Verify the foreground application.")
+                    time.sleep(.35)
+                else:
+                    # No PATH, shell, fuzzy execution, or typing into the shell overview.
+                    coord_request(coord_url,token,"POST",f"/v1/tasks/{task_id}/worker-status",
+                                  {"state":"failed","receipt":"App unavailable, ambiguous or local only. Select the installed entry in Apps."})
+                    return
             elif act == "switch_monitor":
                 mon_req = str(plan.get("monitor") or "next")
                 if hasattr(vdev, "switch_monitor"):
                     prev_m = getattr(vdev, "active_monitor", "")
                     active_m = vdev.switch_monitor(mon_req)
-                    vdev.move_norm(0.5, 0.5, steps=5)
                     warn = ""
                     if active_m == prev_m or (history and "switched monitor view" in history[-1]):
-                        warn = " - WARNING: do NOT ping-pong switch_monitor; if target app is not on top, call open_app or press Super Overview to focus it!"
+                        warn = " - WARNING: do NOT ping-pong switch_monitor; if target app is not on top, call open_app or request local focus!"
                     history.append(f"Step {step}: switched monitor view to {active_m}{warn}")
                 else:
                     history.append(f"Step {step}: single-monitor backend active")
@@ -1336,10 +1048,10 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                     vdev.hotkey(["ctrl", "l"])
                     time.sleep(0.08)
                     vdev.paste_text(url_val, press_enter=True, clear_first=True)
-                    time.sleep(1.1)
+                    time.sleep(.12)
                     after_shot, _, _ = vdev.capture_frame()
                     diff = _frame_diff_pct(jpeg_bytes, after_shot)
-                    history.append(f"Step {step}: goto_url '{url_val}' (screen changed {diff}%)")
+                    history.append(f"Step {step}: goto_url [hidden] (screen changed {diff}%)")
             elif act in ("click_element", "type_element") and plan.get("id") is not None:
                 eid = int(plan["id"])
                 match = next((e for e in atspi_nodes if e["id"] == eid), None)
@@ -1355,7 +1067,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                         clear = bool(plan.get("clear_first", True))
                         txt = str(plan.get("text", ""))
                         vdev.paste_text(txt, press_enter=bool(plan.get("press_enter", False)), clear_first=clear)
-                    time.sleep(0.32)
+                    time.sleep(.055)
                     after_shot, _, _ = vdev.capture_frame()
                     diff = _frame_diff_pct(jpeg_bytes, after_shot)
                     history.append(f"Step {step}: {act} [{eid} '{match['name']}'] (screen changed {diff}%)")
@@ -1364,7 +1076,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                 ny = float(plan.get("y", 500)) / 1000.0
                 vdev.move_norm(nx, ny, steps=9)
                 history.append(f"Step {step}: moved pointer to ({plan.get('x')},{plan.get('y')}) - {status_txt}")
-                time.sleep(0.15)
+                time.sleep(.025)
             elif act == "click":
                 nx = float(plan.get("x", 500)) / 1000.0
                 ny = float(plan.get("y", 500)) / 1000.0
@@ -1372,7 +1084,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                 btn = BTN_RIGHT if btn_str == "right" else BTN_LEFT
                 clicks = 2 if btn_str == "double" else 1
                 vdev.click_norm(nx, ny, button=btn, clicks=clicks)
-                time.sleep(0.35)
+                time.sleep(.055)
                 after_shot, _, _ = vdev.capture_frame()
                 diff = _frame_diff_pct(jpeg_bytes, after_shot)
                 note = " - WARNING minimal screen change" if 0 <= diff < 0.1 else f" (changed {diff}%)"
@@ -1384,11 +1096,11 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                 text = str(plan.get("text", ""))
                 clear = bool(plan.get("clear_first", True))
                 vdev.paste_text(text, press_enter=bool(plan.get("press_enter", False)), clear_first=clear)
-                time.sleep(0.35)
+                time.sleep(.055)
                 after_shot, _, _ = vdev.capture_frame()
                 diff = _frame_diff_pct(jpeg_bytes, after_shot)
                 note = " - WARNING minimal change" if 0 <= diff < 0.1 else f" (changed {diff}%)"
-                history.append(f"Step {step}: pasted/typed '{text[:40]}'{note}")
+                history.append(f"Step {step}: pasted/typed [hidden]{note}")
             elif act == "copy":
                 if "x" in plan and "y" in plan and plan["x"] is not None:
                     vdev.click_norm(float(plan["x"]) / 1000.0, float(plan["y"]) / 1000.0)
@@ -1398,8 +1110,7 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                     time.sleep(0.05)
                 vdev.hotkey(["ctrl", "c"])
                 time.sleep(0.12)
-                copied = get_clipboard().replace("\n", " ")[:120]
-                history.append(f"Step {step}: copied clipboard='{copied}'")
+                history.append(f"Step {step}: copied [hidden]")
             elif act == "paste":
                 if "x" in plan and "y" in plan and plan["x"] is not None:
                     vdev.click_norm(float(plan["x"]) / 1000.0, float(plan["y"]) / 1000.0)
@@ -1415,32 +1126,42 @@ def run_agent(coord_url: str, token: str, task_id: str, goal: str):
                     vdev.hotkey(["ctrl", "v"])
                     if plan.get("press_enter"):
                         vdev.press_key("enter")
-                time.sleep(0.3)
+                time.sleep(.055)
                 history.append(f"Step {step}: pasted clipboard")
             elif act == "hotkey":
                 keys = [str(k) for k in plan.get("keys", [])]
                 vdev.hotkey(keys)
                 history.append(f"Step {step}: hotkey {keys}")
-                time.sleep(0.35)
+                time.sleep(.055)
             elif act == "key":
                 key_name = str(plan.get("key", ""))
                 vdev.press_key(key_name)
                 history.append(f"Step {step}: key {key_name}")
-                time.sleep(0.35)
+                time.sleep(.055)
             elif act == "scroll":
                 nx = float(plan.get("x", 500)) / 1000.0
                 ny = float(plan.get("y", 500)) / 1000.0
                 delta = int(plan.get("delta", -5))
                 vdev.scroll(nx, ny, delta)
                 history.append(f"Step {step}: scroll {delta}")
-                time.sleep(0.3)
+                time.sleep(.055)
             else:
                 time.sleep(min(2.5, float(plan.get("seconds", 0.8))))
                 history.append(f"Step {step}: wait")
 
-        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": "Stopped after 22 steps without verified goal completion"})
-    except Exception as exc:
-        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/worker-status", {"state": "failed", "receipt": str(exc)[:220]})
+            action_ms = round((time.monotonic()-input_started)*1000)
+            note = " · UI target missing" if history and "not in current AT-SPI" in history[-1] else ""
+            checkpoint("commit", action=act, index=step,
+                       evidence=f"model {model_ms} ms · action {action_ms} ms{note}")
+            step += 1
+    except (WorkerPaused, LocalStop):
+        raise
+    except PrivateDesktop:
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/checkpoint",
+                      {"op": "pause", "action": "PRIVATE_LOGIN"})
+    except Exception:
+        coord_request(coord_url, token, "POST", f"/v1/tasks/{task_id}/checkpoint",
+                      {"op": "pause", "action": "NO_PERMISSION"})
     finally:
         vdev.close()
 
@@ -1455,4 +1176,7 @@ if __name__ == "__main__":
     if not tok:
         print("FRIDAY_WORKER_TOKEN required", file=sys.stderr)
         sys.exit(2)
+    def cancel(*_):
+        raise LocalStop("Worker interrupted")
+    signal.signal(signal.SIGTERM,cancel)
     run_agent(args.coord_url, tok, args.task_id, args.prompt)

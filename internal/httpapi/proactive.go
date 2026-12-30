@@ -34,19 +34,24 @@ func (s *Server) StartProactiveLoop(ctx context.Context) {
 func (s *Server) ProactiveDaemonTick(ctx context.Context) {
 	seenOwners := map[string]bool{}
 	var owners []string
+	permissions := map[string]UserScopes{}
 	for _, acc := range s.accounts {
 		if acc.Owner != "" && !seenOwners[acc.Owner] {
 			seenOwners[acc.Owner] = true
 			owners = append(owners, acc.Owner)
+			permissions[acc.Owner] = s.resolveUserScopes(ctx, acc.Username, acc.Role)
 		}
 	}
 	for _, owner := range owners {
+		if !permissions[owner].CanProactiveNotify {
+			continue
+		}
 		delivered, err := s.reminders.ProcessDueReminders(ctx, owner)
 		if err != nil {
 			continue
 		}
 		for _, rem := range delivered {
-			shouldCall := containsAny(strings.ToLower(rem.MessageText), "call", "urgent", "ring", "priority", "phone", "meeting", "yaad", "reminder")
+			shouldCall := permissions[owner].CanCall && reminderCall(rem.CallRequested, rem.MessageText, rem.IANAZone, rem.DeliveredUTC)
 			_ = s.InitiateProactiveOutreach(ctx, owner, "thread-proactive", rem.MessageText, shouldCall, rem.MessageText)
 		}
 	}
@@ -102,7 +107,12 @@ func (s *Server) InitiateProactiveOutreach(
 	return out
 }
 
-func (s *Server) handlePendingCalls(w http.ResponseWriter, r *http.Request, owner, _ string, _ string) {
+func (s *Server) handlePendingCalls(w http.ResponseWriter, r *http.Request, owner, principal string, role string) {
+	sc := s.resolveCallerScopes(r, owner, principal, role)
+	if !sc.CanCall || !sc.CanProactiveNotify {
+		writeErr(w, 403, "CALL_SCOPE", "Invites disabled")
+		return
+	}
 	items, err := s.calls.ListCalls(r.Context(), owner)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "CALLS_ERROR", "failed to check pending calls")
@@ -180,4 +190,14 @@ func (s *Server) handleProactiveTrigger(w http.ResponseWriter, r *http.Request, 
 	}
 	res := s.InitiateProactiveOutreach(r.Context(), dstOwner, body.ThreadID, body.Message, body.InitiateCall, body.CallReason)
 	writeJSON(w, http.StatusCreated, res)
+}
+
+func reminderCall(explicit bool, text, zone string, ms int64) bool {
+	loc, err := time.LoadLocation(zone)
+	if err != nil || zone == "" {
+		return false
+	}
+	hour := time.UnixMilli(ms).In(loc).Hour()
+	lower := strings.ToLower(text)
+	return hour >= 8 && hour < 22 && explicit && !containsAny(lower, "don't", "do not", "mat ", "nahi", "never")
 }

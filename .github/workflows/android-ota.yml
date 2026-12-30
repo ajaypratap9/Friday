@@ -39,11 +39,32 @@ jobs:
 
       - name: Build Admin & Teammate APKs with auto versionCode
         working-directory: clients/android
+        env:
+          FRIDAY_ADMIN_GOOGLE_APP_ID: ${{ secrets.FRIDAY_ADMIN_GOOGLE_APP_ID }}
+          FRIDAY_ADMIN_GOOGLE_API_KEY: ${{ secrets.FRIDAY_ADMIN_GOOGLE_API_KEY }}
+          FRIDAY_ADMIN_GCM_DEFAULTSENDERID: ${{ secrets.FRIDAY_ADMIN_GCM_DEFAULTSENDERID }}
+          FRIDAY_ADMIN_PROJECT_ID: ${{ secrets.FRIDAY_ADMIN_PROJECT_ID }}
+          FRIDAY_TEAMMATE_GOOGLE_APP_ID: ${{ secrets.FRIDAY_TEAMMATE_GOOGLE_APP_ID }}
+          FRIDAY_TEAMMATE_GOOGLE_API_KEY: ${{ secrets.FRIDAY_TEAMMATE_GOOGLE_API_KEY }}
+          FRIDAY_TEAMMATE_GCM_DEFAULTSENDERID: ${{ secrets.FRIDAY_TEAMMATE_GCM_DEFAULTSENDERID }}
+          FRIDAY_TEAMMATE_PROJECT_ID: ${{ secrets.FRIDAY_TEAMMATE_PROJECT_ID }}
         run: |
           VER_CODE=$(( ${{ github.run_number }} + 10 ))
+          FB_ARGS=()
+          for k in \
+            FRIDAY_ADMIN_GOOGLE_APP_ID FRIDAY_ADMIN_GOOGLE_API_KEY \
+            FRIDAY_ADMIN_GCM_DEFAULTSENDERID FRIDAY_ADMIN_PROJECT_ID \
+            FRIDAY_TEAMMATE_GOOGLE_APP_ID FRIDAY_TEAMMATE_GOOGLE_API_KEY \
+            FRIDAY_TEAMMATE_GCM_DEFAULTSENDERID FRIDAY_TEAMMATE_PROJECT_ID; do
+            val="${!k:-}"
+            if [ -n "$val" ]; then
+              FB_ARGS+=("-P${k}=${val}")
+            fi
+          done
           ./gradlew \
             -PFRIDAY_VERSION_CODE="$VER_CODE" \
             -PFRIDAY_VERSION_NAME="0.9.${{ github.run_number }}" \
+            "${FB_ARGS[@]}" \
             :app:assembleAdminDebug :app:assembleTeammateDebug --no-daemon
 
       - name: Publish APKs to FRIDAY VPS OTA Server

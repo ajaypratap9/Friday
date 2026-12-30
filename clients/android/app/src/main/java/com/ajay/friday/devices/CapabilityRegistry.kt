@@ -59,7 +59,6 @@ class CapabilityRegistry {
         } else {
             true
         }
-        val contactsGranted = hasPerm(Manifest.permission.READ_CONTACTS)
         val btGranted = if (sdk >= Build.VERSION_CODES.S) {
             hasPerm(Manifest.permission.BLUETOOTH_CONNECT)
         } else {
@@ -105,12 +104,12 @@ class CapabilityRegistry {
                 key = "contacts",
                 label = "Contacts Picker",
                 minSdk = 26,
-                requiredPermission = Manifest.permission.READ_CONTACTS,
+                requiredPermission = null,
                 requiredFeature = null,
                 foregroundOnly = false,
                 supportedOnOs = true,
-                granted = contactsGranted,
-                observedState = if (contactsGranted) "granted" else "picker_only",
+                granted = false,
+                observedState = "picker_only",
             ),
             CapabilityEntry(
                 key = "bluetooth_audio",

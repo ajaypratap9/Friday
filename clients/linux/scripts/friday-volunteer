@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Admin controller for one visible, short-lived volunteer render session."""
+import argparse
+import re
+import time
+import urllib.request
+from pathlib import Path
+
+from desk_arrival import agent_config
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("preset", choices=("nebula", "sunset"))
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    if args.output.exists():
+        raise SystemExit("Choose a new output file.")
+    api, url, token = agent_config()
+
+    def call(method, path, payload, expected):
+        status, data = api["api_json"](url, token, method, path, payload, timeout=5)
+        if status not in expected:
+            raise SystemExit(f"Coordinator returned {status}. Check owner login, recovery and session expiry.")
+        return status, data
+
+    _, challenge = call("POST", "/v1/pairings", {"device_name": "Volunteer renderer"}, (201,))
+    pair = challenge["pairing_id"]
+    print("On the volunteer computer run friday-companion -server", url)
+    print("Share only this one-use line with your friend. It expires in 120 seconds.")
+    print(pair, challenge["challenge"])
+    code = input("Enter the code displayed by your friend's running renderer to approve one preview: ").strip()
+    if code != challenge["short_code"]:
+        raise SystemExit("Code mismatch. Pairing cancelled.")
+    _, approved = call("POST", f"/v1/pairings/{pair}/approve",
+                       {"short_code": code, "volunteer": True}, (200,))
+    device = approved["device_id"]
+    if not re.fullmatch("vol-[0-9a-f]{32}", device):
+        raise SystemExit("Expected a limited volunteer session.")
+    path = f"/v1/volunteers/{device}/preview"
+    try:
+        for _ in range(10):
+            status, _ = call("PUT", path, {"preset": args.preset}, (202, 409))
+            if status == 202:
+                break
+            time.sleep(1)
+        else:
+            raise SystemExit("Renderer offline.")
+        req = urllib.request.Request(url.rstrip("/") + path, headers={"Authorization": "Bearer " + token})
+        for _ in range(16):
+            time.sleep(1)
+            try:
+                with urllib.request.urlopen(req, timeout=5, context=api["SSL_CTX"]) as resp:
+                    data = resp.read(100001)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                raise
+            if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > 100000:
+                raise SystemExit("Invalid preview")
+            with args.output.open("xb") as out:
+                out.write(data)
+            print("Saved", args.output)
+            return
+        raise SystemExit("No preview received.")
+    finally:
+        call("DELETE", f"/v1/devices/{device}", {"confirm": True, "reason": "preview finished"}, (200, 404))
+
+
+if __name__ == "__main__":
+    main()

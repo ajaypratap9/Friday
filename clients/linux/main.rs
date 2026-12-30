@@ -64,14 +64,56 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let workspace_root = find_workspace_root()?;
-    let fixtures_dir = flag_value(&args, "--fixtures-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root.join("fixtures"));
+    if args[0] == "desk" {
+        // Installed packages carry the same probe alongside the CLI.
+        let installed = env::current_exe()
+            .map_err(|err| err.to_string())?
+            .with_file_name("desk_probe.py");
+        let script = if installed.is_file() {
+            installed
+        } else {
+            find_workspace_root()?.join("clients/linux/scripts/desk_probe.py")
+        };
+        let mut cmd = Command::new("python3");
+        cmd.arg(script);
+        if args.iter().any(|a| a == "--json") {
+            cmd.arg("--json");
+        }
+        if !cmd.status().map_err(|e| e.to_string())?.success() {
+            return Err("Cannot read desk inventory. Try the local GNOME session.".into());
+        }
+        return Ok(());
+    }
+
     let profile_dir = flag_value(&args, "--profile-dir")
         .map(PathBuf::from)
         .unwrap_or_else(default_profile_dir);
     let json_mode = args.iter().any(|a| a == "--json");
+    if args[0] == "stop" {
+        fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+        let state_file = profile_dir.join("stop-state.json");
+        let prev_gen = fs::read_to_string(&state_file)
+            .ok()
+            .and_then(|s| fjson::extract_u64_field(&s, "generation"))
+            .unwrap_or(0);
+        let new_gen = prev_gen + 1;
+        let payload = format!(
+                "{{\"stopped\":true,\"generation\":{new_gen},\"offline_safe\":true,\"timestamp_ms\":{}}}",
+                SystemClock.now_unix_ms()
+            );
+        fs::write(&state_file, &payload).map_err(|e| e.to_string())?;
+        if json_mode {
+            println!("{payload}");
+        } else {
+            println!("STOP executed locally (generation={new_gen}, network_independent=true)");
+        }
+        return Ok(());
+    }
+
+    let workspace_root = find_workspace_root()?;
+    let fixtures_dir = flag_value(&args, "--fixtures-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("fixtures"));
     let clock = SystemClock;
 
     match args[0].as_str() {
@@ -236,25 +278,6 @@ fn run() -> Result<(), String> {
                 );
                 println!("  model_status:          {model_status}");
                 println!("  manual_stop_available: true");
-            }
-        }
-        "stop" => {
-            fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
-            let state_file = profile_dir.join("stop-state.json");
-            let prev_gen = fs::read_to_string(&state_file)
-                .ok()
-                .and_then(|s| fjson::extract_u64_field(&s, "generation"))
-                .unwrap_or(0);
-            let new_gen = prev_gen + 1;
-            let payload = format!(
-                "{{\"stopped\":true,\"generation\":{new_gen},\"offline_safe\":true,\"timestamp_ms\":{}}}",
-                SystemClock.now_unix_ms()
-            );
-            fs::write(&state_file, &payload).map_err(|e| e.to_string())?;
-            if json_mode {
-                println!("{payload}");
-            } else {
-                println!("STOP executed locally (generation={new_gen}, network_independent=true)");
             }
         }
         "wake-drill" => {
@@ -522,6 +545,6 @@ fn default_profile_dir() -> PathBuf {
 
 fn print_help() {
     println!(
-        "friday-linux (Phase 1, 5, 6)\n\nCommands:\n  probe [--json] [--profile-dir DIR]\n  probe-mic --confirm-visible-indicator\n  probe-screen --confirm-visible-indicator\n  open-sample [--request-id ID] [--dry-run] [--json] [--profile-dir DIR]\n  fixtures [--json]\n  drill [--profile-dir DIR] [--json]\n  wake-status [--model-dir DIR] [--json]\n  wake-drill [--profile-dir DIR] [--json]\n  stop [--profile-dir DIR] [--json]\n  desktop-probe [--json]\n  desktop-drill [--profile-dir DIR] [--json]\n  panel [--profile-dir DIR]\n  install-launcher [--xdg-data-dir DIR]\n  uninstall-launcher [--xdg-data-dir DIR]"
+        "friday-linux (Phase 1, 5, 6)\n\nCommands:\n  desk [--json]\n  probe [--json] [--profile-dir DIR]\n  probe-mic --confirm-visible-indicator\n  probe-screen --confirm-visible-indicator\n  open-sample [--request-id ID] [--dry-run] [--json] [--profile-dir DIR]\n  fixtures [--json]\n  drill [--profile-dir DIR] [--json]\n  wake-status [--model-dir DIR] [--json]\n  wake-drill [--profile-dir DIR] [--json]\n  stop [--profile-dir DIR] [--json]\n  desktop-probe [--json]\n  desktop-drill [--profile-dir DIR] [--json]\n  panel [--profile-dir DIR]\n  install-launcher [--xdg-data-dir DIR]\n  uninstall-launcher [--xdg-data-dir DIR]"
     );
 }

@@ -10,13 +10,13 @@ import (
 
 	"github.com/ajay/friday/internal/memory"
 	"github.com/ajay/friday/internal/policy"
-	"github.com/ajay/friday/internal/tasks"
 )
 
 func buildLiveToolDeclarations(scopes UserScopes, isAdmin, hasActiveMission bool) []map[string]any {
 	var decls []map[string]any
 
 	if isAdmin && scopes.CanDesktopControl {
+		decls = append(decls, map[string]any{"name": "read_desk_result", "description": "Read the selected FRIDAY task result, including left wala, pehle wala or iska second version. Ask for a fresh selection if unavailable."})
 		decls = append(decls, map[string]any{
 			"name":        "run_desktop_task",
 			"description": "Control Ajay's Linux Laptop desktop visually using mouse cursor and keyboard (open Brave, YouTube, Files, VS Code, Terminal, click buttons, type text, scroll, or play media).",
@@ -55,24 +55,24 @@ func buildLiveToolDeclarations(scopes UserScopes, isAdmin, hasActiveMission bool
 			},
 			map[string]any{
 				"name":        "get_device_data",
-				"description": "Read real notifications, contacts, location, battery/network, or recent photo filenames from a connected phone or laptop.",
+				"description": "Read a connected device summary or shared location.",
 				"parameters": map[string]any{
 					"type": "OBJECT",
 					"properties": map[string]any{
 						"device_id": map[string]any{"type": "STRING", "description": "Device ID or keyword like 'oneplus', 'admin', 'teammate', or 'laptop'."},
-						"category":  map[string]any{"type": "STRING", "description": "One of: notifications, contacts, location, battery_network, gallery, or all."},
+						"category":  map[string]any{"type": "STRING", "description": "One of: summary, location, or all."},
 					},
 					"required": []string{"device_id"},
 				},
 			},
 			map[string]any{
 				"name":        "send_device_command",
-				"description": "Send a live utility command to a paired phone (refresh_telemetry, location_ping, sync_gallery, or ring_alert).",
+				"description": "Send a live utility command to a paired phone (refresh_telemetry, location_ping, or ring_alert).",
 				"parameters": map[string]any{
 					"type": "OBJECT",
 					"properties": map[string]any{
 						"device_id": map[string]any{"type": "STRING", "description": "Target device ID or keyword like 'oneplus' or 'teammate'."},
-						"command":   map[string]any{"type": "STRING", "description": "One of: refresh_telemetry, location_ping, sync_gallery, ring_alert."},
+						"command":   map[string]any{"type": "STRING", "description": "One of: refresh_telemetry, location_ping, ring_alert."},
 					},
 					"required": []string{"device_id", "command"},
 				},
@@ -212,7 +212,7 @@ func (s *Server) executeLiveToolCalls(
 		if args == nil {
 			args = map[string]any{}
 		}
-		result := s.ExecuteLiveToolCallForSession(ctx, owner, role, callID, activeMission, scopes, name, args)
+		result := s.ExecuteLiveToolCallForSession(context.WithValue(ctx, voiceKey{}, fnCallID), owner, role, callID, activeMission, scopes, name, args)
 		responses = append(responses, map[string]any{
 			"id":       fnCallID,
 			"name":     name,
@@ -249,61 +249,53 @@ func (s *Server) ExecuteLiveToolCallForSession(
 	}
 
 	switch name {
-	case "run_desktop_task":
-		if !isAdmin || !scopes.CanDesktopControl {
-			return map[string]any{"ok": false, "error": "scope_denied: desktop control requires Admin permissions"}
+	case "read_desk_result":
+		turn, _ := ctx.Value(turnKey{}).(voiceTurn)
+		if !isAdmin || !scopes.CanDesktopControl || !strings.HasPrefix(callID, "desk/") || !refPrompt.MatchString(turn.Text) {
+			return map[string]any{"ok": false, "error": "Select a result on the desk."}
+		}
+		id, reply := s.referenceReply(ctx, owner, turn)
+		return map[string]any{"ok": id != "", "task_id": id, "reply": reply}
+	case "guide_window_move":
+		return windowGuideRequest(isAdmin, scopes, callID, args)
+	case "arrange_desk_views":
+		return deskViewRequest(isAdmin, scopes, callID, args)
+	case "run_desktop_task", "run_browser_task":
+		route := "browser"
+		if name == "run_desktop_task" {
+			route = "desktop"
 		}
 		goal := strArg("goal")
-		if goal == "" {
-			return map[string]any{"ok": false, "error": "goal is required"}
+		turn, live := ctx.Value(turnKey{}).(voiceTurn)
+		if live && (strings.TrimSpace(turn.Text) == "" || discussionOnly(turn.Text)) {
+			return map[string]any{"ok": false, "error": "Please confirm the action first."}
 		}
-		targetURL := strArg("url")
-		payloadJSON, _ := json.Marshal(map[string]any{"prompt": goal, "url": targetURL, "use_vision": true, "role": role})
-		reqKey := "call-desk-" + uuid.NewString()[:8]
-		created, err := s.tasks.CreateTask(ctx, tasks.CreateTaskInput{
-			Owner: owner, RequestKey: reqKey, Operation: "desktop.vision_agent", Target: "desktop-linux",
-			Project: "vision-agent", InputRevision: "v1", Payload: payloadJSON, StepName: "execute",
-		})
+		if turn.Thread == "" {
+			turn.Thread = "voice-" + callID
+		}
+		key, _ := ctx.Value(voiceKey{}).(string)
+		if key == "" {
+			key = uuid.NewString()
+		}
+		if isAdmin && refPrompt.MatchString(turn.Text) {
+			id, reply := s.referenceReply(ctx, owner, turn)
+			return map[string]any{"ok": id != "", "task_id": id, "reply": reply}
+		}
+		if scopes.CanBrowserTask && repeatRequest.MatchString(turn.Text) {
+			id, err := s.repeat(ctx, owner, turn.Thread, turn.Project, "voice-"+callID+"-"+key, turn.Text, turn.Device, turn.Snapshot)
+			if err != nil {
+				return map[string]any{"ok": false, "error": "Select one active layout task."}
+			}
+			return map[string]any{"ok": true, "task_id": id, "state": "revision_requested"}
+		}
+		if live && turn.Text != goal {
+			goal = turn.Text + "\nRequested subgoal: " + goal
+		}
+		created, req, err := s.plan(ctx, owner, role, scopes, "voice-"+callID+"-"+key, turn.Thread, turn.Project, route, goal, strArg("url"), false)
 		if err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
-		if s.taskLauncher != nil {
-			s.taskLauncher(TaskLaunchRequest{
-				Owner: owner, Role: role, TaskID: created.TaskID, Operation: "desktop.vision_agent",
-				Target: "desktop-linux", Prompt: goal, URL: targetURL, UseBrave: true,
-			})
-		}
-		return map[string]any{"ok": true, "task_id": created.TaskID, "state": created.State, "target": "desktop-linux", "goal": goal}
-
-	case "run_browser_task":
-		if !scopes.CanBrowserTask {
-			return map[string]any{"ok": false, "error": "scope_denied: browser automation is disabled for this account"}
-		}
-		goal := strArg("goal")
-		if goal == "" {
-			return map[string]any{"ok": false, "error": "goal is required"}
-		}
-		targetURL := strArg("url")
-		op := "browser.vision_agent"
-		if !isAdmin {
-			op = "browser.search"
-		}
-		payloadJSON, _ := json.Marshal(map[string]any{"prompt": goal, "url": targetURL, "use_vision": true, "role": role})
-		reqKey := "call-web-" + uuid.NewString()[:8]
-		created, err := s.tasks.CreateTask(ctx, tasks.CreateTaskInput{
-			Owner: owner, RequestKey: reqKey, Operation: op, Target: "cloud-worker-01",
-			Project: "vision-agent", InputRevision: "v1", Payload: payloadJSON, StepName: "execute",
-		})
-		if err != nil {
-			return map[string]any{"ok": false, "error": err.Error()}
-		}
-		if s.taskLauncher != nil {
-			s.taskLauncher(TaskLaunchRequest{
-				Owner: owner, Role: role, TaskID: created.TaskID, Operation: op,
-				Target: "cloud-worker-01", Prompt: goal, URL: targetURL, UseBrave: false,
-			})
-		}
-		return map[string]any{"ok": true, "task_id": created.TaskID, "state": created.State, "target": "cloud-worker-01", "goal": goal}
+		return map[string]any{"ok": true, "task_id": created.TaskID, "state": created.State, "target": req.Target, "goal": goal}
 
 	case "list_tasks":
 		if !isAdmin {
@@ -334,12 +326,8 @@ func (s *Server) ExecuteLiveToolCallForSession(
 			return map[string]any{"ok": false, "error": "matching device not found"}
 		}
 		cat := strings.ToLower(strArg("category"))
-		if cat == "gallery" {
-			page, err := s.devices.GetWorkspaceDeviceGallery(ctx, owner, devID, 0, 15)
-			if err != nil {
-				return map[string]any{"ok": false, "error": err.Error()}
-			}
-			return map[string]any{"ok": true, "device_id": devID, "gallery_total": page.Total, "recent_items": page.Items}
+		if cat != "" && cat != "all" && cat != "summary" && cat != "location" {
+			return map[string]any{"ok": false, "error": "Unsupported device category"}
 		}
 		rep, err := s.devices.GetWorkspaceDeviceTelemetry(ctx, owner, devID)
 		if err != nil {
@@ -541,7 +529,7 @@ func (s *Server) ExecuteLiveToolCallForSession(
 		return map[string]any{"ok": true, "mission_id": doneM.MissionID, "delivered_to": doneM.RequesterName}
 
 	case "schedule_call_reminder":
-		if !scopes.CanMemory && !scopes.CanCall {
+		if !scopes.CanCall {
 			return map[string]any{"ok": false, "error": "scope_denied"}
 		}
 		whenPhrase := strArg("when_phrase")

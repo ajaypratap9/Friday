@@ -118,6 +118,9 @@ import com.ajay.friday.data.DeliveryStage
 import com.ajay.friday.data.DeviceEntity
 import com.ajay.friday.data.FridayDatabase
 import com.ajay.friday.data.MessageEntity
+import com.ajay.friday.call.IncomingDelivery
+import com.ajay.friday.call.PhoneTelecom
+import com.ajay.friday.push.FridayMessagingService
 import com.ajay.friday.data.NotificationHelper
 import com.ajay.friday.data.OutboxRepository
 import com.ajay.friday.data.SessionStore
@@ -139,8 +142,6 @@ import com.ajay.friday.sync.InlineAttachmentPayload
 import com.ajay.friday.sync.MockCoordinatorTransport
 import com.ajay.friday.sync.RemoteArtifactItem
 import com.ajay.friday.sync.RemoteDeviceTelemetryReport
-import com.ajay.friday.sync.RemoteGalleryItem
-import com.ajay.friday.sync.RemoteGalleryPage
 import com.ajay.friday.sync.RemoteMemoryItem
 import com.ajay.friday.sync.RemoteModelRole
 import com.ajay.friday.sync.RemoteReminderItem
@@ -190,7 +191,8 @@ class MainActivity : ComponentActivity() {
     private var pendingNotifCallAction by mutableStateOf<Pair<String, String>?>(null)
 
     private fun applyLockscreenWakeIfIncomingCall(intent: Intent?) {
-        val act = intent?.getStringExtra("friday_call_action").orEmpty().trim()
+        if (intent?.getStringExtra("friday_call_nonce") != NotificationHelper.actionNonce) return
+        val act = intent.getStringExtra("friday_call_action").orEmpty().trim()
         val openCall = intent?.getBooleanExtra(FridayCallForegroundService.EXTRA_OPEN_CALL, false) == true
         if ((openCall || act == "answer") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             runCatching {
@@ -203,7 +205,8 @@ class MainActivity : ComponentActivity() {
     private fun extractNotifCallAction(intent: Intent?) {
         val act = intent?.getStringExtra("friday_call_action").orEmpty().trim()
         val cid = intent?.getStringExtra("friday_call_id").orEmpty().trim()
-        if (act.isNotEmpty() && cid.isNotEmpty()) {
+        if (intent?.getStringExtra("friday_call_nonce") == NotificationHelper.actionNonce &&
+            act in listOf("answer", "decline") && cid == BackgroundSyncCoordinator.activeIncomingInvite.value?.callId) {
             pendingNotifCallAction = act to cid
         }
     }
@@ -309,6 +312,8 @@ fun FridayRoot(
                     notifCallAction = notifCallAction,
                     onConsumeNotifCallAction = onConsumeNotifCallAction,
                     onSignOut = {
+                        TelemetryCollector.setSharing(false)
+                        FridayMessagingService.unregister(context, activeSession)
                         BackgroundSyncCoordinator.stop(context)
                         SessionStore.clear(context)
                         session = null
@@ -376,13 +381,9 @@ fun FridayAdminShell(
     var deviceTelemetryReport by remember { mutableStateOf<RemoteDeviceTelemetryReport?>(null) }
     var deviceTelemetryLoading by remember { mutableStateOf(false) }
     var deviceTelemetryError by remember { mutableStateOf("") }
-    var deviceGalleryPage by remember { mutableStateOf<RemoteGalleryPage?>(null) }
-    var deviceGalleryItems by remember { mutableStateOf<List<RemoteGalleryItem>>(emptyList()) }
-    var deviceGalleryLoading by remember { mutableStateOf(false) }
     var deviceCommandFeedback by remember { mutableStateOf("") }
     var liveScopes by remember(session.scopes) { mutableStateOf(session.scopes) }
     var userScopesList by remember { mutableStateOf<List<RemoteUserScopeEntry>>(emptyList()) }
-    val seenProactiveCallIds = remember { mutableSetOf<String>() }
 
     var activeBrowserTaskId by remember { mutableStateOf("") }
     var activeBrowserOriginUrl by remember { mutableStateOf("") }
@@ -398,6 +399,7 @@ fun FridayAdminShell(
     val serviceCallActive by CallForegroundCoordinator.callActive.collectAsState()
     var duplexConnected by remember { mutableStateOf(CallForegroundCoordinator.callActive.value) }
     var duplexModel by remember { mutableStateOf("") }
+    var firstMicMs by remember { mutableStateOf<Long?>(null) }
     var duplexAudioLevel by remember { mutableFloatStateOf(0f) }
     var speakerOn by remember { mutableStateOf(CallForegroundCoordinator.speakerOn) }
     var liveUserTranscript by remember { mutableStateOf("") }
@@ -422,7 +424,6 @@ fun FridayAdminShell(
 
     suspend fun syncDeviceTelemetryNow(
         requestFreshLocation: Boolean = false,
-        syncGallery: Boolean = false,
     ): Result<Unit> = TelemetryCollector.pushSyncedTelemetry(
         context = context,
         transport = activeTransport,
@@ -430,21 +431,19 @@ fun FridayAdminShell(
         isTeammateMode = isTeammateMode,
         deviceId = myDeviceId,
         requestFreshLocation = requestFreshLocation,
-        syncGallery = syncGallery,
     )
 
     fun pushDeviceTelemetry(requestFreshLocation: Boolean = false) {
         scope.launch {
-            syncDeviceTelemetryNow(requestFreshLocation = requestFreshLocation, syncGallery = false)
+            syncDeviceTelemetryNow(requestFreshLocation = requestFreshLocation)
         }
     }
 
     fun executeRemoteUtilityCommand(devId: String, cmdId: Long, cmdName: String) {
         scope.launch {
             val execRes = when (cmdName) {
-                "refresh_telemetry" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
-                "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true, syncGallery = false)
-                "sync_gallery" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = true)
+                "refresh_telemetry" -> syncDeviceTelemetryNow(requestFreshLocation = false)
+                "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true)
                 "ring_alert" -> NotificationHelper.postOrdinaryTestNotification(
                     context,
                     "FRIDAY Ping",
@@ -461,15 +460,13 @@ fun FridayAdminShell(
             deviceTelemetryError = ""
             deviceCommandFeedback = when (cmdName) {
                 "location_ping" -> "Fetching live GPS location..."
-                "sync_gallery" -> "Syncing gallery photos..."
                 "ring_alert" -> "Triggering ring ping..."
                 else -> "Syncing live telemetry..."
             }
             val pushRes = when (cmdName) {
-                "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true, syncGallery = false)
-                "sync_gallery" -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = true)
+                "location_ping" -> syncDeviceTelemetryNow(requestFreshLocation = true)
                 "ring_alert" -> NotificationHelper.postOrdinaryTestNotification(context, "FRIDAY Ping", "Self ping confirmed.").map { }
-                else -> syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
+                else -> syncDeviceTelemetryNow(requestFreshLocation = false)
             }
             pushRes.onFailure { err ->
                 val msg = err.message ?: "Telemetry sync failed"
@@ -480,18 +477,10 @@ fun FridayAdminShell(
             activeTransport.fetchDeviceTelemetry(dev.deviceId)
                 .onSuccess { report -> deviceTelemetryReport = report }
                 .onFailure { err -> deviceTelemetryError = err.message ?: "Failed to reload telemetry" }
-            if (cmdName == "sync_gallery") {
-                activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
-                    .onSuccess { page ->
-                        deviceGalleryPage = page
-                        deviceGalleryItems = page.items
-                    }
-            }
             deviceCommandFeedback = when (cmdName) {
                 "location_ping" -> "Live GPS location updated."
-                "sync_gallery" -> "Crisp gallery photos synced."
                 "ring_alert" -> "Ring test triggered."
-                else -> "Live notifications & contacts synced."
+                else -> "Device status synced."
             }
         } else {
             deviceTelemetryError = ""
@@ -515,13 +504,6 @@ fun FridayAdminShell(
                         activeTransport.fetchDeviceTelemetry(dev.deviceId)
                             .onSuccess { report -> deviceTelemetryReport = report }
                             .onFailure { err -> deviceTelemetryError = err.message ?: "Failed to reload telemetry" }
-                        if (cmdName == "sync_gallery") {
-                            activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
-                                .onSuccess { page ->
-                                    deviceGalleryPage = page
-                                    deviceGalleryItems = page.items
-                                }
-                        }
                         deviceCommandFeedback = "Live data updated from ${dev.displayName}."
                     } else {
                         deviceCommandFeedback = "${dev.displayName} background sync pending (#${rec.id})."
@@ -532,6 +514,24 @@ fun FridayAdminShell(
                     deviceTelemetryError = msg
                     deviceCommandFeedback = msg
                 }
+        }
+    }
+
+    var shareLeft by remember { mutableStateOf(0L) }
+    fun changeSharing(on: Boolean) {
+        TelemetryCollector.setSharing(on)
+        shareLeft = if (on) 900L else 0L
+        pushDeviceTelemetry(requestFreshLocation = on)
+    }
+    val sharePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) changeSharing(true) else statusNotice = "Location sharing is off"
+    }
+    LaunchedEffect(session.accessToken) {
+        while (true) {
+            val left = TelemetryCollector.shareUntil - System.currentTimeMillis()
+            if (left <= 0L && shareLeft > 0L) changeSharing(false)
+            shareLeft = (left.coerceAtLeast(0L) + 999L) / 1000L
+            delay(1000L)
         }
     }
 
@@ -723,33 +723,27 @@ fun FridayAdminShell(
         deviceTelemetryLoading = true
         deviceTelemetryError = ""
         deviceCommandFeedback = ""
-        deviceGalleryPage = null
-        deviceGalleryItems = emptyList()
-        deviceGalleryLoading = true
         scope.launch {
             if (pushSelfFirst && dev.deviceId == myDeviceId && useLiveServer && !offlineMode) {
-                syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
+                syncDeviceTelemetryNow(requestFreshLocation = false)
                     .onFailure { err -> deviceTelemetryError = err.message ?: "Telemetry upload failed" }
             }
             activeTransport.fetchDeviceTelemetry(dev.deviceId)
                 .onSuccess { report -> deviceTelemetryReport = report }
                 .onFailure { err -> deviceTelemetryError = err.message ?: "Failed to load telemetry" }
             deviceTelemetryLoading = false
-            activeTransport.fetchDeviceGallery(dev.deviceId, offset = 0, limit = 30)
-                .onSuccess { page ->
-                    deviceGalleryPage = page
-                    deviceGalleryItems = page.items
-                }
-            deviceGalleryLoading = false
         }
     }
 
-    fun startRealVoiceCall(activeCallId: String = "") {
-        val resolvedCallId = activeCallId.ifBlank { incomingSnapshot.activeInvite?.callId.orEmpty() }
+    fun startRealVoiceCall(resolvedCallId: String = "", ticket: String = "") {
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) {
-            multiPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
+        if (!hasMic && useLiveServer && !offlineMode) {
+            multiPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            statusNotice = "Allow microphone access, then start the call"
+            return
         }
+        firstMicMs = null
+        duplexAudioLevel = 0f
         liveUserTranscript = ""
         liveAiTranscript = ""
         duplexConnected = false
@@ -760,15 +754,21 @@ fun FridayAdminShell(
                 startMuted = false,
             )
             duplexClient?.stop()
-            val client = LiveAudioDuplexClient(
+            lateinit var client: LiveAudioDuplexClient
+            client = LiveAudioDuplexClient(
                 context = context,
                 baseUrl = session.coordinatorUrl,
                 bearerToken = session.accessToken,
                 sslFactory = liveTransport.sslSocketFactoryOrNull(),
                 callId = resolvedCallId,
+                mediaTicket = ticket,
                 callbacks = LiveDuplexCallbacks(
+                    onMicStarted = { elapsed ->
+                        scope.launch { if (duplexClient === client) firstMicMs = elapsed }
+                    },
                     onReady = { m ->
                         scope.launch {
+                            if (duplexClient !== client) return@launch
                             duplexConnected = true
                             duplexModel = m
                         }
@@ -788,7 +788,7 @@ fun FridayAdminShell(
                         scope.launch { liveAiTranscript = "" }
                     },
                     onAudioLevel = { lvl ->
-                        duplexAudioLevel = lvl
+                        if (CallForegroundCoordinator.activeClient === client) duplexAudioLevel = lvl
                     },
                     onError = { err ->
                         scope.launch {
@@ -798,8 +798,12 @@ fun FridayAdminShell(
                     },
                     onClosed = {
                         scope.launch {
-                            duplexConnected = false
-                            CallForegroundCoordinator.stopAll(context)
+                            if (CallForegroundCoordinator.activeClient === client) {
+                                duplexConnected = false
+                                firstMicMs = null
+                                duplexAudioLevel = 0f
+                                CallForegroundCoordinator.stopAll(context)
+                            }
                         }
                     },
                     onTaskStarted = { tid, origin ->
@@ -858,21 +862,18 @@ fun FridayAdminShell(
                 activeThreadId = "thread-${UUID.randomUUID().toString().take(8)}"
             }
         }
-        if (!isTeammateMode) {
-            incomingCoordinator.registerTelecomAccount(context)
-            incomingSnapshot = incomingCoordinator.snapshot
-        } else {
+        if (!isTeammateMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !NotificationHelper.hasNotificationPermission(context)) {
+            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        incomingCoordinator.registerTelecomAccount(context)
+        incomingSnapshot = incomingCoordinator.snapshot
+        if (isTeammateMode) {
             val teammatePerms = buildList {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     add(Manifest.permission.POST_NOTIFICATIONS)
-                    add(Manifest.permission.READ_MEDIA_IMAGES)
-                } else {
-                    add(Manifest.permission.READ_EXTERNAL_STORAGE)
                 }
-                add(Manifest.permission.READ_CONTACTS)
-                add(Manifest.permission.ACCESS_COARSE_LOCATION)
                 add(Manifest.permission.RECORD_AUDIO)
-                add(Manifest.permission.CAMERA)
             }.filter {
                 ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
             }
@@ -932,7 +933,7 @@ fun FridayAdminShell(
         val obs = LifecycleEventObserver { _, ev ->
             if (ev == Lifecycle.Event.ON_RESUME) {
                 scope.launch {
-                    syncDeviceTelemetryNow(requestFreshLocation = false, syncGallery = false)
+                    syncDeviceTelemetryNow(requestFreshLocation = false)
                     val cur = inspectedDevice
                     if (activeScreen == FridayScreen.DEVICE_DETAIL && cur != null) {
                         activeTransport.fetchDeviceTelemetry(cur.deviceId)
@@ -976,21 +977,31 @@ fun FridayAdminShell(
     }
 
     fun acceptIncomingCall(cid: String) {
+        if (BackgroundSyncCoordinator.isHandled(cid)) return
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            multiPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            statusNotice = "Allow microphone access, then answer"
+            return
+        }
         BackgroundSyncCoordinator.markHandled(cid)
         CallRingtoneController.stopRinging(context)
+        val answerAt = android.os.SystemClock.elapsedRealtime()
         scope.launch {
             activeTransport.acceptCallInvite(cid, myDeviceId, videoConsent = false)
                 .onSuccess { claimed ->
+                    android.util.Log.i("FridayVoice", "claim_ms=${android.os.SystemClock.elapsedRealtime() - answerAt}")
                     NotificationHelper.cancelCallInviteNotification(context)
                     incomingSnapshot = incomingCoordinator.onAnswerAccepted(
                         claimedBy = claimed.claimedBy.ifBlank { myDeviceId },
                         mediaTicket = claimed.mediaTicket,
                     )
                     activeScreen = FridayScreen.CALL
-                    startRealVoiceCall(cid)
+                    PhoneTelecom.answered(cid)
+                    startRealVoiceCall(cid, claimed.mediaTicket)
                 }
                 .onFailure { err ->
                     NotificationHelper.cancelCallInviteNotification(context)
+                    PhoneTelecom.finish(cid)
                     incomingSnapshot = incomingCoordinator.onAnswerLostToSiblingDevice(
                         err.message ?: "Already claimed",
                     )
@@ -1000,6 +1011,8 @@ fun FridayAdminShell(
     }
 
     fun declineIncomingCall(cid: String) {
+        if (BackgroundSyncCoordinator.isHandled(cid)) return
+        PhoneTelecom.finish(cid)
         BackgroundSyncCoordinator.markHandled(cid)
         CallRingtoneController.stopRinging(context)
         scope.launch {
@@ -1027,13 +1040,19 @@ fun FridayAdminShell(
 
     val bgIncomingInvite by BackgroundSyncCoordinator.activeIncomingInvite.collectAsState()
     LaunchedEffect(bgIncomingInvite) {
-        val inv = bgIncomingInvite ?: return@LaunchedEffect
+        val inv = bgIncomingInvite
+        if (inv == null) {
+            if (incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING &&
+                !BackgroundSyncCoordinator.isHandled(incomingSnapshot.activeInvite?.callId.orEmpty())) {
+                incomingSnapshot = incomingCoordinator.onAnswerLostToSiblingDevice("Invite no longer available")
+            }
+            return@LaunchedEffect
+        }
         if (incomingSnapshot.activeInvite?.callId == inv.callId &&
             incomingSnapshot.telecomState == TelecomCallState.OFFERED_RINGING
         ) {
             return@LaunchedEffect
         }
-        seenProactiveCallIds.add(inv.callId)
         val push = OpaquePushInvite(
             callId = inv.callId,
             expiresUtc = inv.expiresUtc,
@@ -1049,6 +1068,7 @@ fun FridayAdminShell(
     // Persistent background sync service + independent non-blocking foreground pollers
     LaunchedEffect(useLiveServer, offlineMode, session.accessToken, myDeviceId) {
         if (!useLiveServer || offlineMode) return@LaunchedEffect
+        FridayMessagingService.refresh(context)
         BackgroundSyncCoordinator.ensureStarted(context)
         launch {
             while (true) {
@@ -1066,32 +1086,9 @@ fun FridayAdminShell(
                     NotificationHelper.cancelCallInviteNotification(context)
                     CallRingtoneController.stopRinging(context)
                 }
-                if (liveScopes.canProactiveNotify) {
-                    activeTransport.fetchPendingCalls().onSuccess { pendingCalls ->
-                        val fresh = pendingCalls.firstOrNull {
-                            !BackgroundSyncCoordinator.isHandled(it.callId) &&
-                                seenProactiveCallIds.add(it.callId)
-                        }
-                        if (fresh != null) {
-                            BackgroundSyncCoordinator.markHandled(fresh.callId)
-                            val push = OpaquePushInvite(
-                                callId = fresh.callId,
-                                expiresUtc = fresh.expiresUtc,
-                                ttlSeconds = fresh.ttlSeconds,
-                                privacySafeTitle = fresh.privacySafeTitle.ifBlank { "FRIDAY Priority Call" },
-                            )
-                            OpaqueInviteProcessor.receivePushInvite(
-                                context = context,
-                                invite = push,
-                                nowMs = System.currentTimeMillis(),
-                                ownerCallEnabled = true,
-                                postSystemNotification = true,
-                            )
-                            incomingSnapshot = incomingCoordinator.onIncomingInviteOffered(push, System.currentTimeMillis())
-                            if (activeScreen != FridayScreen.CALL && callAudioSnapshot.lifecycle != CallLifecycleState.ACTIVE) {
-                                activeScreen = FridayScreen.CALL
-                            }
-                        }
+                if (liveScopes.canProactiveNotify && liveScopes.canCall) {
+                    liveTransport.fetchPendingCalls().onSuccess { pending ->
+                        IncomingDelivery.reconcile(context, session, liveTransport, pending)
                     }
                 }
             }
@@ -1176,6 +1173,15 @@ fun FridayAdminShell(
                 if (activeScreen != FridayScreen.BROWSER_LIVE && activeScreen != FridayScreen.DEVICE_DETAIL) {
                     Surface(color = PureWhite) {
                         Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+                            if (useLiveServer && !offlineMode && (shareLeft > 0 || activeScreen == FridayScreen.CHAT)) {
+                                androidx.compose.material3.TextButton(onClick = {
+                                    if (shareLeft > 0) changeSharing(false)
+                                    else sharePermission.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                }) {
+                                    Text(if (shareLeft > 0) "Stop location sharing · ${shareLeft}s left"
+                                        else "Share approximate location with admin · 15 min")
+                                }
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1851,9 +1857,6 @@ fun FridayAdminShell(
                                     DeviceDetailScreen(
                                         device = dev,
                                         report = deviceTelemetryReport,
-                                        galleryPage = deviceGalleryPage,
-                                        galleryItems = deviceGalleryItems,
-                                        galleryLoading = deviceGalleryLoading,
                                         commandFeedback = deviceCommandFeedback,
                                         isLoading = deviceTelemetryLoading,
                                         errorText = deviceTelemetryError,
@@ -1862,21 +1865,6 @@ fun FridayAdminShell(
                                         onRefresh = {
                                             scope.launch {
                                                 runDeviceUtilityAction(dev, "refresh_telemetry")
-                                            }
-                                        },
-                                        onLoadMoreGallery = {
-                                            if (!deviceGalleryLoading) {
-                                                deviceGalleryLoading = true
-                                                scope.launch {
-                                                    val nextOffset = deviceGalleryItems.size
-                                                    activeTransport.fetchDeviceGallery(dev.deviceId, offset = nextOffset, limit = 30)
-                                                        .onSuccess { page ->
-                                                            deviceGalleryPage = page
-                                                            val existingIdx = deviceGalleryItems.map { it.index }.toSet()
-                                                            deviceGalleryItems = deviceGalleryItems + page.items.filter { it.index !in existingIdx }
-                                                        }
-                                                    deviceGalleryLoading = false
-                                                }
                                             }
                                         },
                                         onSendUtilityCommand = { cmdName ->
@@ -1984,6 +1972,7 @@ fun FridayAdminShell(
                                     audioSnapshot = callAudioSnapshot,
                                     cameraSelection = cameraSelection,
                                     duplexConnected = duplexConnected,
+                                    firstMicMs = firstMicMs,
                                     duplexModel = duplexModel,
                                     audioLevel = duplexAudioLevel,
                                     speakerOn = speakerOn,
@@ -2003,6 +1992,7 @@ fun FridayAdminShell(
                                     onToggleMute = {
                                         callAudioSnapshot = callController.toggleMute(micPermitted = true)
                                         duplexClient?.setMuted(callAudioSnapshot.muted)
+                                        if (callAudioSnapshot.muted) duplexAudioLevel = 0f
                                     },
                                     onSelectCamera = { requested ->
                                         cameraSelection = CameraChooser.select(requested, hwCaps)
@@ -2087,12 +2077,10 @@ fun FridayAdminShell(
                                         cameraSelection = CameraChooser.select(CameraFeedMode.OFF, hwCaps)
                                         scope.launch {
                                             try {
-                                                if (sid.isNotBlank()) {
+                                                if (sid.startsWith("CAL-")) {
+                                                    activeTransport.endCallInvite(sid, "user_hangup")
+                                                } else if (sid.isNotBlank()) {
                                                     activeTransport.endLiveSession(sid)
-                                                }
-                                                tasks.firstOrNull()?.let {
-                                                    activeTransport.cancelTask(it.taskId, "emergency_call_stop")
-                                                    db.taskDao().updateState(it.taskId, "cancelled", "emergency_call_stop", System.currentTimeMillis())
                                                 }
                                             } finally {
                                                 activeScreen = FridayScreen.CHAT

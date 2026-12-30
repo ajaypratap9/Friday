@@ -3,7 +3,6 @@ package httpapi_test
 import (
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +95,11 @@ func TestHTTPChatDispatchIntentAndTeammateBoundaries(t *testing.T) {
 
 	// 4. Takeover frame push/poll works, while interactive takeover input stays Admin-only.
 	taskID := launched[0].TaskID
+	initial := httptest.NewRecorder()
+	srv.ServeHTTP(initial, authedReq("GET", "/v1/tasks/"+taskID+"/takeover?initial=1", nil))
+	if initial.Code != http.StatusOK || !strings.Contains(initial.Body.String(), `"state":"automated"`) {
+		t.Fatalf("expected initial desktop state, got %d %s", initial.Code, initial.Body.String())
+	}
 	framePush := httptest.NewRecorder()
 	srv.ServeHTTP(framePush, authedReq("POST", "/v1/tasks/"+taskID+"/takeover/frame", []byte(`{
 		"current_url":"https://www.youtube.com","status_text":"Playing trailer","frame_jpeg_base64":"AAAA"
@@ -246,7 +250,7 @@ func TestHTTPDeviceTelemetryWorkspaceVisibilityAndTeammateBlock(t *testing.T) {
 		"mode":"remote_ready",
 		"capabilities":["notifications","contacts","location"],
 		"telemetry":[
-			{"category":"location","granted":true,"payload":{"city":"Noida","approx_lat":28.53,"approx_lon":77.39}},
+			{"category":"location","granted":true,"payload":{"city":"Noida","lat":28.53,"lon":77.39,"timestamp":1766590000000,"expires_utc":1766590060000,"accuracy_m":30}},
 			{"category":"contacts","granted":true,"payload":{"count":42,"sample":["Ajay","Office"]}}
 		]
 	}`), "priya-tok"))
@@ -270,12 +274,12 @@ func TestHTTPDeviceTelemetryWorkspaceVisibilityAndTeammateBlock(t *testing.T) {
 
 	insp := httptest.NewRecorder()
 	srv.ServeHTTP(insp, authedReq("GET", "/v1/devices/team-phone-priya/telemetry", nil))
-	if insp.Code != http.StatusOK || !strings.Contains(insp.Body.String(), `"city":"Noida"`) || !strings.Contains(insp.Body.String(), `"count":42`) {
-		t.Fatalf("expected full device telemetry for admin, got %d %s", insp.Code, insp.Body.String())
+	if insp.Code != http.StatusOK || !strings.Contains(insp.Body.String(), `"city":"Noida"`) || strings.Contains(insp.Body.String(), "contacts") || strings.Contains(insp.Body.String(), "notifications") || !strings.Contains(pushRec.Body.String(), `"dropped":1`) {
+		t.Fatalf("expected safe device telemetry for admin, got %d %s", insp.Code, insp.Body.String())
 	}
 }
 
-func TestHTTPUserScopesGalleryPaginationUtilityCommandsAndProactiveCall(t *testing.T) {
+func TestHTTPUserScopesRetiredFeedsUtilityCommandsAndProactiveCall(t *testing.T) {
 	srv, _, _ := setupHTTPTest(t)
 	srv.AddPreProvisionedAccount(httpapi.AdminLoginConfig{
 		Owner:       "team:aman",
@@ -300,35 +304,22 @@ func TestHTTPUserScopesGalleryPaginationUtilityCommandsAndProactiveCall(t *testi
 		t.Fatalf("expected aman scopes reflect update, got %d %s", amanScopes.Code, amanScopes.Body.String())
 	}
 
-	// 2. Teammate device registers & uploads 45 gallery photos; Admin paginates 30 + Load More (15).
-	srv.ServeHTTP(httptest.NewRecorder(), authedWithToken("POST", "/v1/devices/self/telemetry", []byte(`{
-		"device_id":"phone-aman","display_name":"Aman Phone","platform":"android","mode":"remote_ready","capabilities":["gallery"],"telemetry":[]
-	}`), "aman-tok"))
-
-	itemsBuilder := strings.Builder{}
-	itemsBuilder.WriteString(`{"device_id":"phone-aman","total":45,"items":[`)
-	for i := 0; i < 45; i++ {
-		if i > 0 {
-			itemsBuilder.WriteByte(',')
+	// 2. Older clients cannot upload or fetch gallery items.
+	srv.ServeHTTP(httptest.NewRecorder(), authedWithToken("POST", "/v1/devices/self/telemetry", []byte(`{"device_id":"phone-aman","platform":"android"}`), "aman-tok"))
+	for _, request := range []*http.Request{
+		authedWithToken("POST", "/v1/devices/self/gallery", []byte(`{"items":[{"filename":"private.jpg"}]}`), "aman-tok"),
+		authedReq("GET", "/v1/devices/team-phone-aman/gallery", nil),
+	} {
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, request)
+		if res.Code != http.StatusGone {
+			t.Fatalf("gallery endpoint returned %d", res.Code)
 		}
-		itemsBuilder.WriteString(`{"index":` + strconv.Itoa(i) + `,"filename":"IMG_` + strconv.Itoa(i) + `.jpg","thumb_base64":"AAAA"}`)
 	}
-	itemsBuilder.WriteString(`]}`)
-	upGal := httptest.NewRecorder()
-	srv.ServeHTTP(upGal, authedWithToken("POST", "/v1/devices/self/gallery", []byte(itemsBuilder.String()), "aman-tok"))
-	if upGal.Code != http.StatusOK {
-		t.Fatalf("expected 200 gallery upload, got %d %s", upGal.Code, upGal.Body.String())
-	}
-
-	page1 := httptest.NewRecorder()
-	srv.ServeHTTP(page1, authedReq("GET", "/v1/devices/team-phone-aman/gallery?offset=0&limit=30", nil))
-	if page1.Code != http.StatusOK || !strings.Contains(page1.Body.String(), `"has_more":true`) || !strings.Contains(page1.Body.String(), `"total":45`) {
-		t.Fatalf("expected first 30 gallery page with has_more=true, got %d %s", page1.Code, page1.Body.String())
-	}
-	page2 := httptest.NewRecorder()
-	srv.ServeHTTP(page2, authedReq("GET", "/v1/devices/team-phone-aman/gallery?offset=30&limit=30", nil))
-	if page2.Code != http.StatusOK || !strings.Contains(page2.Body.String(), `"has_more":false`) || !strings.Contains(page2.Body.String(), `"IMG_44.jpg"`) {
-		t.Fatalf("expected remaining 15 gallery page, got %d %s", page2.Code, page2.Body.String())
+	blocked := httptest.NewRecorder()
+	srv.ServeHTTP(blocked, authedReq("POST", "/v1/devices/team-phone-aman/commands", []byte(`{"command":"sync_gallery"}`)))
+	if blocked.Code != http.StatusBadRequest {
+		t.Fatalf("retired command returned %d", blocked.Code)
 	}
 
 	// 3. Utility control command flow.
@@ -347,13 +338,10 @@ func TestHTTPUserScopesGalleryPaginationUtilityCommandsAndProactiveCall(t *testi
 	srv.ServeHTTP(httptest.NewRecorder(), authedWithToken("POST", "/v1/devices/self/telemetry", []byte(`{
 		"device_id":"team-phone-2","display_name":"Aman Alt","platform":"android","mode":"remote_ready","capabilities":["gallery"],"telemetry":[]
 	}`), "aman-tok"))
-	srv.ServeHTTP(httptest.NewRecorder(), authedWithToken("POST", "/v1/devices/self/gallery", []byte(`{
-		"device_id":"team-phone-2","total":1,"items":[{"index":0,"filename":"IMG_A.jpg","thumb_base64":"AAAA"}]
-	}`), "aman-tok"))
-	prefGal := httptest.NewRecorder()
-	srv.ServeHTTP(prefGal, authedReq("GET", "/v1/devices/team-phone-2/gallery?offset=0&limit=30", nil))
-	if prefGal.Code != http.StatusOK || !strings.Contains(prefGal.Body.String(), `"IMG_A.jpg"`) {
-		t.Fatalf("expected canonical team-phone-2 gallery item, got %d %s", prefGal.Code, prefGal.Body.String())
+	pref := httptest.NewRecorder()
+	srv.ServeHTTP(pref, authedReq("GET", "/v1/devices/team-phone-2/telemetry", nil))
+	if pref.Code != http.StatusOK || strings.Contains(pref.Body.String(), "team-team-") || strings.Contains(pref.Body.String(), "gallery") {
+		t.Fatalf("unexpected device response %s", pref.Body.String())
 	}
 
 	// 4. Proactive FRIDAY message & self-initiated call to Aman.

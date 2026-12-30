@@ -57,6 +57,7 @@ var AllowedOperations = map[string]bool{
 
 // CreateTaskInput defines a validated typed goal submitted by an owner device.
 type CreateTaskInput struct {
+	Live          *LivePlan       `json:"-"`
 	Owner         string          `json:"-"`
 	RequestKey    string          `json:"-"`
 	Operation     string          `json:"operation"`
@@ -119,6 +120,7 @@ type EventView struct {
 
 // ClaimInput specifies the worker claiming a due step.
 type ClaimInput struct {
+	TaskID       string `json:"-"`
 	Owner        string `json:"owner,omitempty"`
 	Worker       string `json:"worker"`
 	Target       string `json:"target,omitempty"`
@@ -320,6 +322,11 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (CreateTas
 		return zero, fmt.Errorf("insert initial step: %w", err)
 	}
 
+	if in.Live != nil {
+		if err := insertLiveTx(ctx, tx, in, taskID, now); err != nil {
+			return zero, err
+		}
+	}
 	evRes, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO events(owner, task, kind, sent, payload_json, created_utc)
@@ -542,6 +549,10 @@ func (s *Service) ClaimNextStep(ctx context.Context, in ClaimInput) (*ClaimedSte
 		query += ` AND s.owner = ?`
 		args = append(args, in.Owner)
 	}
+	if in.TaskID != "" {
+		query += " AND s.task = ?"
+		args = append(args, in.TaskID)
+	}
 	query += ` ORDER BY s.due_utc ASC, t.created_utc ASC LIMIT 1`
 
 	var claimed ClaimedStep
@@ -660,6 +671,11 @@ func (s *Service) RenewStep(ctx context.Context, in RenewInput) (int64, error) {
 
 // SubmitReceipt commits a step result strictly fenced by generation, worker, and active lease.
 func (s *Service) SubmitReceipt(ctx context.Context, in ReceiptInput) error {
+	if live, err := s.IsLive(ctx, in.Owner, in.TaskID); err != nil {
+		return err
+	} else if live {
+		return ErrInvalidRequest
+	}
 	if strings.TrimSpace(in.Owner) == "" || strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.Step) == "" || strings.TrimSpace(in.Worker) == "" {
 		return fmt.Errorf("%w: owner, task_id, step, and worker are required", ErrInvalidRequest)
 	}
@@ -752,6 +768,11 @@ func (s *Service) SubmitReceipt(ctx context.Context, in ReceiptInput) error {
 
 // ReconcileUncertainStep resolves an ambiguous external outcome after inspecting destination state.
 func (s *Service) ReconcileUncertainStep(ctx context.Context, in ReconcileInput) error {
+	if live, err := s.IsLive(ctx, in.Owner, in.TaskID); err != nil {
+		return err
+	} else if live {
+		return ErrInvalidRequest
+	}
 	if strings.TrimSpace(in.Destination) == "" {
 		return fmt.Errorf("%w: destination_ref is required for reconciliation", ErrInvalidRequest)
 	}
@@ -857,6 +878,22 @@ func (s *Service) CancelTask(ctx context.Context, owner, taskID, reason string) 
 		nextState = "cancelling"
 	}
 
+	var live bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM live_runs WHERE owner=? AND task=?)", owner, taskID).Scan(&live); err != nil {
+		return "", err
+	}
+	if live {
+		nextState = "cancelled"
+		for _, q := range []string{
+			"UPDATE work_graphs SET status='cancelled',updated_utc=? WHERE owner=? AND graph_id=?",
+			"UPDATE work_nodes SET status='cancelled',updated_utc=? WHERE owner=? AND graph_id=? AND status!='verified'",
+			"UPDATE steps SET step_state='cancelled',lease_until=NULL,updated_utc=? WHERE owner=? AND task=?",
+		} {
+			if _, err := tx.ExecContext(ctx, q, now, owner, taskID); err != nil {
+				return "", err
+			}
+		}
+	}
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE tasks SET state = ?, reason = ?, updated_utc = ?, version = version + 1 WHERE owner = ? AND task = ?`,

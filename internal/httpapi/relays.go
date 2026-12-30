@@ -181,18 +181,6 @@ func (s *Server) CreateRelayMission(
 	if len(shortReason) > 110 {
 		shortReason = shortReason[:110] + "..."
 	}
-	inv, err := s.calls.CreateInvite(ctx, calls.CreateInviteInput{
-		Owner:          target.Owner,
-		Reason:         fmt.Sprintf("%s asking: %s", reqName, shortReason),
-		RequestedMedia: "audio",
-		TTLSeconds:     90,
-		VerifiedFacts:  q,
-		NextAction:     "Pick Up to talk to FRIDAY",
-	})
-	if err != nil {
-		return RelayMission{}, calls.CallRecord{}, err
-	}
-
 	m := RelayMission{
 		MissionID:         "REL-" + uuid.NewString()[:10],
 		RequesterOwner:    requesterOwner,
@@ -201,8 +189,8 @@ func (s *Server) CreateRelayMission(
 		TargetOwner:       target.Owner,
 		TargetName:        target.DisplayName,
 		QuestionText:      q,
-		CallID:            inv.CallID,
-		State:             "ringing",
+		CallID:            "",
+		State:             "pending",
 		ReportBackCall:    reportBackCall,
 		CreatedUTC:        now,
 		UpdatedUTC:        now,
@@ -211,13 +199,24 @@ func (s *Server) CreateRelayMission(
 	if reportBackCall {
 		rb = 1
 	}
-	_, err = s.store.Writer().ExecContext(
-		ctx,
-		`INSERT INTO relay_missions(mission_id, requester_owner, requester_name, requester_thread_id, target_owner, target_name, question_text, call_id, state, report_back_call, created_utc, updated_utc)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ringing', ?, ?, ?)`,
-		m.MissionID, m.RequesterOwner, m.RequesterName, m.RequesterThreadID,
-		m.TargetOwner, m.TargetName, m.QuestionText, m.CallID, rb, m.CreatedUTC, m.UpdatedUTC,
-	)
+	inv, err := s.calls.CreateInviteWith(ctx, calls.CreateInviteInput{
+		Owner:          target.Owner,
+		Reason:         fmt.Sprintf("%s asking: %s", reqName, shortReason),
+		RequestedMedia: "audio",
+		TTLSeconds:     90,
+		VerifiedFacts:  q,
+		NextAction:     "Pick Up to talk to FRIDAY",
+	}, func(tx *sql.Tx, id string) error {
+		m.CallID = id
+		_, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO relay_missions(mission_id, requester_owner, requester_name, requester_thread_id, target_owner, target_name, question_text, call_id, state, report_back_call, created_utc, updated_utc)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+			m.MissionID, m.RequesterOwner, m.RequesterName, m.RequesterThreadID,
+			m.TargetOwner, m.TargetName, m.QuestionText, m.CallID, rb, m.CreatedUTC, m.UpdatedUTC,
+		)
+		return err
+	})
 	if err != nil {
 		return RelayMission{}, calls.CallRecord{}, err
 	}
@@ -243,7 +242,7 @@ func (s *Server) ResolveRelayMissionForCall(ctx context.Context, callID, targetO
 			ctx,
 			`SELECT mission_id, requester_owner, requester_name, requester_thread_id, target_owner, target_name,
 			        question_text, call_id, state, answer_text, teammate_note, transcript, report_back_call, created_utc, updated_utc
-			 FROM relay_missions WHERE target_owner = ? AND state IN ('pending','ringing','in_call')
+			 FROM relay_missions WHERE target_owner = ? AND state = 'in_call'
 			 ORDER BY created_utc DESC LIMIT 1`,
 			targetOwner,
 		)
@@ -257,7 +256,13 @@ func (s *Server) ResolveRelayMissionForCall(ctx context.Context, callID, targetO
 	}
 	m.ReportBackCall = rb == 1
 	now := s.store.Clock().NowUnixMS()
-	_, _ = s.store.Writer().ExecContext(ctx, `UPDATE relay_missions SET state = 'in_call', updated_utc = ? WHERE mission_id = ?`, now, m.MissionID)
+	res, err := s.store.Writer().ExecContext(ctx, `UPDATE relay_missions SET state = 'in_call', updated_utc = ? WHERE mission_id = ? AND state IN ('pending','ringing','in_call') AND EXISTS(SELECT 1 FROM calls c WHERE c.owner=relay_missions.target_owner AND c.call_id=relay_missions.call_id AND c.state='claimed')`, now, m.MissionID)
+	if err != nil {
+		return nil
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
 	m.State = "in_call"
 	return &m
 }
@@ -478,10 +483,6 @@ func (s *Server) ScheduleCallReminder(ctx context.Context, owner, whenPhrase, to
 	if cleanTopic == "" {
 		cleanTopic = "Scheduled FRIDAY reminder"
 	}
-	// Ensure ProactiveDaemonTick treats it as a voice call trigger too.
-	if !containsAny(strings.ToLower(cleanTopic), "call", "ring", "urgent", "meeting") {
-		cleanTopic = "[Call Reminder] " + cleanTopic
-	}
 	phrase := strings.TrimSpace(whenPhrase)
 	in := tasks.CreateReminderInput{
 		Owner:           owner,
@@ -586,6 +587,11 @@ func (s *Server) analyzeAndPersistBehaviorAndCognee(ctx context.Context, owner, 
 
 // BuildHumanContextForUser assembles rich per-user (or workspace-wide for Admin) Cognee, call, relay, and behavior memory.
 func (s *Server) BuildHumanContextForUser(ctx context.Context, owner, role, query string) []policy.ContextItem {
+	return s.buildHumanContext(ctx, ctx, owner, role, query)
+}
+
+// A separate graph deadline leaves time for on-disk memory when the sidecar is slow.
+func (s *Server) buildHumanContext(ctx, graphCtx context.Context, owner, role, query string) []policy.ContextItem {
 	var items []policy.ContextItem
 	seen := map[string]bool{}
 	add := func(kind, text, ref string) {
@@ -603,7 +609,7 @@ func (s *Server) BuildHumanContextForUser(ctx context.Context, owner, role, quer
 	}
 
 	// 1. Cognee knowledge graph recall (Admin searches self + friday_admin_all; teammate searches ONLY own dataset!)
-	for _, hit := range s.cognee.Search(ctx, owner, role, query, 5) {
+	for _, hit := range s.cognee.Search(graphCtx, owner, role, query, 5) {
 		add("cognee_memory", hit, "cognee")
 	}
 

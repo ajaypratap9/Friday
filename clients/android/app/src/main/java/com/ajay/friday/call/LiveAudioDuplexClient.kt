@@ -10,6 +10,10 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.util.Base64
+import android.os.SystemClock
+import android.util.Log
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.EOFException
@@ -33,6 +37,7 @@ data class LiveDuplexCallbacks(
     val onAudioLevel: (Float) -> Unit,
     val onError: (String) -> Unit,
     val onClosed: () -> Unit,
+    val onMicStarted: (Long) -> Unit = {},
     val onTaskStarted: (taskId: String, originUrl: String) -> Unit = { _, _ -> },
 )
 
@@ -47,20 +52,35 @@ class LiveAudioDuplexClient(
     private val sslFactory: SSLSocketFactory?,
     private val callbacks: LiveDuplexCallbacks,
     private val callId: String = "",
+    private val mediaTicket: String = "",
 ) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
-    private var socket: Socket? = null
-    private var outStream: OutputStream? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var outStream: OutputStream? = null
     private val writeLock = Any()
     private val rng = SecureRandom()
-    private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
-    private var aec: AcousticEchoCanceler? = null
+    private val voice = VoiceFrames()
+    private data class SpeakerChunk(val pcm: ByteArray, val generation: Int)
+    private val playback = ArrayBlockingQueue<SpeakerChunk>(32)
+    private val generation = AtomicInteger()
+    private val ready = AtomicBoolean(false)
+    private val firstReply = AtomicBoolean(false)
+    @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var sender: Thread? = null
+    @Volatile private var player: Thread? = null
+    private var started = 0L
+
+    private fun mark(event: String): Long {
+        val elapsed = SystemClock.elapsedRealtime() - started
+        Log.i("FridayVoice", "$event=$elapsed")
+        return elapsed
+    }
 
     fun setMuted(isMuted: Boolean) {
         val wasMuted = muted.getAndSet(isMuted)
-        if (!wasMuted && isMuted && running.get()) {
+        voice.mute(isMuted)
+        if (!wasMuted && isMuted && running.get() && ready.get()) {
             Thread {
                 runCatching { sendWsFrame(0x1, """{"type":"audio_stream_end"}""".toByteArray(Charsets.UTF_8)) }
             }.start()
@@ -75,6 +95,7 @@ class LiveAudioDuplexClient(
     }
 
     fun sendTextTurn(text: String) {
+        if (!running.get() || !ready.get()) return
         val json = JSONObject().apply {
             put("type", "text")
             put("text", text)
@@ -85,7 +106,7 @@ class LiveAudioDuplexClient(
     }
 
     fun sendVideoFrameJpeg(jpegBytes: ByteArray) {
-        if (!running.get() || jpegBytes.isEmpty()) return
+        if (!running.get() || !ready.get() || jpegBytes.isEmpty()) return
         val json = JSONObject().apply {
             put("type", "image_jpeg")
             put("data", Base64.encodeToString(jpegBytes, Base64.NO_WRAP))
@@ -97,69 +118,156 @@ class LiveAudioDuplexClient(
 
     fun start(startMuted: Boolean = false) {
         if (!running.compareAndSet(false, true)) return
+        started = SystemClock.elapsedRealtime()
         muted.set(startMuted)
-        Thread {
+        voice.mute(startMuted)
+        // Only called after a deliberate start or a successful single-device answer claim.
+        Thread({ worker { recordMic() } }, "FridayMic").start()
+        Thread({
             try {
-                runLoop()
-            } catch (t: Throwable) {
-                if (running.get()) {
-                    callbacks.onError(t.message ?: "Live call connection lost")
-                }
+                worker { runLoop() }
             } finally {
                 stop()
                 callbacks.onClosed()
             }
-        }.start()
+        }, "FridaySocket").start()
+    }
+
+    private fun worker(action: () -> Unit) {
+        try {
+            if (running.get()) action()
+        } catch (failure: Exception) {
+            if (running.get()) {
+                callbacks.onError(failure.message ?: "Voice connection lost")
+                stop()
+            }
+        }
     }
 
     fun stop() {
-        if (!running.getAndSet(false)) {
-            releaseMedia()
-            return
-        }
-        runCatching { sendWsFrame(0x8, ByteArray(0)) }
+        if (!running.getAndSet(false)) return
+        voice.close()
+        ready.set(false)
+        playback.clear()
+        // Closing directly unblocks an in-flight write even on a stalled connection.
         runCatching { socket?.close() }
-        releaseMedia()
-    }
-
-    private fun releaseMedia() {
+        sender?.interrupt()
+        player?.interrupt()
+        runCatching { audioTrack?.pause() }
+        runCatching { audioTrack?.flush() }
         runCatching {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (am != null) {
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = false
-                am.mode = AudioManager.MODE_NORMAL
-            }
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+            am.mode = AudioManager.MODE_NORMAL
         }
-        runCatching { aec?.release() }
-        aec = null
-        runCatching { audioRecord?.stop() }
-        runCatching { audioRecord?.release() }
-        audioRecord = null
-        runCatching { audioTrack?.stop() }
-        runCatching { audioTrack?.release() }
-        audioTrack = null
+        Log.i("FridayVoice", "upload_drops=${voice.dropped.get()}")
     }
 
     @SuppressLint("MissingPermission")
+    private fun recordMic() {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
+        setSpeakerphone(false)
+        val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(VoiceFrames.FRAME_BYTES * 4)
+        var rec: AudioRecord? = null
+        var echo: AcousticEchoCanceler? = null
+        try {
+            for (source in listOf(MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.MIC)) {
+                if (!running.get()) return
+                val candidate = runCatching {
+                    AudioRecord(source, 16000, AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT, min)
+                }.getOrNull() ?: continue
+                if (candidate.state == AudioRecord.STATE_INITIALIZED && running.get() &&
+                    runCatching {
+                        candidate.startRecording()
+                        candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    }.getOrDefault(false)) {
+                    rec = candidate
+                    break
+                }
+                candidate.release()
+            }
+            val mic = checkNotNull(rec) { "Microphone unavailable. Check permission and other calls." }
+            echo = runCatching {
+                if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(mic.audioSessionId)?.apply {
+                    enabled = true
+                } else null
+            }.getOrNull()
+            val frame = ByteArray(VoiceFrames.FRAME_BYTES)
+            var first = true
+            var lastLevel = 0L
+            while (running.get()) {
+                val n = mic.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
+                if (!running.get()) break
+                check(n > 0) { "Microphone read failed ($n)" }
+                if (first) {
+                    callbacks.onMicStarted(mark("mic_first_ms"))
+                    first = false
+                }
+                if (muted.get()) continue
+                var peak = 0
+                var sum = 0
+                for (i in 0 until (n - 1) step 2) {
+                    val sample = kotlin.math.abs((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 255))
+                    if (sample > peak) peak = sample
+                    sum += sample
+                }
+                voice.offer(frame, n, peak)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastLevel >= 50) {
+                    callbacks.onAudioLevel((sum / (n * 4000f)).coerceIn(0f, 1f))
+                    lastLevel = now
+                }
+            }
+        } finally {
+            runCatching { echo?.release() }
+            runCatching { rec?.stop() }
+            runCatching { rec?.release() }
+        }
+    }
+
+    private fun upload() {
+        var first = true
+        while (running.get()) {
+            val frame = voice.take()
+            synchronized(writeLock) {
+                if (running.get() && !muted.get() && voice.valid(frame)) {
+                    sendWsFrame(0x2, frame.pcm)
+                    if (first) {
+                        mark("first_upload_ms")
+                        first = false
+                    }
+                }
+            }
+        }
+    }
+
     private fun runLoop() {
         val cidParam = callId.trim().takeIf { it.isNotEmpty() }
             ?.let { "?call_id=${URLEncoder.encode(it, "UTF-8")}" } ?: ""
         val uri = URI(baseUrl.trimEnd('/') + "/v1/live/duplex" + cidParam)
         val isTls = uri.scheme.equals("https", true) || uri.scheme.equals("wss", true)
         val port = if (uri.port > 0) uri.port else if (isTls) 443 else 80
-        val rawSocket = Socket().apply {
-            tcpNoDelay = true
-            connect(InetSocketAddress(uri.host, port), 10_000)
-        }
+        val rawSocket = Socket()
+        socket = rawSocket
+        if (!running.get()) { rawSocket.close(); return }
+        rawSocket.tcpNoDelay = true
+        rawSocket.soTimeout = 8_000
+        rawSocket.connect(InetSocketAddress(uri.host, port), 6_000)
         val conn = if (isTls) {
             val f = sslFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
-            (f.createSocket(rawSocket, uri.host, port, true) as SSLSocket).apply { startHandshake() }
+            (f.createSocket(rawSocket, uri.host, port, true) as SSLSocket).apply {
+                sslParameters = sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                startHandshake()
+            }
         } else {
             rawSocket
         }
         socket = conn
-        conn.soTimeout = 0
+        if (!running.get()) { conn.close(); return }
+        conn.soTimeout = 10_000
 
         val out = conn.getOutputStream()
         outStream = out
@@ -168,19 +276,22 @@ class LiveAudioDuplexClient(
         val wsKeyBytes = ByteArray(16).also { rng.nextBytes(it) }
         val wsKey = Base64.encodeToString(wsKeyBytes, Base64.NO_WRAP)
         val req = buildString {
-            append("GET ").append(uri.rawPath).append(" HTTP/1.1\r\n")
+            append("GET ").append(socketTarget(uri)).append(" HTTP/1.1\r\n")
             append("Host: ").append(uri.host).append(":").append(port).append("\r\n")
             append("Upgrade: websocket\r\n")
             append("Connection: Upgrade\r\n")
             append("Sec-WebSocket-Key: ").append(wsKey).append("\r\n")
             append("Sec-WebSocket-Version: 13\r\n")
+            if (mediaTicket.matches(Regex("mtk-[a-f0-9]{24}"))) {
+                append("X-Friday-Media: ").append(mediaTicket).append("\r\n")
+            }
             append("Authorization: Bearer ").append(bearerToken).append("\r\n\r\n")
         }
         out.write(req.toByteArray(Charsets.US_ASCII))
         out.flush()
 
         val statusLine = readHttpLine(inp)
-        if (!statusLine.contains("101")) {
+        if (statusLine.split(" ").getOrNull(1) != "101") {
             error("WebSocket upgrade failed: $statusLine")
         }
         while (true) {
@@ -188,8 +299,29 @@ class LiveAudioDuplexClient(
             if (line.isEmpty()) break
         }
 
-        // Prepare AudioTrack (24kHz PCM 16-bit mono from Gemini Native Audio) with minimal latency
-        setSpeakerphone(false)
+        mark("upgrade_ms")
+        player = Thread({ worker { playAudio() } }, "FridayPlayback").also { it.start() }
+        while (running.get()) {
+            val (op, payload) = readWsMessage(inp) ?: break
+            when (op) {
+                0x8 -> break
+                0x9 -> sendWsFrame(0xA, payload)
+                0x2 -> if (payload.isNotEmpty()) {
+                    if (firstReply.compareAndSet(false, true)) mark("reply_audio_ms")
+                    val chunk = SpeakerChunk(payload, generation.get())
+                    if (!playback.offer(chunk)) {
+                        playback.poll()
+                        playback.offer(chunk)
+                    }
+                }
+                0x1 -> handleServerJson(String(payload, Charsets.UTF_8))
+            }
+        }
+    }
+
+    // Speaker backpressure must never stall WebSocket reads, especially interruption events.
+    private fun playAudio() {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         val minPlayBuf = AudioTrack.getMinBufferSize(
             24000,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -213,72 +345,35 @@ class LiveAudioDuplexClient(
             .setBufferSizeInBytes(minPlayBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        track.play()
-        audioTrack = track
-
-        // Prepare AudioRecord (16kHz PCM 16-bit mono) streaming 20ms frames continuously for sub-second server VAD
-        val minRecBuf = AudioRecord.getMinBufferSize(
-            16000,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(1280)
-        val rec = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            16000,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minRecBuf,
-        )
-        if (rec.state == AudioRecord.STATE_INITIALIZED) {
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = runCatching { AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
-            }
-            audioRecord = rec
-            rec.startRecording()
-            Thread {
-                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
-                val frame = ByteArray(640) // 20ms @ 16kHz mono 16-bit
-                while (running.get()) {
-                    val n = rec.read(frame, 0, frame.size)
-                    if (n > 0) {
-                        if (!muted.get()) {
-                            var energy = 0L
-                            var i = 0
-                            while (i + 1 < n) {
-                                val s = ((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 0xFF)).toShort().toInt()
-                                energy += kotlin.math.abs(s)
-                                i += 2
-                            }
-                            val avgAbs = energy / (n / 2f).coerceAtLeast(1f)
-                            callbacks.onAudioLevel((avgAbs / 8000f).coerceIn(0f, 1f))
-                            runCatching { sendWsFrame(0x2, frame.copyOf(n)) }
-                        } else {
-                            callbacks.onAudioLevel(0f)
-                        }
-                    }
+        try {
+            audioTrack = track
+            track.play()
+            while (running.get()) {
+                val chunk = playback.take()
+                var pos = 0
+                while (running.get() && pos < chunk.pcm.size && chunk.generation == generation.get()) {
+                    val written = track.write(chunk.pcm, pos, minOf(960, chunk.pcm.size - pos))
+                    if (chunk.generation != generation.get()) break
+                    check(written > 0) { "Speaker playback failed" }
+                    pos += written
                 }
-            }.start()
-        }
-
-        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
-        // Read loop: incoming PCM audio (0x2) & transcript JSON (0x1)
-        while (running.get()) {
-            val (op, payload) = readWsMessage(inp) ?: break
-            when (op) {
-                0x8 -> break
-                0x9 -> sendWsFrame(0xA, payload)
-                0x2 -> if (payload.isNotEmpty()) {
-                    track.write(payload, 0, payload.size)
-                }
-                0x1 -> handleServerJson(String(payload, Charsets.UTF_8))
             }
+        } finally {
+            audioTrack = null
+            runCatching { track.release() }
         }
     }
 
     private fun handleServerJson(raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (obj.optString("type")) {
-            "ready" -> callbacks.onReady(obj.optString("model", "gemini-live"))
+            "ready" -> if (running.get() && ready.compareAndSet(false, true)) {
+                mark("ready_ms")
+                socket?.soTimeout = 0
+                voice.connected()
+                sender = Thread({ worker { upload() } }, "FridayUpload").also { it.start() }
+                callbacks.onReady(obj.optString("model", "gemini-live"))
+            }
             "user_transcript" -> callbacks.onUserTranscript(obj.optString("text"))
             "ai_transcript" -> callbacks.onAiTranscript(obj.optString("text"))
             "task_started" -> callbacks.onTaskStarted(
@@ -287,6 +382,8 @@ class LiveAudioDuplexClient(
             )
             "turn_complete" -> callbacks.onTurnComplete()
             "interrupted" -> {
+                generation.incrementAndGet()
+                playback.clear()
                 runCatching {
                     audioTrack?.pause()
                     audioTrack?.flush()
@@ -300,6 +397,7 @@ class LiveAudioDuplexClient(
 
     private fun sendWsFrame(opcode: Int, payload: ByteArray) {
         synchronized(writeLock) {
+            if (!running.get()) return
             val out = outStream ?: return
             val n = payload.size
             val header = when {
@@ -321,11 +419,12 @@ class LiveAudioDuplexClient(
                 )
             }
             val mask = ByteArray(4).also { rng.nextBytes(it) }
-            val masked = ByteArray(n)
-            for (i in 0 until n) masked[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
-            out.write(header)
-            out.write(mask)
-            if (n > 0) out.write(masked)
+            val packet = ByteArray(header.size + 4 + n)
+            header.copyInto(packet)
+            mask.copyInto(packet, header.size)
+            for (i in 0 until n) packet[header.size + 4 + i] =
+                (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+            out.write(packet)
             out.flush()
         }
     }

@@ -25,6 +25,10 @@ __pycache__/
 .env
 .env.*
 config/providers.local.json
+google-services.json
+*-google-services.json
+*-firebase-adminsdk-*.json
+fcm-access-token
 *.key
 *.pem
 *.p12

@@ -1,7 +1,9 @@
+import { assertObservable, editableSelector, maskedFrame, PrivatePage, publicGoal, publicOrigin } from "../web/observation.ts";
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
-import { assertAllowedDestination, resolveChromiumExecutable } from "../web/controller.ts";
+import { CheckpointStop, layoutWidths, runLayout, visibleEvidence, type Saved } from "../web/continuity.ts";
+import { IsolatedBrowserSession, assertAllowedDestination, resolveChromiumExecutable } from "../web/controller.ts";
 
 export interface AgentLaunchArgs {
   coordUrl: string;
@@ -18,7 +20,6 @@ export interface InteractiveDomNode {
   tag: string;
   role: string;
   label: string;
-  value: string;
   cx: number;
   cy: number;
   px: number;
@@ -80,6 +81,7 @@ async function coordFetch(
   try {
     return await fetch(args.coordUrl.replace(/\/+$/, "") + relPath, {
       method,
+      signal: AbortSignal.timeout(8000),
       headers: {
         Authorization: `Bearer ${args.token}`,
         "Content-Type": "application/json",
@@ -91,11 +93,48 @@ async function coordFetch(
   }
 }
 
-async function updateStatus(args: AgentLaunchArgs, state: string, receipt: string): Promise<void> {
-  await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/worker-status`, {
-    state,
-    receipt,
+async function checkpoint(args: AgentLaunchArgs, op: string, fields: Record<string, unknown> = {}): Promise<Saved> {
+  const res = await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/checkpoint`, {
+    worker: process.env.FRIDAY_WORKER_ID, generation: Number(process.env.FRIDAY_WORKER_GENERATION), op, ...fields,
   });
+  if (!res?.ok) throw new CheckpointStop("Checkpoint rejected");
+  const p = await res.json() as Saved;
+  if (p.state !== "running" && p.state !== op) throw new CheckpointStop("Task paused");
+  return p;
+}
+
+async function checkLayout(args: AgentLaunchArgs, startUrl: string, widths: number[], saved: Saved) {
+  const session = new IsolatedBrowserSession();
+  try {
+    await session.launch();
+    await session.navigate(startUrl);
+    // A follow-up may arrive while this same worker is still measuring.
+    while (true) {
+      const result = await runLayout(widths, saved, async (width, revision) => {
+        await checkpoint(args, "read");
+        const sample = await session.measurePublicViewport(width);
+        if (!sample.overflowPx) return sample;
+        const image = await session.maskedViewport();
+        const slot = await coordFetch(args, "POST", "/v1/artifacts", {
+          task_id: args.taskId, revision: "viewport-" + revision,
+          media_class: "SHARED", audience: "owner", mime_type: "image/jpeg",
+          size_bytes: Buffer.byteLength(image, "base64"), ttl_seconds: 86400,
+        });
+        if (!slot?.ok) return sample;
+        const {artifact_id} = await slot.json() as {artifact_id: string};
+        const uploaded = await coordFetch(args, "POST", "/v1/artifacts/" + encodeURIComponent(artifact_id) + "/complete", {content_base64: image});
+        return uploaded?.ok ? {...sample, artifact: artifact_id} : sample;
+      }, async (sample, index) => {
+        saved = await checkpoint(args, "measure", {action:"viewport", index, evidence:JSON.stringify(sample)});
+      });
+      saved = await checkpoint(args, "read");
+      if (saved.repeat_width && widths.includes(saved.repeat_width)) continue;
+      await checkpoint(args, result.partial ? "pause" : "succeeded", {
+        action: result.partial ? "MISSING_SCREENSHOT" : "viewport", receipt: result.report, evidence: result.results.map(r => r.innerWidth + "/" + r.scrollWidth).join(", "),
+      });
+      return;
+    }
+  } finally { await session.close(); }
 }
 
 /**
@@ -145,7 +184,7 @@ async function ensureVisualCursor(page: Page): Promise<void> {
 
 async function moveVisualCursor(page: Page, x: number, y: number, badgeText = "FRIDAY"): Promise<void> {
   await ensureVisualCursor(page);
-  await page.mouse.move(x, y, { steps: 14 });
+  await page.mouse.move(x, y);
   try {
     await page.evaluate(
       ({ px, py, badge }) => {
@@ -156,13 +195,13 @@ async function moveVisualCursor(page: Page, x: number, y: number, badgeText = "F
       },
       { px: x, py: y, badge: badgeText }
     );
-    await page.waitForTimeout(240);
+
   } catch {
     // Ignore transient frame detached errors
   }
 }
 
-async function clickVisualCursor(page: Page, x: number, y: number): Promise<void> {
+export async function clickVisualCursor(page: Page, x: number, y: number): Promise<void> {
   await moveVisualCursor(page, x, y, "CLICK");
   try {
     await page.evaluate(
@@ -184,7 +223,7 @@ async function clickVisualCursor(page: Page, x: number, y: number): Promise<void
     // Ignore
   }
   await page.mouse.click(x, y);
-  await page.waitForTimeout(200);
+
 }
 
 async function instantHumanTap(page: Page, x: number, y: number): Promise<void> {
@@ -205,9 +244,9 @@ async function instantHumanTap(page: Page, x: number, y: number): Promise<void> 
   }
 }
 
-async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> {
+export async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> {
   try {
-    return await page.evaluate(() => {
+    return await page.evaluate((editable) => {
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 760;
       const selectors = [
@@ -229,7 +268,6 @@ async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> 
         tag: string;
         role: string;
         label: string;
-        value: string;
         cx: number;
         cy: number;
         px: number;
@@ -245,13 +283,14 @@ async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> 
         const style = window.getComputedStyle(el);
         if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") continue;
         const h = el as HTMLInputElement;
-        const rawLabel =
+        // Field values can also appear in innerText (contenteditable),
+        // accessible labels or parent buttons. Never serialize those labels.
+        const rawLabel = el.closest(editable) || el.querySelector(editable) ? "field" :
           el.getAttribute("aria-label") ||
           el.getAttribute("placeholder") ||
           el.getAttribute("title") ||
           (el as HTMLElement).innerText ||
           el.getAttribute("name") ||
-          el.getAttribute("href") ||
           "";
         const label = rawLabel.replace(/\s+/g, " ").trim().slice(0, 72);
         const cxPx = Math.round(rect.left + rect.width / 2);
@@ -262,7 +301,6 @@ async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> 
           tag: el.tagName.toLowerCase(),
           role: el.getAttribute("role") || h.type || el.tagName.toLowerCase(),
           label: label || el.tagName.toLowerCase(),
-          value: (h.value ?? "").toString().slice(0, 40),
           cx: Math.round((cxPx / vw) * 1000),
           cy: Math.round((cyPx / vh) * 1000),
           px: cxPx,
@@ -271,7 +309,7 @@ async function collectInteractiveDom(page: Page): Promise<InteractiveDomNode[]> 
         if (out.length >= 65) break;
       }
       return out;
-    });
+    }, editableSelector);
   } catch {
     return [];
   }
@@ -295,6 +333,37 @@ async function isEditableFocused(page: Page): Promise<boolean> {
   }
 }
 
+// Only one explicit, read-only goal is eligible. Preserve compound goals for planning.
+export function directRead(prompt: string, url: string): "title" | "heading" | null {
+  const match = /^\s*(?:friday[, ]+)?(?:(?:get|read|show|check) (?:the )?(?:page )?(title|heading) (?:of |from )?(https?:\/\/\S+)|(https?:\/\/\S+) (?:ka |ki )?(title|heading)(?: dikhao| batao)?)\s*$/i.exec(prompt);
+  if (!match || (match[2] || match[3]) !== url) return null;
+  return (match[1] || match[4]).toLowerCase() === "title" ? "title" : "heading";
+}
+
+export async function enterText(page: Page, action: Pick<VisionBrowserStep, "clear_first" | "text" | "press_enter">) {
+  await assertObservable(page);
+  if (!await isEditableFocused(page)) throw Error("Editable focus lost");
+  const target = await page.evaluateHandle(() => document.activeElement);
+  try {
+    if (action.clear_first) await page.keyboard.press("Control+a");
+    if (!await page.evaluate(el => el === document.activeElement, target)) throw Error("Focus changed");
+    if (action.text) {
+      // Chromium emits a single input event for plain text. Keep key events for custom editors.
+      const plain = await page.evaluate(el => el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLInputElement && ["search","text","url","tel"].includes(el.type)), target);
+      if (plain) await page.keyboard.insertText(action.text);
+      else await page.keyboard.type(action.text, {delay: 0});
+    } else if (action.clear_first) await page.keyboard.press("Backspace");
+    if (action.press_enter) {
+      await assertObservable(page);
+      if (!await page.evaluate(el => el === document.activeElement, target)) throw Error("Focus changed");
+      await page.keyboard.press("Enter");
+    }
+  } finally { await target.dispose(); }
+}
+
+// One in-flight preview per session. Slow consumers drop intermediate frames.
+const uploading = new WeakSet<Page>();
 async function pushFrame(
   args: AgentLaunchArgs,
   page: Page,
@@ -305,16 +374,18 @@ async function pushFrame(
   try {
     await ensureVisualCursor(page);
     const activeInput = activeInputOverride ?? (await isEditableFocused(page));
-    const shot = await page.screenshot({ type: "jpeg", quality, fullPage: false });
-    const b64 = shot.toString("base64");
-    await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover/frame`, {
-      current_url: page.url(),
+    const b64 = await maskedFrame(page, quality);
+    if (uploading.has(page)) return b64;
+    uploading.add(page);
+    void coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover/frame`, {
+      current_url: publicOrigin(page.url()),
       status_text: statusText,
       frame_jpeg_base64: b64,
       active_input: activeInput,
-    });
+    }).finally(() => uploading.delete(page));
     return b64;
-  } catch {
+  } catch (err) {
+    if (err instanceof PrivatePage) throw err;
     return "";
   }
 }
@@ -325,9 +396,13 @@ async function applyRemoteInputs(
 ): Promise<{ mode: "automated" | "paused" | "stopped"; applied: number }> {
   let takeoverMode: "automated" | "paused" | "stopped" = "automated";
   let applied = 0;
-  const stRes = await coordFetch(args, "GET", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover`);
+  const stRes = await coordFetch(args, "GET", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover?initial=1`);
+  if (!stRes?.ok) throw new CheckpointStop("Takeover state unavailable");
   if (stRes && stRes.ok) {
-    const st = (await stRes.json()) as { state?: string };
+    const st = (await stRes.json()) as { state?: string; snapshot_suspended?: boolean };
+    if (st.snapshot_suspended && args.prompt.trim() !== "__interactive__") {
+      return {mode:"paused", applied:-1};
+    }
     if (st.state === "stopped") return { mode: "stopped", applied };
     if (st.state === "takeover_paused") takeoverMode = "paused";
   }
@@ -403,7 +478,8 @@ async function applyRemoteInputs(
             await pushFrame(args, page, "Your Control", undefined, 48);
             break;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof PrivatePage) throw err;
         // Ignore transient input errors during page navigation
       }
     }
@@ -422,10 +498,11 @@ async function askGeminiBrowserVision(
   domNodes: InteractiveDomNode[],
   history: string[],
   step: number,
+  reserve: () => Promise<Saved>,
   signal?: AbortSignal
 ): Promise<VisionBrowserStep> {
   const domTable = domNodes
-    .map((n) => `[${n.id}] <${n.tag} role=${n.role}> "${n.label}"${n.value ? ` val="${n.value}"` : ""} @(${n.cx},${n.cy})`)
+    .map((n) => `[${n.id}] <${n.tag} role=${n.role}> "${n.label}" @(${n.cx},${n.cy})`)
     .join("\n");
 
   const sysPrompt =
@@ -443,7 +520,7 @@ async function askGeminiBrowserVision(
     '- {"thought":"...","action":"goto","url":"https://...","status":"Opening site..."}\n' +
     '- {"thought":"...","action":"back","status":"Back..."} | {"action":"refresh","status":"Reloading..."}\n' +
     '- {"thought":"...","action":"wait","seconds":2,"status":"Waiting..."}\n' +
-    '- {"thought":"...","action":"done","verification_evidence":"Exact visible proof seen in screenshot & URL","summary":"Honest outcome summary","status":"Completed"}\n' +
+    '- {"thought":"...","action":"done","verification_evidence":"Exact verbatim visible text proving the goal","summary":"Honest outcome summary","status":"Completed"}\n' +
     '- {"thought":"...","action":"error","summary":"Honest reason if blocked by CAPTCHA/login/error"}\n' +
     "Strict Rules:\n" +
     "- Always prefer click_element/type_element using exact [id] from DOM list so clicks NEVER miss.\n" +
@@ -456,7 +533,7 @@ async function askGeminiBrowserVision(
         role: "user",
         parts: [
           {
-            text: `Goal: ${goal}\nCurrent URL: ${currentUrl}\nStep: ${step}/22\nInteractive DOM Elements:\n${domTable || "(none)"}\nHistory:\n${history.slice(-8).join("\n") || "Start"}`,
+            text: `Goal: ${publicGoal(goal)}\nCurrent URL: ${currentUrl}\nStep: ${step}\nInteractive DOM Elements:\n${domTable || "(none)"}\nHistory:\n${history.slice(-8).join("\n") || "Start"}`,
           },
           { inline_data: { mime_type: "image/jpeg", data: jpegBase64 } },
         ],
@@ -487,11 +564,12 @@ async function askGeminiBrowserVision(
   }
   let lastErr: Error | null = null;
   for (const [m, k] of [...activePairs, ...coolingPairs]) {
+    await reserve();
     const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": k },
       body: JSON.stringify(payload),
-      signal,
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000),
     });
     if (resp.ok) {
       const d = (await resp.json()) as {
@@ -515,18 +593,27 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
   const apiKey = (process.env.GEMINI_CHAT_KEY ?? process.env.GEMINI_PLAN_KEY ?? process.env.GEMINI_LIVE_KEY ?? "").trim();
   const visionModel = (process.env.FRIDAY_VISION_MODEL ?? "gemini-flash-lite-latest").trim();
   const brave = args.useBrave && existsSync("/usr/bin/brave-browser") ? "/usr/bin/brave-browser" : undefined;
-  const executablePath = brave ?? resolveChromiumExecutable();
-
-  const profileDir = path.join("/tmp", `friday-live-browser-${args.taskId}`);
-  mkdirSync(profileDir, { recursive: true });
-
   const startUrl = extractDirectUrlFromPrompt(args.prompt, args.url);
-  await updateStatus(args, "running", `Opening browser vision session -> ${startUrl}`);
 
   let context: BrowserContext | null = null;
   let stopped = false;
 
   try {
+    publicGoal(args.prompt);
+    const saved = await checkpoint(args, "read");
+    const widths = layoutWidths(args.prompt);
+    if (widths.length && (args.url || /https?:\/\//i.test(args.prompt))) {
+      await checkLayout(args, startUrl, widths, saved);
+      return;
+    }
+    const read = directRead(args.prompt, startUrl);
+    if (!apiKey && !read && args.prompt.trim() !== "__interactive__") {
+      await checkpoint(args, "pause", {action:"NO_MODEL"});
+      return;
+    }
+    const executablePath = brave ?? resolveChromiumExecutable();
+    const profileDir = path.join("/tmp", `friday-live-browser-${args.taskId}`);
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     context = await chromium.launchPersistentContext(profileDir, {
       executablePath,
       headless: !args.useBrave,
@@ -552,33 +639,45 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
     const interactiveOnly = args.prompt.trim() === "__interactive__";
     if (interactiveOnly) {
       await coordFetch(args, "POST", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover/pause`, {
-        origin_url: startUrl,
+        origin_url: publicOrigin(startUrl),
       });
     }
 
     const page = context.pages()[0] ?? (await context.newPage());
     page.setDefaultTimeout(15_000);
-    await pushFrame(args, page, `Loading ${startUrl}...`, interactiveOnly, 52);
-    await page.goto(assertAllowedDestination(startUrl).toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
-    await pushFrame(args, page, `Opened ${page.url()}`, interactiveOnly, 58);
-    if (!interactiveOnly) {
-      await page.waitForTimeout(300);
+
+    const target = assertAllowedDestination(startUrl);
+    const response = await page.goto(target.toString(), { waitUntil: "domcontentloaded", timeout: 25_000 });
+    await assertObservable(page);
+    if (read) {
+      if (!response?.ok() || new URL(page.url()).origin !== target.origin) throw Error("Unexpected destination");
+      const observed = page.url();
+      const value = (read === "title" ? await page.title() :
+        await page.locator("h1:visible").first().innerText({timeout:2500})).trim().slice(0, 300);
+      await assertObservable(page);
+      if (!value || page.url() !== observed) throw Error("No stable result");
+      await checkpoint(args, "succeeded", {receipt: value, evidence: read + " · " + target.origin + " · " + value});
+      return;
     }
     await ensureVisualCursor(page);
 
     const vp = page.viewportSize() ?? { width: 1280, height: 760 };
-    const history: string[] = [];
+    const history: string[] = saved.history ?? [];
     let lastPausedFrameAt = 0;
 
-    for (let step = 1; step <= 22 && !stopped; step++) {
+    let step = saved.cursor + 1;
+    let heartbeat = Date.now();
+    while (!stopped) {
       // Honor takeover pause / stop / remote inputs with real-time 70ms input pump
       while (!stopped) {
-        const { mode, applied } = await applyRemoteInputs(args, page);
-        if (mode === "stopped") {
-          await updateStatus(args, "cancelled", "Stopped by owner");
-          return;
+        if (Date.now() - heartbeat > 20000) {
+          await checkpoint(args, "read");
+          heartbeat = Date.now();
         }
+        const { mode, applied } = await applyRemoteInputs(args, page);
+        if (mode === "stopped") return;
         if (mode === "paused") {
+          if (applied < 0) { await page.waitForTimeout(200); continue; }
           const now = Date.now();
           if (lastPausedFrameAt === 0 || (applied === 0 && now - lastPausedFrameAt >= 480)) {
             await pushFrame(args, page, "Your Control (Tap, Zoom, Type, Scroll)", undefined, 50);
@@ -590,158 +689,154 @@ export async function runLiveBrowserAgent(args: AgentLaunchArgs): Promise<void> 
           continue;
         }
         lastPausedFrameAt = 0;
-        const b64 = await pushFrame(args, page, `Step ${step}: Observing DOM & viewport...`);
+        const observedUrl = page.url();
+        const [b64, domNodes] = await Promise.all([
+          pushFrame(args, page, `Step ${step}: Observing DOM & viewport...`),
+          interactiveOnly ? Promise.resolve([]) : collectInteractiveDom(page),
+        ]);
         if (interactiveOnly) {
           await page.waitForTimeout(220);
           continue;
         }
-        if (!apiKey) {
-          await page.waitForTimeout(4000);
-          await updateStatus(args, "succeeded", `Loaded ${page.url()}`);
-          return;
-        }
+        let pending = false;
         try {
-          const domNodes = await collectInteractiveDom(page);
+          if (!b64) throw new Error("No verified page frame");
+          await assertObservable(page);
+          if (page.url() !== observedUrl) continue;
           const aiAbort = new AbortController();
+          let polling = false;
           const abortTimer = setInterval(() => {
+            if (polling) return;
+            polling = true;
             void coordFetch(args, "GET", `/v1/tasks/${encodeURIComponent(args.taskId)}/takeover`).then(async (res) => {
               if (!res?.ok) return;
               const st = (await res.json()) as { state?: string };
               if (st.state === "takeover_paused" || st.state === "stopped") {
                 aiAbort.abort();
               }
-            });
+            }).catch(() => aiAbort.abort()).finally(() => {polling = false;});
           }, 250);
+          const modelStarted = performance.now();
           let action: VisionBrowserStep;
           try {
-            action = await askGeminiBrowserVision(apiKey, visionModel, args.prompt, page.url(), b64, domNodes, history, step, aiAbort.signal);
+            action = await askGeminiBrowserVision(apiKey, visionModel, args.prompt, publicOrigin(page.url()), b64, domNodes, history, step, () => checkpoint(args, "think"), aiAbort.signal);
           } finally {
             clearInterval(abortTimer);
           }
-          const desc = (action.status ?? action.thought ?? action.action).slice(0, 140);
-          await pushFrame(args, page, desc);
+          const modelMs = Math.round(performance.now() - modelStarted);
+          await assertObservable(page);
+          if (aiAbort.signal.aborted || page.url() !== observedUrl) continue;
+          const desc = (action.status ?? action.action).slice(0, 140);
+          if (!["click_element","type_element","click","move","type","scroll","key","goto","back","refresh","wait","done","error"].includes(action.action)) {
+            throw new Error("Unrecognized browser action");
+          }
 
-            if (action.action === "done") {
-              const ev = (action.verification_evidence ?? "").trim();
-              if (!ev && history.length === 0) {
-                history.push(`Step ${step} verification gate: provide explicit visual verification_evidence before finishing.`);
-                await page.waitForTimeout(500);
-                break;
-              }
-              await pushFrame(args, page, action.summary ?? "Completed");
-              await updateStatus(args, "succeeded", (action.summary ?? `Completed at ${page.url()}`).slice(0, 220));
-              return;
+          if (action.action === "done") {
+            const ev = (action.verification_evidence ?? "").trim();
+            if (!visibleEvidence(await page.evaluate(() => document.body?.innerText ?? ""), ev)) {
+              history.push(`Step ${step} verification gate: provide explicit visual verification_evidence before finishing.`);
+              break;
             }
-            if (action.action === "error") {
-              await updateStatus(args, "failed", (action.summary ?? "Browser vision error").slice(0, 220));
-              return;
+            await pushFrame(args, page, action.summary ?? "Completed");
+            await checkpoint(args, "succeeded", {receipt: (action.summary || ev).slice(0, 500), evidence: ev.slice(0, 512)});
+            return;
+          }
+          if (action.action === "error") {
+            await checkpoint(args, "failed", {receipt:(action.summary || "Browser vision error").slice(0, 220)});
+            return;
+          }
+          if (action.action === "click_element" || action.action === "type_element") {
+            const old = domNodes.find(n => n.id === action.id);
+            const fresh = (await collectInteractiveDom(page)).find(n => n.id === action.id);
+            if (!old || !fresh || JSON.stringify(old) !== JSON.stringify(fresh)) {
+              history.push("Target changed, inspect again.");
+              continue;
             }
-            if (action.action === "goto" && action.url) {
-              const dst = assertAllowedDestination(action.url);
-              await page.goto(dst.toString(), { waitUntil: "domcontentloaded", timeout: 20_000 });
-              await ensureVisualCursor(page);
-              history.push(`Step ${step}: navigated to ${dst.toString()} -> landed on ${page.url()}`);
-              await page.waitForTimeout(1200);
-            } else if ((action.action === "click_element" || action.action === "type_element") && action.id !== undefined) {
-              const node = domNodes.find((n) => n.id === action.id);
-              if (!node) {
-                history.push(`Step ${step}: DOM element [${action.id}] not found on current viewport; re-grounding.`);
-                await page.waitForTimeout(600);
-              } else {
-                const beforeUrl = page.url();
-                await clickVisualCursor(page, node.px, node.py);
-                if (action.action === "type_element") {
-                  if (action.clear_first) {
-                    await page.keyboard.press("Control+a");
-                    await page.keyboard.press("Backspace");
-                  }
-                  if (action.text) {
-                    await page.keyboard.type(action.text, { delay: 28 });
-                  }
-                  if (action.press_enter) {
-                    await page.keyboard.press("Enter");
-                  }
-                }
-                await page.waitForTimeout(1100);
-                await pushFrame(args, page, desc);
-                const afterUrl = page.url();
-                history.push(
-                  `Step ${step}: ${action.action} [${node.id} "${node.label}"] -> url=${afterUrl}${afterUrl !== beforeUrl ? " (navigated)" : ""}`
-                );
-              }
-            } else if (action.action === "move" && action.x !== undefined && action.y !== undefined) {
-              const px = normalizeGridToViewport(action.x, vp.width);
-              const py = normalizeGridToViewport(action.y, vp.height);
-              await moveVisualCursor(page, px, py, "HOVER");
-              await pushFrame(args, page, desc);
-              history.push(`Step ${step}: hovered (${action.x},${action.y}) - ${desc}`);
-              await page.waitForTimeout(600);
-            } else if (action.action === "click" && action.x !== undefined && action.y !== undefined) {
-              const px = normalizeGridToViewport(action.x, vp.width);
-              const py = normalizeGridToViewport(action.y, vp.height);
-              const beforeUrl = page.url();
-              await clickVisualCursor(page, px, py);
-              await page.waitForTimeout(1100);
-              await pushFrame(args, page, desc);
-              history.push(`Step ${step}: clicked (${action.x},${action.y}) -> url=${page.url()}${page.url() !== beforeUrl ? " (navigated)" : ""}`);
-            } else if (action.action === "type") {
-              if (action.x !== undefined && action.y !== undefined) {
-                const px = normalizeGridToViewport(action.x, vp.width);
-                const py = normalizeGridToViewport(action.y, vp.height);
-                await clickVisualCursor(page, px, py);
-              }
-              if (action.clear_first) {
-                await page.keyboard.press("Control+a");
-                await page.keyboard.press("Backspace");
-              }
-              if (action.text) {
-                await page.keyboard.type(action.text, { delay: 28 });
-              }
-              if (action.press_enter) {
-                await page.keyboard.press("Enter");
-              }
-              await page.waitForTimeout(1300);
-              await pushFrame(args, page, desc);
-              history.push(`Step ${step}: typed "${action.text ?? ""}" -> url=${page.url()}`);
-            } else if (action.action === "key" && action.key) {
-              await page.keyboard.press(action.key);
-              history.push(`Step ${step}: pressed ${action.key}`);
-              await page.waitForTimeout(900);
-            } else if (action.action === "scroll") {
-              const scrollDelta = action.delta ?? 500;
-              await moveVisualCursor(page, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5), scrollDelta > 0 ? "SCROLL ↓" : "SCROLL ↑");
-              await page.mouse.wheel(0, scrollDelta);
-              await pushFrame(args, page, desc);
-              history.push(`Step ${step}: scrolled ${scrollDelta}`);
-              await page.waitForTimeout(800);
-            } else if (action.action === "back") {
-              await page.goBack();
-              history.push(`Step ${step}: back`);
-              await page.waitForTimeout(1000);
-            } else if (action.action === "refresh") {
-              await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
-              history.push(`Step ${step}: refreshed`);
-              await page.waitForTimeout(1000);
+          }
+          const intent = {action: action.action, index: step};
+          await checkpoint(args, "begin", intent);
+          pending = true;
+          const inputStarted = performance.now();
+          await assertObservable(page);
+          if (page.url() !== observedUrl) throw Error("Page changed");
+          if (action.action === "goto" && action.url) {
+            const dst = assertAllowedDestination(action.url);
+            await page.goto(dst.toString(), { waitUntil: "domcontentloaded", timeout: 20_000 });
+            await ensureVisualCursor(page);
+            history.push(`Step ${step}: navigated to ${dst.origin} -> landed on ${publicOrigin(page.url())}`);
+          } else if ((action.action === "click_element" || action.action === "type_element") && action.id !== undefined) {
+            const node = domNodes.find((n) => n.id === action.id);
+            if (!node) {
+              history.push(`Step ${step}: DOM element [${action.id}] not found on current viewport; re-grounding.`);
             } else {
-              await page.waitForTimeout(Math.min(5000, Math.max(800, (action.seconds ?? 1.5) * 1000)));
+              const beforeUrl = publicOrigin(page.url());
+              await clickVisualCursor(page, node.px, node.py);
+              if (action.action === "type_element") {
+                await enterText(page, action);
+              }
+              const afterUrl = publicOrigin(page.url());
+              history.push(
+                `Step ${step}: ${action.action} [${node.id} "${node.label}"] -> url=${afterUrl}${afterUrl !== beforeUrl ? " (navigated)" : ""}`
+              );
             }
+          } else if (action.action === "move" && action.x !== undefined && action.y !== undefined) {
+            const px = normalizeGridToViewport(action.x, vp.width);
+            const py = normalizeGridToViewport(action.y, vp.height);
+            await moveVisualCursor(page, px, py, "HOVER");
+            history.push(`Step ${step}: hovered (${action.x},${action.y}) - ${desc}`);
+          } else if (action.action === "click" && action.x !== undefined && action.y !== undefined) {
+            const px = normalizeGridToViewport(action.x, vp.width);
+            const py = normalizeGridToViewport(action.y, vp.height);
+            const beforeUrl = publicOrigin(page.url());
+            await clickVisualCursor(page, px, py);
+            history.push(`Step ${step}: clicked (${action.x},${action.y}) -> url=${publicOrigin(page.url())}${publicOrigin(page.url()) !== beforeUrl ? " (navigated)" : ""}`);
+          } else if (action.action === "type") {
+            if (action.x !== undefined && action.y !== undefined) {
+              const px = normalizeGridToViewport(action.x, vp.width);
+              const py = normalizeGridToViewport(action.y, vp.height);
+              await clickVisualCursor(page, px, py);
+            }
+            await enterText(page, action);
+            history.push(`Step ${step}: typed [hidden] -> url=${publicOrigin(page.url())}`);
+          } else if (action.action === "key" && action.key) {
+            await page.keyboard.press(action.key);
+            history.push(`Step ${step}: pressed ${action.key}`);
+          } else if (action.action === "scroll") {
+            const scrollDelta = action.delta ?? 500;
+            await moveVisualCursor(page, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5), scrollDelta > 0 ? "SCROLL ↓" : "SCROLL ↑");
+            await page.mouse.wheel(0, scrollDelta);
+            history.push(`Step ${step}: scrolled ${scrollDelta}`);
+          } else if (action.action === "back") {
+            await page.goBack();
+            history.push(`Step ${step}: back`);
+          } else if (action.action === "refresh") {
+            await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
+            history.push(`Step ${step}: refreshed`);
+          } else {
+            await page.waitForTimeout(Math.min(5000, Math.max(800, (action.seconds ?? 1.5) * 1000)));
+          }
+          const actionMs = Math.round(performance.now() - inputStarted);
+          const evidence = `${publicOrigin(page.url())} · model + reservation ${modelMs} ms · action ${actionMs} ms`;
+          await checkpoint(args, "commit", {...intent, evidence});
+          pending = false;
+          step++;
           } catch (err) {
+            if (pending || err instanceof CheckpointStop || err instanceof PrivatePage) throw err;
             if ((err as { name?: string })?.name === "AbortError") {
               history.push(`Step ${step}: yielded immediately to owner Take Over`);
               continue;
             }
-            history.push(`Step ${step} retry: ${err instanceof Error ? err.message : String(err)}`);
-            await page.waitForTimeout(900);
+            throw err;
           }
           break;
         }
     }
 
-    await pushFrame(args, page, "Step limit reached");
-    await updateStatus(args, "failed", `Did not verify browser goal within 22 steps at ${page.url()}`);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    await updateStatus(args, "failed", msg.slice(0, 220));
+    if (err instanceof CheckpointStop) return;
+    try {
+      await checkpoint(args, "pause", {action: err instanceof PrivatePage ? "PRIVATE_LOGIN" : "NEEDS_INPUT"});
+    } catch (stop) { if (!(stop instanceof CheckpointStop)) throw stop; }
   } finally {
     stopped = true;
     await context?.close().catch(() => {});

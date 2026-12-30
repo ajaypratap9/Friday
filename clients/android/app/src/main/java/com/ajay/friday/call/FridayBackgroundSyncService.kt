@@ -37,7 +37,7 @@ import java.util.Collections
 
 /**
  * Coordinates the persistent background sync service so incoming FRIDAY calls ring and
- * remote device utility commands (`refresh_telemetry`, `location_ping`, `sync_gallery`)
+ * remote device utility commands (`refresh_telemetry`, `location_ping`)
  * execute reliably even when the user minimizes the app or locks the screen.
  */
 object BackgroundSyncCoordinator {
@@ -69,7 +69,6 @@ object BackgroundSyncCoordinator {
     fun isHandled(callId: String): Boolean = callId.isNotBlank() && handledCallIds.contains(callId)
 
     internal fun publishIncomingInvite(invite: RemoteCallInvite) {
-        handledCallIds.add(invite.callId)
         _activeIncomingInvite.value = invite
     }
 
@@ -100,6 +99,7 @@ object BackgroundSyncCoordinator {
     }
 
     fun stop(context: Context) {
+        IncomingDelivery.dismiss(context)
         clearAll()
         val appCtx = context.applicationContext
         runCatching {
@@ -157,7 +157,7 @@ class FridayBackgroundSyncService : Service() {
                 delay(2_000L)
                 continue
             }
-            if (!session.scopes.canProactiveNotify) {
+            if (!session.scopes.canProactiveNotify || !session.scopes.canCall) {
                 delay(2_000L)
                 continue
             }
@@ -169,53 +169,7 @@ class FridayBackgroundSyncService : Service() {
             transport.fetchPendingCalls()
                 .onSuccess { pendingCalls ->
                     BackgroundSyncCoordinator.setSyncError("")
-                    val now = System.currentTimeMillis()
-                    val currentOffered = BackgroundSyncCoordinator.activeIncomingInvite.value
-                    if (currentOffered != null && pendingCalls.none { it.callId == currentOffered.callId }) {
-                        if (!CallForegroundCoordinator.callActive.value) {
-                            CallRingtoneController.stopRinging(applicationContext)
-                            NotificationHelper.cancelCallInviteNotification(applicationContext)
-                        }
-                        BackgroundSyncCoordinator.clearIfMatches(currentOffered.callId)
-                    }
-                    val fresh = pendingCalls.firstOrNull {
-                        !BackgroundSyncCoordinator.isHandled(it.callId) && now < it.expiresUtc
-                    }
-                    if (fresh != null) {
-                        val push = OpaquePushInvite(
-                            callId = fresh.callId,
-                            expiresUtc = fresh.expiresUtc,
-                            ttlSeconds = fresh.ttlSeconds,
-                            privacySafeTitle = fresh.privacySafeTitle.ifBlank { "FRIDAY Priority Call" },
-                        )
-                        BackgroundSyncCoordinator.publishIncomingInvite(fresh)
-                        CallRingtoneController.startRinging(applicationContext)
-                        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                Intent.FLAG_ACTIVITY_CLEAR_TOP
-                            putExtra(FridayCallForegroundService.EXTRA_OPEN_CALL, true)
-                        }
-                        val fullScreenPi = PendingIntent.getActivity(
-                            applicationContext,
-                            7105,
-                            openIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                        )
-                        OpaqueInviteProcessor.receivePushInvite(
-                            context = applicationContext,
-                            invite = push,
-                            nowMs = now,
-                            ownerCallEnabled = true,
-                            postSystemNotification = true,
-                        )
-                        NotificationHelper.postIncomingCallInviteNotification(
-                            context = applicationContext,
-                            callId = fresh.callId,
-                            privacySafeTitle = push.privacySafeTitle,
-                            fullScreenPendingIntent = fullScreenPi,
-                        )
-                    }
+                    IncomingDelivery.reconcile(applicationContext, session, transport, pendingCalls)
                 }
                 .onFailure { err ->
                     BackgroundSyncCoordinator.setSyncError(err.message ?: "Call sync error")
@@ -242,15 +196,15 @@ class FridayBackgroundSyncService : Service() {
 
             // Push initial fast telemetry shortly after start, then refresh lightweight telemetry every 30s.
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastPeriodicPushMs >= 30_000L) {
+            val sharing = TelemetryCollector.shareUntil > nowMs
+            if (nowMs - lastPeriodicPushMs >= (if (sharing) 15_000L else 30_000L)) {
                 TelemetryCollector.pushSyncedTelemetry(
                     context = applicationContext,
                     transport = transport,
                     session = session,
                     isTeammateMode = isTeam,
                     deviceId = myDeviceId,
-                    requestFreshLocation = false,
-                    syncGallery = false,
+                    requestFreshLocation = sharing,
                 )
                 lastPeriodicPushMs = nowMs
             }
@@ -265,7 +219,6 @@ class FridayBackgroundSyncService : Service() {
                             isTeammateMode = isTeam,
                             deviceId = myDeviceId,
                             requestFreshLocation = false,
-                            syncGallery = false,
                         )
                         "location_ping" -> TelemetryCollector.pushSyncedTelemetry(
                             context = applicationContext,
@@ -274,16 +227,6 @@ class FridayBackgroundSyncService : Service() {
                             isTeammateMode = isTeam,
                             deviceId = myDeviceId,
                             requestFreshLocation = true,
-                            syncGallery = false,
-                        )
-                        "sync_gallery" -> TelemetryCollector.pushSyncedTelemetry(
-                            context = applicationContext,
-                            transport = transport,
-                            session = session,
-                            isTeammateMode = isTeam,
-                            deviceId = myDeviceId,
-                            requestFreshLocation = false,
-                            syncGallery = true,
                         )
                         "ring_alert" -> NotificationHelper.postOrdinaryTestNotification(
                             applicationContext,

@@ -294,6 +294,11 @@ func (s *Service) ResolveTaskOwnerForWorkspace(ctx context.Context, requesterOwn
 
 // UpdateWorkerTaskState updates task & primary step execution status cleanly for local live agents.
 func (s *Service) UpdateWorkerTaskState(ctx context.Context, taskOwner, taskID, state, receipt string) error {
+	if live, err := s.IsLive(ctx, taskOwner, taskID); err != nil {
+		return err
+	} else if live {
+		return ErrStaleLease
+	}
 	switch state {
 	case "running", "verifying", "succeeded", "failed", "cancelled":
 	default:

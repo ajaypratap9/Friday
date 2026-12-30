@@ -1,3 +1,4 @@
+import { assertObservable, maskedFrame } from "./observation.ts";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,7 @@ export interface ViewportMeasurement {
   innerWidth: number;
   overflowPx: number;
   fontsReadyStatus: string;
+  offender?: string;
 }
 
 export type ModelBrowserAction =
@@ -231,7 +233,8 @@ export class IsolatedBrowserSession {
       throw new Error("TAKEOVER_ACTIVE: cannot navigate while session is paused or stopped");
     }
     const page = this.requirePage();
-    await page.goto(target.toString(), { waitUntil: "load" });
+    const response = await page.goto(target.toString(), { waitUntil: "load" });
+    if (!response?.ok()) throw new Error("Page unavailable");
     await page.evaluate(() => document.fonts.ready);
 
     const actual = new URL(page.url());
@@ -355,6 +358,33 @@ export class IsolatedBrowserSession {
         return { filled: entry.ref };
       }
     }
+  }
+
+  async measurePublicViewport(width: number): Promise<ViewportMeasurement> {
+    const page = this.requirePage();
+    await assertObservable(page);
+    const sample = await this.measureViewport(width);
+    await assertObservable(page);
+    if (sample.overflowPx > 0) {
+      sample.offender = await page.evaluate(() => {
+        let right = innerWidth;
+        let tag = "";
+        for (const node of document.body.querySelectorAll("*")) {
+          const rect = node.getBoundingClientRect();
+          if (rect.right > right && rect.width && rect.height) {
+            right = rect.right;
+            tag = node.localName + " (right edge " + Math.round(right) + "px)";
+          }
+        }
+        return tag;
+      });
+    }
+    return sample;
+  }
+
+  async maskedViewport(): Promise<string> {
+    if (this.takeover.isSnapshotSuspended()) throw new Error("Observation suspended");
+    return maskedFrame(this.requirePage(), 78);
   }
 
   async measureViewport(widthPx: number, heightPx = 800): Promise<ViewportMeasurement> {

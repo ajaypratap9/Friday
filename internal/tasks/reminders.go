@@ -97,12 +97,14 @@ type ShiftReminderResult struct {
 
 // DeliveredReminder is a single idempotent reminder fire receipt.
 type DeliveredReminder struct {
-	Owner        string `json:"owner"`
-	OccurrenceID string `json:"occurrence_id"`
-	ScheduleID   string `json:"schedule_id"`
-	DeliveredUTC int64  `json:"delivered_utc"`
-	Channel      string `json:"channel"`
-	MessageText  string `json:"message_text"`
+	CallRequested bool   `json:"call_requested"`
+	IANAZone      string `json:"iana_zone"`
+	Owner         string `json:"owner"`
+	OccurrenceID  string `json:"occurrence_id"`
+	ScheduleID    string `json:"schedule_id"`
+	DeliveredUTC  int64  `json:"delivered_utc"`
+	Channel       string `json:"channel"`
+	MessageText   string `json:"message_text"`
 }
 
 // Phase8DrillReport records the deterministic exam shift and fake-clock delivery check.
@@ -528,12 +530,14 @@ func (s *ReminderService) ProcessDueReminders(ctx context.Context, owner string)
 			return delivered, err
 		}
 		delivered = append(delivered, DeliveredReminder{
-			Owner:        item.Owner,
-			OccurrenceID: item.NextOccurrenceID,
-			ScheduleID:   item.ScheduleID,
-			DeliveredUTC: now,
-			Channel:      "notification",
-			MessageText:  msg,
+			CallRequested: item.SourceRef == "voice:reminder",
+			IANAZone:      item.IANAZone,
+			Owner:         item.Owner,
+			OccurrenceID:  item.NextOccurrenceID,
+			ScheduleID:    item.ScheduleID,
+			DeliveredUTC:  now,
+			Channel:       "notification",
+			MessageText:   msg,
 		})
 	}
 	return delivered, nil

@@ -221,3 +221,16 @@ func (s *Server) writeRecipeErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "INVALID_RECIPE_REQUEST", err.Error())
 	}
 }
+
+func (s *Server) handleCompileEvidence(w http.ResponseWriter, r *http.Request, owner, _ string) {
+	var req recipes.EvidenceInput
+	if !decodeBoundedJSON(w, r, &req) {
+		return
+	}
+	rec, err := s.recipes.CompileEvidence(r.Context(), owner, req)
+	if err != nil {
+		s.writeToolErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, rec)
+}

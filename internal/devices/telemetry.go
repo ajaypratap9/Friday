@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 )
 
@@ -13,19 +12,89 @@ import (
 type TelemetryCategory string
 
 const (
-	TelemetrySummary       TelemetryCategory = "summary"
-	TelemetryNotifications TelemetryCategory = "notifications"
-	TelemetryContacts      TelemetryCategory = "contacts"
-	TelemetryLocation      TelemetryCategory = "location"
-	TelemetryGallery       TelemetryCategory = "gallery"
+	TelemetrySummary  TelemetryCategory = "summary"
+	TelemetryLocation TelemetryCategory = "location"
 )
 
-var validTelemetryCategories = map[string]bool{
-	string(TelemetrySummary):       true,
-	string(TelemetryNotifications): true,
-	string(TelemetryContacts):      true,
-	string(TelemetryLocation):      true,
-	string(TelemetryGallery):       true,
+// Only scalar fields used by the current clients may enter device telemetry.
+// Apply the same validation on reads so pre-upgrade rows remain private.
+var telemetryFields = map[string]map[string]string{
+	"summary": {"manufacturer": "text", "model": "text", "sdk": "number", "permissions_count": "number",
+		"os": "text", "browser": "text", "display": "text", "agent_ready": "bool", "wake_enabled": "bool", "voice_card_active": "bool"},
+	"location": {"lat": "number", "lon": "number", "approx_lat": "number", "approx_lon": "number",
+		"expires_utc": "number", "accuracy_m": "number", "timestamp": "number", "provider": "text", "city": "text", "status": "text"},
+}
+
+// Only current, explicitly leased fixes can enter storage or be returned to an admin.
+func ActiveFix(raw []byte, now int64) bool {
+	var f struct {
+		Lat       *float64 `json:"lat"`
+		Lon       *float64 `json:"lon"`
+		Accuracy  *float64 `json:"accuracy_m"`
+		Timestamp int64    `json:"timestamp"`
+		Until     int64    `json:"expires_utc"`
+	}
+	return json.Unmarshal(raw, &f) == nil && f.Lat != nil && *f.Lat >= -90 && *f.Lat <= 90 && f.Lon != nil && *f.Lon >= -180 && *f.Lon <= 180 && f.Accuracy != nil && *f.Accuracy >= 0 && f.Timestamp > now-60000 && f.Timestamp <= now+5000 && f.Until > now && f.Until <= now+900000
+}
+
+func validPayload(category string, raw []byte) bool {
+	fields, ok := telemetryFields[category]
+	var values map[string]any
+	if !ok || json.Unmarshal(raw, &values) != nil || values == nil {
+		return false
+	}
+	for key, value := range values {
+		switch v := value.(type) {
+		case string:
+			if fields[key] != "text" || len(v) > 128 {
+				return false
+			}
+		case float64:
+			if fields[key] != "number" {
+				return false
+			}
+		case bool:
+			if fields[key] != "bool" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Filter retired categories in mixed batches from older phones without
+// discarding a valid heartbeat or location. Reject unknown or nested payloads.
+func FilterTelemetry(entries []TelemetryEntry) ([]TelemetryEntry, error) {
+	out := make([]TelemetryEntry, 0, len(entries))
+	for _, e := range entries {
+		e.Category = strings.ToLower(strings.TrimSpace(e.Category))
+		switch e.Category {
+		case "contacts", "notifications", "gallery":
+			continue
+		}
+		if len(e.Payload) == 0 {
+			e.Payload = json.RawMessage("{}")
+		}
+		if !validPayload(e.Category, e.Payload) {
+			return nil, ErrInvalidCapabilities
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+func currentCapabilities(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, cap := range in {
+		switch strings.ToLower(strings.TrimSpace(cap)) {
+		case "contacts", "notifications", "gallery":
+			continue
+		}
+		out = append(out, cap)
+	}
+	return out
 }
 
 // TelemetryEntry stores one permission-gated category of synced telemetry for a device.
@@ -67,7 +136,7 @@ func (s *Service) RegisterOrHeartbeatSelf(
 	if capabilities == nil {
 		capabilities = []string{}
 	}
-	capsBytes, err := json.Marshal(capabilities)
+	capsBytes, err := json.Marshal(currentCapabilities(capabilities))
 	if err != nil {
 		return zero, ErrInvalidCapabilities
 	}
@@ -78,7 +147,7 @@ func (s *Service) RegisterOrHeartbeatSelf(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(
+	res, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO devices(owner, device, epoch, mode, display_name, platform, last_seen_utc, dormant)
 		 VALUES (?, ?, 1, ?, ?, ?, ?, 0)
@@ -87,9 +156,15 @@ func (s *Service) RegisterOrHeartbeatSelf(
 		     display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE devices.display_name END,
 		     platform = CASE WHEN excluded.platform <> 'unknown' THEN excluded.platform ELSE devices.platform END,
 		     last_seen_utc = excluded.last_seen_utc,
-		     dormant = 0`,
+		     dormant = 0 WHERE devices.revoked_utc IS NULL AND devices.mode<>'revoked'`,
 		owner, deviceID, normMode, displayName, platform, now,
-	); err != nil {
+	)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 0 {
+			return zero, ErrDeviceRevoked
+		}
+	}
+	if err != nil {
 		return zero, err
 	}
 
@@ -122,7 +197,7 @@ func (s *Service) ListWorkspaceDevices(ctx context.Context, owner string) ([]Dev
 		 FROM devices d
 		 LEFT JOIN device_keys k ON k.owner = d.owner AND k.device = d.device
 		 WHERE (d.owner = ? OR d.owner LIKE 'team:%')
-		   AND d.revoked_utc IS NULL
+		   AND d.revoked_utc IS NULL AND d.mode<>'revoked'
 		   AND d.device NOT LIKE 'team-team-%'
 		 ORDER BY d.last_seen_utc DESC, d.device ASC`,
 		owner,
@@ -142,9 +217,7 @@ func (s *Service) ListWorkspaceDevices(ctx context.Context, owner string) ([]Dev
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(capsJSON), &d.Capabilities)
-		if d.Capabilities == nil {
-			d.Capabilities = []string{}
-		}
+		d.Capabilities = currentCapabilities(d.Capabilities)
 		if strings.HasPrefix(devOwner, "team:") && d.DisplayName != "" && !strings.Contains(d.DisplayName, "Team") {
 			d.DisplayName = d.DisplayName + " (Teammate)"
 		}
@@ -173,16 +246,16 @@ func (s *Service) SaveTelemetry(ctx context.Context, owner, deviceID string, ent
 
 	for _, e := range entries {
 		cat := strings.ToLower(strings.TrimSpace(e.Category))
-		if !validTelemetryCategories[cat] {
-			return fmt.Errorf("%w: unsupported telemetry category %q", ErrInvalidCapabilities, e.Category)
+		if !validPayload(cat, e.Payload) {
+			return ErrInvalidCapabilities
 		}
-		raw := strings.TrimSpace(string(e.Payload))
-		if raw == "" {
-			raw = "{}"
+		if cat == "location" && (!e.Granted || !ActiveFix(e.Payload, now)) {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM device_telemetry WHERE owner=? AND device_id=? AND category='location'", owner, deviceID); err != nil {
+				return err
+			}
+			continue
 		}
-		if !json.Valid([]byte(raw)) {
-			return fmt.Errorf("%w: telemetry payload must be valid JSON", ErrInvalidCapabilities)
-		}
+		raw := string(e.Payload)
 		grantedInt := 0
 		if e.Granted {
 			grantedInt = 1
@@ -209,7 +282,7 @@ func (s *Service) GetWorkspaceDeviceTelemetry(ctx context.Context, adminOwner, d
 	var devOwner string
 	err := s.store.Reader().QueryRowContext(
 		ctx,
-		`SELECT owner FROM devices WHERE device = ? AND (owner = ? OR owner LIKE 'team:%') LIMIT 1`,
+		`SELECT owner FROM devices WHERE device = ? AND revoked_utc IS NULL AND mode<>'revoked' AND (owner = ? OR owner LIKE 'team:%') LIMIT 1`,
 		deviceID, adminOwner,
 	).Scan(&devOwner)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -242,6 +315,9 @@ func (s *Service) GetWorkspaceDeviceTelemetry(ctx context.Context, adminOwner, d
 		if err := rows.Scan(&cat, &payloadStr, &grantedInt, &upd); err != nil {
 			return zero, err
 		}
+		if !validPayload(cat, []byte(payloadStr)) || (cat == "location" && (grantedInt != 1 || !ActiveFix([]byte(payloadStr), s.store.Clock().NowUnixMS()))) {
+			continue
+		}
 		entries = append(entries, TelemetryEntry{
 			Category:   cat,
 			Granted:    grantedInt == 1,
@@ -255,6 +331,7 @@ func (s *Service) GetWorkspaceDeviceTelemetry(ctx context.Context, adminOwner, d
 	if entries == nil {
 		entries = []TelemetryEntry{}
 	}
+	dev.Capabilities = currentCapabilities(dev.Capabilities)
 	return DeviceTelemetryReport{
 		Device:    dev,
 		Owner:     devOwner,
